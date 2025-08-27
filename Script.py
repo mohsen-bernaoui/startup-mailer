@@ -11,7 +11,8 @@ def extract_emails(file_path):
     emails = set()
     
     try:
-        file_ext = Path(file_path).suffix.lower()
+        file_path = Path(file_path)
+        file_ext = file_path.suffix.lower()
         
         if file_ext == '.pdf':
             with open(file_path, 'rb') as file:
@@ -28,7 +29,7 @@ def extract_emails(file_path):
                 found_emails = re.findall(email_pattern, text)
                 emails.update(found_emails)
                 
-        elif file_ext == '.xlsx':
+        elif file_ext in ['.xlsx', '.xls']:
             workbook = openpyxl.load_workbook(file_path)
             for sheet in workbook.worksheets:
                 for row in sheet.iter_rows(values_only=True):
@@ -42,8 +43,9 @@ def extract_emails(file_path):
                 reader = csv.reader(file)
                 for row in reader:
                     for cell in row:
-                        found_emails = re.findall(email_pattern, cell)
-                        emails.update(found_emails)
+                        if cell and isinstance(cell, str):
+                            found_emails = re.findall(email_pattern, cell)
+                            emails.update(found_emails)
                         
         else:
             print(f"Unsupported file format: {file_ext}")
@@ -55,7 +57,8 @@ def extract_emails(file_path):
 
 def load_existing_emails(json_path):
     """Load existing emails from JSON file if it exists."""
-    if Path(json_path).exists():
+    json_path = Path(json_path)
+    if json_path.exists():
         with open(json_path, 'r') as file:
             try:
                 data = json.load(file)
@@ -70,16 +73,34 @@ def save_emails_to_json(emails, json_path):
     with open(json_path, 'w') as file:
         json.dump(data, file, indent=2)
 
+def process_all_files(directory_path, json_file):
+    """Process all supported files in a directory."""
+    directory = Path(directory_path)
+    all_new_emails = set()
+    
+    # Define supported file extensions
+    supported_extensions = ['.pdf', '.txt', '.xlsx', '.xls', '.csv']
+    
+    # Process each file in the directory
+    for file_path in directory.iterdir():
+        if file_path.is_file() and file_path.suffix.lower() in supported_extensions:
+            print(f"Processing: {file_path.name}")
+            new_emails = extract_emails(file_path)
+            all_new_emails.update(new_emails)
+            print(f"  Found {len(new_emails)} emails in {file_path.name}")
+    
+    return sorted(all_new_emails)
+
 def main():
-    # Configuration
-    input_file = '.\Start Up mails\stage-et-pfe.pdf'  # Change to your file path (with extension)
+    # Configuration - use raw strings or forward slashes to avoid escape sequence issues
+    input_directory = r'.\Start Up mails'  # Directory containing all your files
     json_file = 'emails.json'  # Output JSON file
     
-    # Extract emails from file
-    new_emails = extract_emails(input_file)
+    # Process all files in the directory
+    new_emails = process_all_files(input_directory, json_file)
     
     if not new_emails:
-        print("No emails found in the file.")
+        print("No emails found in any files.")
         return
     
     # Load existing emails
@@ -89,14 +110,14 @@ def main():
     all_emails = existing_emails.union(new_emails)
     
     # Calculate statistics
-    new_unique_emails = all_emails - existing_emails
+    new_unique_emails = set(new_emails) - existing_emails
     duplicates = len(new_emails) - len(new_unique_emails)
     
     # Save to JSON
     save_emails_to_json(all_emails, json_file)
     
     # Print report
-    print(f"Processing complete!")
+    print(f"\nProcessing complete!")
     print(f"Total emails in storage: {len(all_emails)}")
     print(f"New emails added: {len(new_unique_emails)}")
     print(f"Duplicate emails found: {duplicates}")
