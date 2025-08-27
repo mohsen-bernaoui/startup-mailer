@@ -72,7 +72,7 @@ def save_emails_to_json(emails, json_path):
 
 def main():
     # Configuration
-    input_file = '.\Start Up mails\Database  Startup Tunisia.csv'  # Change to your file path (with extension)
+    input_file = '.\Start Up mails\stage-et-pfe.pdf'  # Change to your file path (with extension)
     json_file = 'emails.json'  # Output JSON file
     
     # Extract emails from file
