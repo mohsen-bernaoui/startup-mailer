@@ -225,6 +225,17 @@ class TestNewCapabilities:
         assert 'id="st-days"' in HTML
         assert 'id="st-templates"' in HTML
 
+    def test_the_queue_is_visible_and_live(self) -> None:
+        """The question this answers - "it is nine at night, what is queued and
+        when does it move?" - had no answer on any screen."""
+        assert 'id="upnext-panel"' in HTML
+        assert 'id="upnext-state"' in HTML, "no place to say why sending is paused"
+        assert "/queue/upcoming" in JS
+        # Live: the stream settles a row the moment it is sent, rather than
+        # waiting for the next poll.
+        assert "settleUpNext" in JS
+        assert "/skip" in JS, "no way to remove one address from the queue"
+
     def test_nav_items_are_real_links(self) -> None:
         """Focusable, Enter-activatable and openable in a new tab without any
         JavaScript standing in for it."""

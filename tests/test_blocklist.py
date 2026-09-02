@@ -239,3 +239,46 @@ def _campaign_over_source(session):  # type: ignore[no-untyped-def]
         session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
     )
     return campaign
+
+
+class TestTheFileRoundTripIsStable:
+    """`export_file` writes the reason inline as "pattern  # reason", and
+    `import_file` only skipped lines that *began* with a hash - so a whole
+    exported line came back as the pattern. Each cycle produced another entry
+    one comment longer than the last, which is what the live database looked
+    like when this was found:
+
+        contact@x.io
+        contact@x.io  # already emailed
+        contact@x.io  # already emailed  # from suppression.txt
+    """
+
+    def test_exporting_then_importing_adds_nothing(self, app_db, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        path = tmp_path / "suppression.txt"
+        with app_db.session_scope() as session:
+            blocklist.add(session, "contact@sampleflow.io", reason="already emailed")
+            blocklist.add(session, "@competitor.com", reason="rival")
+            blocklist.export_file(session, path)
+
+        # Three full cycles: the corruption compounded, so once is not enough.
+        for _ in range(3):
+            with app_db.session_scope() as session:
+                assert blocklist.import_file(session, path) == 0
+                blocklist.export_file(session, path)
+
+        with app_db.session_scope() as session:
+            patterns = sorted(e.pattern for e in blocklist.entries(session))
+            assert patterns == ["competitor.com", "contact@sampleflow.io"]
+
+    def test_an_inline_comment_is_not_part_of_the_pattern(self, app_db, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        path = tmp_path / "suppression.txt"
+        path.write_text("rh@x.tn  # they asked\n@y.tn # rival\n", encoding="utf-8")
+        with app_db.session_scope() as session:
+            assert blocklist.import_file(session, path) == 2
+            assert sorted(e.pattern for e in blocklist.entries(session)) == ["rh@x.tn", "y.tn"]
+
+    def test_a_whole_line_comment_is_still_skipped(self, app_db, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        path = tmp_path / "suppression.txt"
+        path.write_text("# a heading\n\nrh@x.tn\n", encoding="utf-8")
+        with app_db.session_scope() as session:
+            assert blocklist.import_file(session, path) == 1
