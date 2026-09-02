@@ -208,6 +208,22 @@ class Template(Base):
     step: Mapped[int] = mapped_column(Integer, default=0)  # 0 = initial, 1..n = follow-ups
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    # --- proof it was read on a real device --------------------------------
+    # Rendering validates that a template *can* render; it says nothing about
+    # whether the result reads well, keeps its line breaks, or attaches the CV.
+    # Follow-ups were worse off than the initial mail: the campaign preview only
+    # ever rendered step 0, so steps 1 and 2 went out having been seen by nobody.
+    #
+    # A live campaign now requires every template it will use to have been sent
+    # to you and then approved.
+    test_sent_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
+    test_sent_to: Mapped[str] = mapped_column(String(320), default="", server_default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
+    #: Hash of the subject and body at the moment of approval. Approval is of
+    #: specific words, not of a row, so any later edit revokes it automatically
+    #: rather than leaving a tick against text you never saw.
+    approved_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+
 
 class Campaign(Base):
     __tablename__ = "campaigns"

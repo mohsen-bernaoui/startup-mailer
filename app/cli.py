@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import blocklist
 from app import logging as applog
@@ -33,8 +35,9 @@ from app.extract.build import extract, format_report, write_report
 from app.extract.ingest import ingest
 from app.inbox import scan_bounces, scan_replies
 from app.notify import NotificationDispatcher, Severity, build_notifier
+from app.sending import selftest
 from app.sending.smtp_client import GmailSender
-from app.sending.templates import seed_defaults
+from app.sending.templates import approval_state, seed_defaults
 from app.settings import get_settings
 
 app = typer.Typer(help="Extract contact addresses and drip a job application over them.")
@@ -396,6 +399,64 @@ def block_list() -> None:
             note = f"  ({entry.reason})" if entry.reason else ""
             echo(f"{entry.pattern:<45} {entry.kind:<7} {entry.source}{note}")
         echo(f"\n{len(rows)} entries, {blocklist.blocked_count(session)} recipients blocked")
+
+
+# --- templates -------------------------------------------------------------
+
+
+template_app = typer.Typer(help="Review the messages before they go to strangers.")
+app.add_typer(template_app, name="template")
+
+
+def _template_by_name(session: Session, name: str) -> Template:
+    template = (
+        session.execute(select(Template).where(Template.name == name)).scalars().first()
+    )
+    if template is None:
+        raise typer.BadParameter(f"no template called {name!r}")
+    return template
+
+
+@template_app.command("list")
+def template_list() -> None:
+    """Show every template and whether it may be used by a live campaign."""
+    _bootstrap()
+    with session_scope() as session:
+        rows = list(
+            session.execute(select(Template).order_by(Template.step, Template.variant)).scalars()
+        )
+        for template in rows:
+            kind = "initial" if template.step == 0 else f"follow-up {template.step}"
+            echo(f"{template.name:<20} {kind:<14} {approval_state(template)}")
+
+
+@template_app.command("test")
+def template_test(name: Annotated[str, typer.Argument(help="Template name")]) -> None:
+    """Send a template to yourself, rendered against mock data."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        template = _template_by_name(session, name)
+        try:
+            result = selftest.send_test(session, template, settings)
+        except selftest.SelfTestError as exc:
+            raise typer.Exit(1) from exc
+        echo(f"Sent to {result.to}" + ("" if result.attached else "  ! no CV attached"))
+        echo("Read it, then: mailer template approve " + name)
+
+
+@template_app.command("approve")
+def template_approve(name: Annotated[str, typer.Argument(help="Template name")]) -> None:
+    """Record that you read the test and the wording is good to send."""
+    _bootstrap()
+    with session_scope() as session:
+        template = _template_by_name(session, name)
+        try:
+            selftest.approve(session, template)
+        except selftest.SelfTestError as exc:
+            echo(f"! {exc}")
+            raise typer.Exit(1) from exc
+        echo(f"{name} approved")
 
 
 @app.command()

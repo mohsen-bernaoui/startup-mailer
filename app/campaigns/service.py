@@ -27,6 +27,7 @@ from app.db.models import (
     Template,
 )
 from app.db.repositories import campaign_progress, record_event, running_campaign
+from app.sending.templates import approval_state
 from app.settings import Settings
 
 
@@ -254,6 +255,68 @@ def build_queue(
     return {"queued": queued, **summary.as_dict()}
 
 
+def templates_in_play(
+    session: Session, campaign: Campaign, settings: Settings
+) -> list[Template]:
+    """Every template this campaign can actually send, follow-ups included.
+
+    Follow-ups are the reason this is a function rather than a single column
+    lookup: they are chosen at send time by ``followup_template(step)``, days
+    after approval, so a campaign's real message set is wider than the one
+    template pinned to it - and wider still under A/B, where every active initial
+    variant takes a turn.
+    """
+    templates: dict[int, Template] = {}
+
+    if campaign.ab_test:
+        for template in session.execute(
+            select(Template).where(Template.step == 0, Template.active.is_(True))
+        ).scalars():
+            templates[template.id] = template
+    elif campaign.template_id is not None:
+        pinned = session.get(Template, campaign.template_id)
+        if pinned is not None:
+            templates[pinned.id] = pinned
+
+    if settings.followup_enabled:
+        for step in range(1, len(settings.followup_offsets()) + 1):
+            follow = session.execute(
+                select(Template).where(Template.step == step, Template.active.is_(True))
+            ).scalars().first()
+            if follow is not None:
+                templates[follow.id] = follow
+
+    return sorted(templates.values(), key=lambda t: (t.step, t.variant, t.id))
+
+
+def unapproved_templates(
+    session: Session, campaign: Campaign, settings: Settings
+) -> list[str]:
+    """One problem line per template that has not been read and approved."""
+    problems: list[str] = []
+    for template in templates_in_play(session, campaign, settings):
+        state = approval_state(template)
+        if state == "approved":
+            continue
+        where = f"follow-up {template.step}" if template.step else "initial message"
+        if state == "stale":
+            problems.append(
+                f"template '{template.name}' ({where}) was edited after it was "
+                "approved - send it to yourself again and re-approve it"
+            )
+        elif state == "tested":
+            problems.append(
+                f"template '{template.name}' ({where}) was sent to you but not "
+                "approved - read it and approve it on the Message tab"
+            )
+        else:
+            problems.append(
+                f"template '{template.name}' ({where}) has never been sent to you - "
+                "test it on the Message tab before it goes to a stranger"
+            )
+    return problems
+
+
 def check_approval(
     session: Session, campaign: Campaign, settings: Settings
 ) -> ApprovalCheck:
@@ -281,6 +344,7 @@ def check_approval(
 
     if not campaign.dry_run:
         problems.extend(settings.check_ready_to_send())
+        problems.extend(unapproved_templates(session, campaign, settings))
 
     if campaign.schedule is not None:
         try:

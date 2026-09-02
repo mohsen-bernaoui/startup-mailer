@@ -8,6 +8,7 @@ HTML escaping would mangle apostrophes in company names.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +114,55 @@ def render(template: Template, email: str, settings: Settings) -> RenderedEmail:
     # arrives with a double space or a stranded blank line mid-sentence.
     body = re.sub(r"[ \t]+\n", "\n", re.sub(r"[ \t]{2,}", " ", body))
     return RenderedEmail(subject=subject, body=re.sub(r"\n{3,}", "\n\n", body))
+
+
+#: The address a test render pretends to be writing to.  A real-looking company
+#: domain, because the whole point is to see the message a company will see -
+#: including the greeting built from the domain.
+MOCK_EMAIL = "rh@groupe-acmetel.com.tn"
+
+#: The second case worth seeing: a mailbox provider, where ``company`` is empty
+#: and the templates must fall back to wording that names no company at all.
+#: Roughly a fifth of this corpus is on such domains, so the fallback is not an
+#: edge case - it is what a large minority of recipients actually receive.
+MOCK_EMAIL_NO_COMPANY = "contact@gmail.com"
+
+
+def content_hash(template: Template) -> str:
+    """Fingerprint of the words that get sent.
+
+    Approval is of specific text, not of a database row, so this covers exactly
+    the two fields a reader judges.  ``name``, ``variant``, ``step`` and
+    ``active`` are deliberately excluded: renaming a template or switching it off
+    does not change a single character of what a recipient reads, and revoking
+    approval for that would train you to click past the warning.
+    """
+    digest = hashlib.sha256()
+    digest.update(template.subject.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(template.body.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def is_approved(template: Template) -> bool:
+    """True when this exact text was sent to you and then approved."""
+    return bool(template.approved_at) and template.approved_hash == content_hash(template)
+
+
+def approval_state(template: Template) -> str:
+    """``approved`` | ``stale`` | ``tested`` | ``untested``, for the UI.
+
+    ``stale`` is its own state rather than being folded into ``untested``:
+    "you edited this after approving it" and "you have never seen this" call for
+    different words, and collapsing them makes an edit look like a mistake.
+    """
+    if template.approved_at and template.approved_hash == content_hash(template):
+        return "approved"
+    if template.approved_at:
+        return "stale"
+    if template.test_sent_at:
+        return "tested"
+    return "untested"
 
 
 def validate(template: Template, settings: Settings) -> str:
