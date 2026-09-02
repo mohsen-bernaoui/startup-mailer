@@ -739,6 +739,112 @@ pre {
   align-self: center;
 }
 
+/* ============================================================== wizard */
+
+/* The four build steps. They read as a sequence because they are one: the
+   backend refuses approval in this order, and the screen used to hide that by
+   presenting all four as equally available. */
+
+.panel.step { position: relative; }
+
+.step > h2 { gap: 10px; }
+
+.step-n {
+  width: 20px; height: 20px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font: 600 var(--t-micro)/1 var(--mono);
+  background: var(--surface-3);
+  color: var(--text-3);
+  border: 1px solid var(--line);
+  flex: none;
+}
+.step.done .step-n { background: var(--ok); border-color: var(--ok); color: #fff; }
+.step.current .step-n { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+
+/* The step being worked on gets the only lit edge on the screen. */
+.step.current { border-color: var(--accent); }
+
+/* A locked step is dimmed *and* inert - the body is removed from tab order in
+   JS - so it cannot be operated by keyboard while looking unavailable. */
+.step.locked { opacity: 0.72; }
+.step.locked .step-body { opacity: 0.4; }
+
+.step-lock {
+  font-size: var(--t-small);
+  color: var(--warn);
+  background: var(--warn-weak);
+  border-radius: var(--r-control);
+  padding: 8px var(--s3);
+  margin-bottom: var(--s3);
+}
+
+/* ============================================================== selection */
+
+/* Sits against the table it acts on. It used to be a separate panel above the
+   table, always showing five buttons whether or not anything was selected. */
+.sel-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  padding: 10px var(--s3);
+  margin-bottom: var(--s3);
+  border: 1px solid var(--accent);
+  background: var(--accent-weak);
+  border-radius: var(--r-control);
+}
+.sel-bar[hidden] { display: none; }
+.sel-bar .spacer { flex: 1; min-width: 0; }
+
+/* A button that reads as a link, for the one place a sentence needs to carry a
+   navigation action without becoming a toolbar. */
+button.link {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--t-small);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+button.link:hover:not(:disabled) { background: none; border: 0; }
+button.link:active:not(:disabled) { transform: none; }
+
+/* ============================================================== triage */
+
+/* 3,245 decisions. The row is the unit of work, so it is focusable and its
+   actions are reachable without the mouse. */
+#sus-body tr:focus-visible { outline: none; }
+#sus-body tr.focused {
+  background: var(--accent-weak);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.triage-actions { display: flex; gap: 6px; }
+.triage-actions button { padding: 4px 9px; font-size: var(--t-small); }
+
+/* Progress within the sitting, not against the whole backlog: fifty decisions
+   barely move a bar scaled to 3,245, which reads as "this is hopeless". */
+.sessionbar {
+  display: flex;
+  gap: var(--s4);
+  align-items: baseline;
+  font-size: var(--t-small);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line);
+}
+
+details > summary {
+  cursor: pointer;
+  font-size: var(--t-small);
+  color: var(--text-2);
+  padding: 6px 0;
+  user-select: none;
+}
+details > summary:hover { color: var(--text); }
+
 /* ============================================================== charts */
 
 .chart { width: 100%; height: auto; display: block; margin-top: var(--s2); overflow: visible; }

@@ -809,8 +809,29 @@ async function loadRecipients() {
   Object.entries(filters).forEach(([k, v]) => { if (v) params.append(k, v); });
 
   const data = await api(`/recipients?${params}`);
-  $('rec-total').textContent = `${data.total} matching`;
-  $('rec-page').textContent = `page ${data.page} of ${data.pages}`;
+  $('rec-total').textContent = `${data.total.toLocaleString()} matching`;
+  $('rec-page').textContent = data.pages
+    ? `page ${data.page} of ${data.pages}`
+    : 'no results';
+  // Disabled rather than silently doing nothing at the ends of the list.
+  $('rec-prev').disabled = data.page <= 1;
+  $('rec-next').disabled = data.page >= data.pages;
+
+  if (!data.recipients.length) {
+    const filtered = Object.values(filters).some(Boolean);
+    $('rec-body').replaceChildren(el('tr', {}, el('td', { colSpan: 7 },
+      emptyState('i-users',
+        filtered ? 'Nothing matches these filters' : 'No addresses yet',
+        filtered
+          ? 'Widen the search, or clear a filter to see the whole list again.'
+          : 'Read your source files from Settings to load addresses.',
+        el('div', { className: 'row' },
+          filtered
+            ? el('button', { onclick: guard(clearFilters) }, 'Clear filters')
+            : el('button', { onclick: () => show('settings') }, 'Go to Settings'))))));
+    renderSelection();
+    return;
+  }
 
   $('rec-body').replaceChildren(...data.recipients.map((r) => {
     const box = el('input', { type: 'checkbox', checked: state.picks.has(r.email) });
@@ -887,13 +908,64 @@ function openDrawer(children) {
       ...children));
 }
 
+/* The selection panel used to sit above the table as a permanent block of five
+ * buttons, whether or not anything was selected, with the count as a sentence
+ * far from the checkboxes producing it. It is now a bar that appears against
+ * the table only when there is a selection to act on, and it says which
+ * campaign the addresses are going into rather than leaving that on trust.
+ */
 function renderSelection() {
-  $('sel-count').textContent = state.picks.size
-    ? `${state.picks.size} address(es) picked by hand`
-    : 'Nothing picked. Use the checkboxes, or add a whole file or filter.';
-  $('active-campaign-hint').textContent = state.campaignId
-    ? `Adding to campaign #${state.campaignId}.`
-    : 'No campaign selected — create one in the Campaign tab first.';
+  const picked = state.picks.size;
+  $('sel-bar').hidden = !picked && !state.campaignId;
+  $('sel-count').textContent = picked
+    ? `${picked.toLocaleString()} picked`
+    : 'Nothing picked yet';
+
+  // Adding to nothing is the mistake this prevents: the buttons used to be live
+  // with no campaign chosen and failed with a toast after the click.
+  for (const id of ['add-picks', 'add-filter', 'add-source']) {
+    $(id).disabled = !state.campaignId;
+  }
+  $('add-picks').disabled = !state.campaignId || !picked;
+  $('sel-clear').disabled = !picked;
+
+  $('active-campaign-hint').replaceChildren(
+    state.campaignId
+      ? el('span', {}, 'Adding to campaign ',
+          el('strong', {}, `#${state.campaignId}`), '.')
+      : el('span', {}, 'No campaign selected. ',
+          el('button', {
+            className: 'ghost link', onclick: () => show('campaign'),
+          }, 'Create one first'), '.'));
+}
+
+function clearFilters() {
+  for (const id of ['f-source', 'f-quality', 'f-status', 'f-domain', 'f-local', 'f-q']) {
+    $(id).value = '';
+  }
+  state.page = 1;
+  return loadRecipients();
+}
+
+/* Filters apply as you type. The Apply button stayed - some people press it,
+ * and a form with no submit is its own small confusion - but it is no longer
+ * the only way to see a result. 250ms is long enough that typing ".tn" is one
+ * request rather than three. */
+let filterTimer = null;
+function scheduleFilter() {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    state.page = 1;
+    guard(loadRecipients)();
+  }, 250);
+}
+
+for (const id of ['f-domain', 'f-local', 'f-q']) {
+  $(id).oninput = scheduleFilter;
+}
+for (const id of ['f-source', 'f-quality', 'f-status']) {
+  // Selects resolve immediately; there is nothing to finish typing.
+  $(id).onchange = () => { state.page = 1; guard(loadRecipients)(); };
 }
 
 onClick('f-apply', () => { state.page = 1; return loadRecipients(); });
@@ -985,7 +1057,26 @@ async function loadCampaigns() {
   templates.templates.filter((t) => t.step === 0).forEach((t) =>
     templateSelect.append(el('option', { value: t.id }, `${t.name} — ${t.kind}`)));
 
-  if (state.campaignId) await loadCampaignDetail();
+  if (state.campaignId) {
+    await loadCampaignDetail();
+  } else {
+    // With no campaign chosen, every step is locked on the same thing. Saying so
+    // once beats four panels of controls that all fail the same way.
+    gateSteps({
+      state: 'draft', selections: [], queue_fresh: false, previewed: false,
+      schedule: null, progress: { pending: 0 }, id: null,
+    });
+    for (let n = 1; n <= 4; n += 1) {
+      $(`step-${n}-lock`).hidden = false;
+      $(`step-${n}-lock`).textContent = campaigns.campaigns.length
+        ? 'Pick a campaign above, or create a new one.'
+        : 'Create a campaign above to begin.';
+      $(`step-${n}`).querySelector('.step-body').inert = true;
+      $(`step-${n}`).classList.remove('current', 'done');
+      $(`step-${n}`).classList.add('locked');
+    }
+    $('c-steps').replaceChildren();
+  }
 }
 
 async function loadCampaignDetail() {
@@ -1012,6 +1103,8 @@ async function loadCampaignDetail() {
        `${c.progress.failed} failed · ${c.progress.skipped} skipped`),
   );
 
+  gateSteps(c);
+
   if (c.template_id) $('c-template').value = String(c.template_id);
   if (c.schedule) {
     $('s-quota').value = c.schedule.daily_quota;
@@ -1026,6 +1119,82 @@ async function loadCampaignDetail() {
 }
 
 const step = (label, done) => el('span', { className: done ? 'done' : '' }, label);
+
+/* The four build steps have a real dependency order that the backend already
+ * enforces on approval. The UI used to render them as four always-enabled
+ * panels, so the way to discover that order was to click Approve and read the
+ * rejection. Each step now reports its own state and locks with the reason
+ * until the step before it is satisfied.
+ *
+ * Derived entirely from the campaign payload the screen already fetches - this
+ * is the same truth `check_approval` uses server-side, not a second copy of the
+ * rules that could drift from it.
+ */
+function gateSteps(c) {
+  const running = ['running', 'queued', 'done'].includes(c.state);
+  const steps = [
+    {
+      n: 1,
+      done: c.selections.length > 0 && c.queue_fresh,
+      lock: '',
+      state: c.selections.length === 0
+        ? 'nothing chosen yet'
+        : c.queue_fresh
+          ? `${c.progress.pending} ready to send`
+          : 'the selection changed - rebuild the send list',
+    },
+    {
+      n: 2,
+      done: c.previewed,
+      lock: c.selections.length === 0
+        ? 'Choose recipients first. A preview renders against real addresses from your selection.'
+        : '',
+      state: c.previewed ? 'preview generated' : 'not previewed',
+    },
+    {
+      n: 3,
+      done: !!c.schedule,
+      lock: c.previewed ? '' : 'Generate a preview first, so the plan is for a message you have seen.',
+      state: c.schedule
+        ? `${c.schedule.daily_quota}/day, ${c.schedule.window_start} to ${c.schedule.window_end}`
+        : 'no schedule set',
+    },
+    {
+      n: 4,
+      done: running,
+      lock: !c.schedule ? 'Set a schedule first.' : '',
+      state: running ? `campaign is ${c.state}` : 'not approved',
+    },
+  ];
+
+  for (const s of steps) {
+    const panel = $(`step-${s.n}`);
+    const lock = $(`step-${s.n}-lock`);
+    if (!panel || !lock) continue;
+
+    panel.classList.toggle('done', s.done);
+    panel.classList.toggle('locked', !!s.lock);
+    // The first step that is neither done nor locked is where the work is.
+    panel.classList.toggle('current', !s.done && !s.lock);
+
+    lock.hidden = !s.lock;
+    lock.textContent = s.lock;
+    // inert removes the whole subtree from tab order and pointer events, so a
+    // locked step cannot be reached by keyboard either. Visually dimming it
+    // while leaving it operable is the failure this replaces.
+    panel.querySelector('.step-body').inert = !!s.lock;
+
+    $(`step-${s.n}-state`).textContent = s.state;
+  }
+
+  $('c-lifecycle-hint').textContent = running
+    ? `Campaign #${c.id} is ${c.state}. Pause holds it; Stop ends it and releases its addresses.`
+    : 'These act on a campaign once it is running. Clone copies the setup into a fresh draft.';
+  for (const id of ['c-pause', 'c-resume', 'c-stop']) $(id).disabled = !running;
+}
+
+onClick('c-goto-recipients', () => show('recipients'));
+onClick('c-goto-message', () => show('templates'));
 
 $('c-select').onchange = guard(async (e) => {
   state.campaignId = e.target.value ? Number(e.target.value) : null;
@@ -1205,34 +1374,129 @@ async function loadSuspects() {
          `Everything, including ${data.unrecoverable} unrecoverable`),
     );
   }
-  $('sus-summary').textContent =
-    `${data.actionable} worth reviewing · ${data.unrecoverable} unrecoverable ` +
-    '(domain truncated inside the source PDF - nothing can fix these)';
+  if (!triageStart) triageStart = data.actionable;
+  updateTriageProgress();
+  $('sus-summary').replaceChildren(
+    el('div', {}, `${data.actionable.toLocaleString()} worth reviewing`),
+    el('div', { className: 'note' },
+      `${data.unrecoverable.toLocaleString()} unrecoverable: the domain was truncated `
+      + 'inside the source PDF, so nothing can fix these.'));
   $('sus-page').textContent = `page ${suspectPage} of ${data.pages} · ${data.total} shown`;
-  $('sus-body').replaceChildren(...data.recipients.map((r) => {
-    const fixed = el('input', { value: r.email, className: 'mono', style: 'width:100%' });
-    return el('tr', {},
-      el('td', { className: 'mono note' }, r.raw || '—'),
-      el('td', {}, fixed),
-      el('td', { className: 'note' }, r.suspect_reason || r.repair_rule || '—'),
-      el('td', { className: 'note' }, r.source),
-      el('td', {},
-        el('button', { onclick: () => decide(r.id, 'approve') }, 'Keep'),
-        ' ',
-        el('button', { onclick: () => decide(r.id, 'fix', fixed.value) }, 'Save fix'),
-        ' ',
-        el('button', { className: 'danger', onclick: () => decide(r.id, 'reject') }, 'Drop')));
-  }));
+
+  $('sus-body').replaceChildren(...data.recipients.map((r) => suspectRow(r)));
+  focusRow(0);
 }
 
-async function decide(id, decision, corrected = '') {
+/* One row, built so the whole decision can be made from the keyboard.
+ *
+ * There are 3,245 of these. At three mouse movements and a full table reload
+ * per decision, that is not a screen anyone finishes; it is why the pile is
+ * still 3,245. The row keeps its own element so a decision can remove just that
+ * row instead of re-fetching a hundred of them.
+ */
+function suspectRow(r) {
+  const fixed = el('input', {
+    value: r.email, className: 'mono', style: 'width:100%',
+    'aria-label': `Corrected address for ${r.raw || r.email}`,
+  });
+  const row = el('tr', { tabIndex: -1 },
+    el('td', { className: 'mono note' }, r.raw || '-'),
+    el('td', {}, fixed),
+    el('td', { className: 'note' }, r.suspect_reason || r.repair_rule || '-'),
+    el('td', { className: 'note' }, r.source),
+    el('td', { className: 'triage-actions' },
+      el('button', { onclick: guard(() => decide(row, r.id, 'approve')) }, 'Keep'),
+      el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
+      el('button', { className: 'danger', onclick: guard(() => decide(row, r.id, 'reject')) }, 'Drop')));
+
+  // Enter in the field means "this is the right address", which is the same
+  // decision as Save fix. Typing then reaching for the mouse is the slow path.
+  fixed.onkeydown = (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      guard(() => decide(row, r.id, 'fix', fixed.value))();
+    }
+  };
+  row.dataset.id = r.id;
+  return row;
+}
+
+const TRIAGE_KEYS = { k: 'approve', d: 'reject', f: 'fix' };
+
+/* Keyboard handling lives on the table, not the document, so the shortcuts
+   exist only while Triage is the focused work and cannot fire while the user is
+   typing into a filter somewhere else. */
+$('sus-body').closest('table').onkeydown = (event) => {
+  const row = event.target.closest('tr');
+  if (!row) return;
+
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const rows = [...$('sus-body').children];
+    const next = rows.indexOf(row) + (event.key === 'ArrowDown' ? 1 : -1);
+    focusRow(Math.max(0, Math.min(rows.length - 1, next)));
+    return;
+  }
+  // Letter shortcuts are ignored while typing a correction, or the first letter
+  // of a fixed address would drop the row.
+  if (event.target.tagName === 'INPUT') return;
+  const decision = TRIAGE_KEYS[event.key.toLowerCase()];
+  if (!decision) return;
+  event.preventDefault();
+  const input = row.querySelector('input');
+  guard(() => decide(row, Number(row.dataset.id), decision, input ? input.value : ''))();
+};
+
+function focusRow(index) {
+  const rows = [...$('sus-body').children];
+  rows.forEach((r, i) => r.classList.toggle('focused', i === index));
+  rows[index]?.focus({ preventScroll: false });
+}
+
+async function decide(row, id, decision, corrected = '') {
+  const rows = [...$('sus-body').children];
+  const index = rows.indexOf(row);
   try {
     await api(`/recipients/${id}/triage`, {
       method: 'POST', body: { decision, corrected_email: corrected },
     });
-    toast(`Marked ${decision}`);
-    loadSuspects();
-  } catch (error) { toast(error.message, 'bad'); }
+  } catch (error) {
+    toast(error.message, 'bad');
+    return;
+  }
+  // The row leaves and the next one takes focus, so a run of decisions is a run
+  // of keypresses. Reloading the page of a hundred rows after each one, which is
+  // what this did, put a network round trip between every judgement.
+  row.remove();
+  triageDone += 1;
+  updateTriageProgress();
+  const remaining = [...$('sus-body').children];
+  if (!remaining.length) {
+    suspectPage = 1;
+    await loadSuspects();
+    return;
+  }
+  focusRow(Math.min(index, remaining.length - 1));
+}
+
+/* Progress within this sitting. The absolute backlog barely moves across a
+   session of fifty decisions, so a bar against 3,245 would look motionless and
+   report the work as pointless. */
+let triageDone = 0;
+let triageStart = 0;
+
+function updateTriageProgress() {
+  const node = $('sus-progress');
+  if (!node) return;
+  if (!triageDone) {
+    node.replaceChildren(el('span', { className: 'note' },
+      'Keys: K keep, F save the fix, D drop, arrows to move.'));
+    return;
+  }
+  const left = Math.max(0, triageStart - triageDone);
+  node.replaceChildren(
+    el('span', {}, `${triageDone} decided this session`),
+    el('span', { className: 'note' }, `${left.toLocaleString()} still to review`));
 }
 
 $('sus-reason').onchange = guard(() => { suspectPage = 1; return loadSuspects(); });
@@ -1414,7 +1678,14 @@ onClick('b-import', async () => {
 /* ------------------------------------------------------------------ stats */
 
 async function loadStats() {
-  const data = await api('/stats');
+  // The dashboard already computes these series. Stats reuses the same payload
+  // and the same chart functions rather than growing a second, slightly
+  // different rendering of the same numbers.
+  const [data, dashboard] = await Promise.all([api('/stats'), api('/dashboard')]);
+  const charts = dashboard.charts || {};
+  $('st-chart').replaceChildren(dailyChart(charts.daily));
+  $('st-variants').replaceChildren(variantChart(charts.variants));
+
   $('st-totals').replaceChildren(
     stat(data.sent_total, 'sent'),
     stat(data.replied, 'replies'),

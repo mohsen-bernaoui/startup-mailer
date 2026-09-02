@@ -52,6 +52,7 @@ CONTROLS = {
     "campaign": [
         "c-select", "c-name", "c-dry", "c-ab", "c-create",
         "c-clear-selection", "c-build-queue", "c-template", "c-preview",
+        "c-goto-recipients", "c-goto-message",
         "s-quota", "s-start", "s-end", "s-days", "s-delay", "s-batch", "s-pause",
         "s-domain", "s-date", "s-apply",
         "q-show", "a-check", "a-confirm", "a-approve",
@@ -188,6 +189,41 @@ class TestNewCapabilities:
         """A command that reimplements what a button does is a second copy of the
         behaviour that can drift from it."""
         assert JS.count(".click()") >= 8
+
+    def test_the_campaign_steps_are_gated_not_just_numbered(self) -> None:
+        """All four panels used to be enabled at once, so the way to discover the
+        dependency order was to press Approve and read the rejection."""
+        for n in (1, 2, 3, 4):
+            assert f'id="step-{n}"' in HTML, f"step {n} is missing"
+            assert f'id="step-{n}-lock"' in HTML, f"step {n} cannot report why it is locked"
+        # A locked step must be unreachable by keyboard too, not merely dimmed.
+        assert ".inert = " in JS, "locked steps are only dimmed, not disabled"
+        assert "gateSteps" in JS
+
+    def test_triage_can_be_driven_from_the_keyboard(self) -> None:
+        """There are 3,245 of these decisions. A mouse-only path is why the pile
+        is still 3,245."""
+        assert "TRIAGE_KEYS" in JS
+        for key in ("k:", "d:", "f:"):
+            assert key in JS.replace(" ", ""), f"triage shortcut {key} is missing"
+        assert "ArrowDown" in JS, "cannot move between rows without the mouse"
+
+    def test_a_triage_decision_does_not_reload_the_page(self) -> None:
+        """Reloading a hundred rows after every decision put a network round trip
+        between each judgement."""
+        assert "row.remove()" in JS
+
+    def test_filters_apply_without_a_button_press(self) -> None:
+        assert "scheduleFilter" in JS
+        assert "clearFilters" in JS, "no way out of a filter that matches nothing"
+
+    def test_stats_shows_the_charts_not_only_tables(self) -> None:
+        """The chart functions already existed and Stats rendered none of them."""
+        assert 'id="st-chart"' in HTML
+        assert 'id="st-variants"' in HTML
+        # The raw numbers stay, behind a disclosure rather than deleted.
+        assert 'id="st-days"' in HTML
+        assert 'id="st-templates"' in HTML
 
     def test_nav_items_are_real_links(self) -> None:
         """Focusable, Enter-activatable and openable in a new tab without any
