@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -18,11 +19,38 @@ router = APIRouter(prefix="/sources", tags=["sources"])
 log = get_logger(__name__)
 
 
+#: Progress of the most recent extraction, for the UI to poll.
+#:
+#: Extraction is a background task that takes about a minute, and until now the
+#: only feedback was a toast guessing at the duration: no way to tell running
+#: from finished from crashed, and a file that failed to parse never appeared
+#: anywhere at all - ``ExtractionResult.errors`` was written to the JSON report
+#: and dropped on the floor by the API.
+#:
+#: Guarded by ``_extraction_lock`` for writes; reads are of whole values only,
+#: so a torn read is not possible.
+_extraction: dict[str, Any] = {
+    "running": False,
+    "started_at": None,
+    "finished_at": None,
+    "stats": {},
+    "errors": {},
+    "error": "",
+}
+
+
+def _extraction_status() -> dict[str, Any]:
+    return {**_extraction, "running": _extraction_lock.locked()}
+
+
 @router.get("")
 def list_sources(session: SessionDep) -> dict[str, Any]:
     sources = source_summary(session)
+    errors = _extraction.get("errors") or {}
     return {
-        "sources": sources,
+        # ``errors`` is merged onto each row rather than replacing anything, so
+        # existing consumers of this payload are unaffected.
+        "sources": [{**s, "error": errors.get(s["filename"], "")} for s in sources],
         "totals": {
             "files": len(sources),
             "clean": sum(s["clean"] for s in sources),
@@ -31,7 +59,26 @@ def list_sources(session: SessionDep) -> dict[str, Any]:
             "available": sum(s["available"] for s in sources),
             "contacted": sum(s["contacted"] for s in sources),
         },
+        # Files that could not be read at all have no row in `sources`, because
+        # nothing was ingested from them. Reported separately so they are not
+        # silently absent.
+        "unreadable": [
+            {"filename": name, "error": message}
+            for name, message in sorted(errors.items())
+            if not any(s["filename"] == name for s in sources)
+        ],
+        "extraction": _extraction_status(),
     }
+
+
+@router.get("/status")
+def extraction_status() -> dict[str, Any]:
+    """Whether extraction is running, and how the last run went.
+
+    Polled by the UI after starting a re-scan; without it the button was a
+    fire-and-forget with a guessed duration in a toast.
+    """
+    return _extraction_status()
 
 
 #: One extraction at a time.  Two concurrent runs write the same rows and race
@@ -56,6 +103,10 @@ def _extract_and_ingest(settings: Any) -> None:
     if not _extraction_lock.acquire(blocking=False):
         log.warning("extract.skipped", reason="another extraction is already running")
         return
+    _extraction.update(
+        running=True, started_at=datetime.now().isoformat(timespec="seconds"),
+        finished_at=None, error="",
+    )
     try:
         legacy = [
             settings.input_dir.parent / "emails.json",
@@ -65,7 +116,16 @@ def _extract_and_ingest(settings: Any) -> None:
         write_report(result, settings.report_file)
         with session_scope() as session:
             report = ingest(session, result)
+        _extraction.update(stats={**result.stats, **report.as_dict()}, errors=dict(result.errors))
         log.info("extract.done", **result.stats, **report.as_dict())
         log.info("extract.report", report="\n" + format_report(result))
+    except Exception as exc:
+        # Recorded rather than only logged: a background task that dies leaves
+        # the UI waiting for a completion that never comes.
+        _extraction.update(error=f"{type(exc).__name__}: {exc}")
+        log.exception("extract.failed")
     finally:
+        _extraction.update(
+            running=False, finished_at=datetime.now().isoformat(timespec="seconds")
+        )
         _extraction_lock.release()
