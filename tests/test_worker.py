@@ -1,0 +1,271 @@
+"""The send worker, against a fake SMTP server.
+
+These exist because the previous suite had no test that sent anything twice, and
+so never noticed that every follow-up violated the send-uniqueness index *after*
+delivering the mail - rolling the bookkeeping back and re-sending the same
+application once a minute, indefinitely.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+
+import pytest
+
+from app.db.models import (
+    Campaign,
+    CampaignSchedule,
+    CampaignState,
+    Followup,
+    QueueEntry,
+    QueueState,
+    Recipient,
+    RecipientStatus,
+    Send,
+    SendStatus,
+    Source,
+    Template,
+)
+from app.notify import NotificationDispatcher
+from app.notify.null import NullNotifier
+from app.sending.scheduler import Worker
+from app.sending.smtp_client import SendResult, SmtpAuthError, SmtpTransientError
+from app.settings import get_settings
+
+
+class FakeSmtp:
+    """Records every message it is asked to deliver."""
+
+    def __init__(self, fail_with: Exception | None = None, fail_times: int = 0) -> None:
+        self.delivered: list[EmailMessage] = []
+        self.fail_with = fail_with
+        self.fail_times = fail_times
+
+    def send(self, message: EmailMessage) -> SendResult:
+        if self.fail_times > 0 and self.fail_with is not None:
+            self.fail_times -= 1
+            raise self.fail_with
+        self.delivered.append(message)
+        return SendResult(ok=True, response="250 accepted")
+
+    def close(self) -> None:
+        pass
+
+    @property
+    def recipients(self) -> list[str]:
+        return [str(m["To"]) for m in self.delivered]
+
+
+@pytest.fixture
+def worker(app_db):  # type: ignore[no-untyped-def]
+    settings = get_settings()
+    settings.followup_enabled = True
+    settings.followup_days = "7,21"
+    settings.warmup_enabled = False
+    settings.default_send_window = "00:00-23:59"
+    settings.default_weekdays = "mon,tue,wed,thu,fri,sat,sun"
+    w = Worker(settings, NotificationDispatcher(NullNotifier()))
+    w.sender = FakeSmtp()  # type: ignore[assignment]
+    return w
+
+
+def _seed(session, *, emails=("rh@acmetel.com.tn",), dry_run=False):  # type: ignore[no-untyped-def]
+    source = Source(filename="demo.pdf", sha256="x", kind="pdf")
+    session.add(source)
+    session.flush()
+    template = session.query(Template).filter(Template.name == "en_initial").one()
+    campaign = Campaign(
+        name="test",
+        template_id=template.id,
+        state=CampaignState.QUEUED.value,
+        dry_run=dry_run,
+        approved_at=datetime.now(),
+    )
+    session.add(campaign)
+    session.flush()
+    session.add(
+        CampaignSchedule(
+            campaign_id=campaign.id,
+            daily_quota=50,
+            window_start="00:00",
+            window_end="23:59",
+            weekdays="mon,tue,wed,thu,fri,sat,sun",
+            delay_seconds=30,
+            batch_size=50,
+        )
+    )
+    for position, email in enumerate(emails):
+        local, domain = email.split("@")
+        recipient = Recipient(
+            email=email,
+            source_id=source.id,
+            domain=domain,
+            local_part=local,
+            quality="clean",
+            status=RecipientStatus.QUEUED.value,
+        )
+        session.add(recipient)
+        session.flush()
+        session.add(
+            QueueEntry(campaign_id=campaign.id, recipient_id=recipient.id, position=position)
+        )
+    session.flush()
+    return campaign
+
+
+class TestInitialSend:
+    def test_sends_and_records_once(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        assert worker.sender.recipients == ["rh@acmetel.com.tn"]
+        with app_db.session_scope() as session:
+            sends = session.query(Send).all()
+            assert len(sends) == 1
+            assert sends[0].status == SendStatus.SENT.value
+            assert sends[0].step == 0
+            assert session.query(Recipient).one().status == RecipientStatus.SENT.value
+
+    def test_schedules_follow_ups(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+        with app_db.session_scope() as session:
+            steps = sorted(f.step for f in session.query(Followup).all())
+            assert steps == [1, 2]
+
+
+class TestFollowUps:
+    def test_a_follow_up_is_delivered_exactly_once(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """The regression that started this audit.
+
+        The send-uniqueness index used to be keyed on ``recipient_id`` alone, so
+        the follow-up's ``Send`` row collided with the initial one *after* the
+        message had already gone out.  The transaction rolled back, ``sent_at``
+        was cleared, and the next tick sent it again - once a minute, for ever.
+        """
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()  # initial send, schedules follow-ups
+        assert len(worker.sender.delivered) == 1
+
+        # Make step 1 due, then let the worker run several times over.
+        with app_db.session_scope() as session:
+            campaign = session.query(Campaign).one()
+            campaign.state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+
+        for _ in range(5):
+            worker._tick()
+
+        assert len(worker.sender.delivered) == 2, "the follow-up must go out exactly once"
+        assert worker.sender.recipients == ["rh@acmetel.com.tn"] * 2
+
+        with app_db.session_scope() as session:
+            sends = sorted(session.query(Send).all(), key=lambda s: s.step)
+            assert [s.step for s in sends] == [0, 1]
+            assert all(s.status == SendStatus.SENT.value for s in sends)
+            followup = session.query(Followup).filter(Followup.step == 1).one()
+            assert followup.sent_at is not None
+            assert followup.cancelled_at is None
+
+    def test_suppression_list_stops_a_follow_up(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """Suppression means never contacted - including by a follow-up that was
+        scheduled before the address was suppressed."""
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        worker.suppression.path.write_text("rh@acmetel.com.tn\n", encoding="utf-8")
+        worker.suppression.reload()
+
+        with app_db.session_scope() as session:
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+        worker._tick()
+
+        assert len(worker.sender.delivered) == 1, "no follow-up to a suppressed address"
+        with app_db.session_scope() as session:
+            followup = session.query(Followup).filter(Followup.step == 1).one()
+            assert followup.cancelled_at is not None
+            assert "suppression" in followup.cancel_reason
+
+    def test_a_transient_error_retries_rather_than_discarding(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        with app_db.session_scope() as session:
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+
+        worker.sender.fail_with = SmtpTransientError("451 try later")
+        worker.sender.fail_times = 1
+        worker._tick()  # fails transiently
+
+        with app_db.session_scope() as session:
+            followup = session.query(Followup).filter(Followup.step == 1).one()
+            assert followup.cancelled_at is None, "one blip must not discard the follow-up"
+            assert followup.sent_at is None, "the claim is released so it can retry"
+            assert followup.attempts == 1
+
+        worker._tick()  # succeeds
+        assert len(worker.sender.delivered) == 2
+
+    def test_an_auth_error_halts_instead_of_cancelling(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """A Gmail outage used to burn through every due follow-up, cancelling
+        them one per tick with no alert."""
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        with app_db.session_scope() as session:
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+
+        worker.sender.fail_with = SmtpAuthError("535 bad credentials")
+        worker.sender.fail_times = 10
+        worker._tick()
+
+        with app_db.session_scope() as session:
+            followup = session.query(Followup).filter(Followup.step == 1).one()
+            assert followup.cancelled_at is None, "credentials are not the follow-up's fault"
+            assert followup.sent_at is None
+
+
+class TestDryRun:
+    def test_leaves_recipient_status_untouched(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """A rehearsal must not strand the whole selection in ``queued``."""
+        with app_db.session_scope() as session:
+            _seed(session, dry_run=True)
+        worker._tick()
+
+        assert worker.sender.delivered == [], "a dry run sends nothing"
+        with app_db.session_scope() as session:
+            recipient = session.query(Recipient).one()
+            assert recipient.status == RecipientStatus.QUEUED.value
+            entry = session.query(QueueEntry).one()
+            assert entry.state == QueueState.SKIPPED.value
+            assert "dry run" in entry.note
+
+    def test_previews_are_named_by_position_not_a_resettable_counter(
+        self, app_db, worker
+    ) -> None:  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            _seed(session, emails=("a@x.tn", "b@y.tn"), dry_run=True)
+        worker._tick()
+        worker._tick()
+
+        settings = get_settings()
+        files = sorted(p.name for p in (settings.preview_dir).rglob("*.eml"))
+        assert files == ["0001.eml", "0002.eml"]

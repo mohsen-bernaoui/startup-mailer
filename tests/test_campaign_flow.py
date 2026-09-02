@@ -1,0 +1,290 @@
+"""Selection, materialisation and the approval gates, against a real database.
+
+The unit tests cover the rules; these cover the promises that only hold when the
+pieces are wired together - that a hand-picked address survives, that an
+already-contacted one cannot be selected, and that a campaign cannot start
+without a preview.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.campaigns import service
+from app.campaigns.materialize import materialize
+from app.campaigns.schedule import ScheduleRequest
+from app.campaigns.selection import resolve_selection
+from app.db.models import (
+    Campaign,
+    CampaignState,
+    QueueState,
+    Recipient,
+    RecipientSource,
+    RecipientStatus,
+    SelectionMode,
+    Source,
+    Template,
+)
+from app.settings import get_settings
+
+CORPUS = [
+    ("rh@acmetel.com.tn", "clean"),
+    ("recrutement@acmetel.com.tn", "clean"),
+    ("ahmed@acmetel.com.tn", "clean"),
+    ("nadia@acmetel.com.tn", "clean"),
+    ("contact@sampleisp.tn", "clean"),
+    ("jobs@demoisp.tn", "clean"),
+    ("info@demoisp.tn", "repaired"),
+    ("maybe@unsure.tn", "suspect"),
+    ("noreply@sampleisp.tn", "clean"),
+]
+
+
+@pytest.fixture
+def seeded(app_db):  # type: ignore[no-untyped-def]
+    """One source file with a small, deliberately awkward set of addresses."""
+    with app_db.session_scope() as session:
+        source = Source(filename="demo.pdf", sha256="x", kind="pdf")
+        session.add(source)
+        session.flush()
+        for email, quality in CORPUS:
+            local, domain = email.split("@")
+            recipient = Recipient(
+                email=email,
+                source_id=source.id,
+                domain=domain,
+                local_part=local,
+                quality=quality,
+                status=RecipientStatus.NEW.value,
+            )
+            session.add(recipient)
+            session.flush()
+            # Membership lives in the join table, the way ingest writes it.
+            session.add(
+                RecipientSource(
+                    recipient_id=recipient.id, source_id=source.id, quality=quality
+                )
+            )
+    return app_db
+
+
+def _new_campaign(session, name: str = "test") -> Campaign:  # type: ignore[no-untyped-def]
+    template = session.query(Template).filter(Template.name == "en_initial").one()
+    campaign = service.create_campaign(session, name, template.id)
+    campaign.dry_run = True
+    return campaign
+
+
+class TestSelection:
+    def test_whole_source_excludes_suspects_and_says_so(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """The count has to be reported, not silently zero: it is how you know a
+        file's suspects are waiting in triage rather than simply absent."""
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=5)
+            assert "maybe@unsure.tn" not in {r.email for r in chosen}
+            assert summary.suspect_skipped == 1
+
+    def test_suspects_can_be_opted_into(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            chosen, summary = resolve_selection(
+                session, campaign, include_suspect=True, per_domain_cap=5
+            )
+            assert "maybe@unsure.tn" in {r.email for r in chosen}
+            assert summary.suspect_skipped == 0
+
+    def test_individual_picks(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            for email in ("rh@acmetel.com.tn", "jobs@demoisp.tn"):
+                service.add_selection(
+                    session, campaign, SelectionMode.INCLUDE_ONE, {"email": email}
+                )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=5)
+            assert {r.email for r in chosen} == {"rh@acmetel.com.tn", "jobs@demoisp.tn"}
+            assert summary.selected == 2
+
+    def test_exclusions_subtract_from_an_include(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            service.add_selection(
+                session, campaign, SelectionMode.EXCLUDE_ONE, {"email": "contact@sampleisp.tn"}
+            )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=5)
+            assert "contact@sampleisp.tn" not in {r.email for r in chosen}
+            assert summary.excluded == 1
+
+    def test_filter_selection(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session,
+                campaign,
+                SelectionMode.INCLUDE_FILTER,
+                {"source": "demo.pdf", "quality": ["clean"], "domain": "gnet.tn"},
+            )
+            chosen, _ = resolve_selection(session, campaign, per_domain_cap=5)
+            assert {r.email for r in chosen} == {"jobs@demoisp.tn"}
+
+    def test_already_contacted_addresses_are_dropped(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            session.query(Recipient).filter(
+                Recipient.email == "rh@acmetel.com.tn"
+            ).one().status = RecipientStatus.SENT.value
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=5)
+            assert "rh@acmetel.com.tn" not in {r.email for r in chosen}
+            assert summary.already_contacted == 1
+
+    def test_per_domain_cap_prefers_role_addresses(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=2)
+            acmetel = sorted(r.email for r in chosen if r.domain == "acmetel.com.tn")
+            # Four addresses at acmetel, capped at two, and the two role
+            # addresses win over the two personal ones.
+            assert acmetel == ["recrutement@acmetel.com.tn", "rh@acmetel.com.tn"]
+            assert summary.per_domain_trimmed == 2
+
+    def test_one_per_domain_mode(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            chosen, _ = resolve_selection(session, campaign, one_per_domain=True)
+            assert len({r.domain for r in chosen}) == len(chosen)
+
+
+class TestMaterialize:
+    def test_builds_a_numbered_queue(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            queued, _ = materialize(session, campaign, per_domain_cap=5)
+            assert queued > 0
+            positions = [entry.position for entry in campaign.queue]
+            assert positions == sorted(positions)
+
+    def test_rebuilding_leaves_settled_entries_alone(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            materialize(session, campaign, per_domain_cap=5)
+            first = campaign.queue[0]
+            first.state = QueueState.SENT.value
+            sent_recipient = first.recipient_id
+            session.flush()
+
+            materialize(session, campaign, per_domain_cap=5)
+            still_sent = [e for e in campaign.queue if e.state == QueueState.SENT.value]
+            assert len(still_sent) == 1
+            assert still_sent[0].recipient_id == sent_recipient
+
+
+class TestApprovalGates:
+    def test_cannot_approve_without_a_preview(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            service.set_schedule(
+                session, campaign, ScheduleRequest(daily_quota=10), settings, 10
+            )
+            service.build_queue(session, campaign, settings)
+
+            check = service.check_approval(session, campaign, settings)
+            assert not check.ok
+            assert any("preview" in problem for problem in check.problems)
+            with pytest.raises(service.CampaignError, match="preview"):
+                service.approve(session, campaign, settings)
+
+    def test_approves_once_every_gate_is_satisfied(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            assert campaign.state == CampaignState.QUEUED.value
+            # Queued recipients are flagged so another campaign cannot claim them.
+            assert all(
+                entry.recipient.status == RecipientStatus.QUEUED.value
+                for entry in campaign.queue
+                if entry.state == QueueState.PENDING.value
+            )
+
+    def test_stop_releases_the_queued_addresses(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            service.stop(session, campaign)
+            assert campaign.state == CampaignState.STOPPED.value
+            assert all(
+                entry.recipient.status == RecipientStatus.NEW.value
+                for entry in campaign.queue
+                if entry.state == QueueState.PENDING.value
+            )
+
+    def test_kill_switch_stops_everything(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            assert service.kill_all(session, "test") == 1
+            assert campaign.state == CampaignState.STOPPED.value
+
+    def test_large_campaigns_need_a_typed_confirmation(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        settings.confirm_threshold = 1  # every campaign counts as large
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            with pytest.raises(service.CampaignError, match="Type"):
+                service.approve(session, campaign, settings, confirmation="wrong")
+            check = service.check_approval(session, campaign, settings)
+            service.approve(session, campaign, settings, confirmation=check.confirmation_token)
+            assert campaign.state == CampaignState.QUEUED.value
+
+    def test_a_draft_cannot_be_edited_once_approved(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            with pytest.raises(service.CampaignError, match="only drafts"):
+                service.add_selection(
+                    session, campaign, SelectionMode.INCLUDE_ONE, {"email": "jobs@demoisp.tn"}
+                )
+
+
+def _prepare(session, settings):  # type: ignore[no-untyped-def]
+    """A campaign with every gate satisfied except approval itself."""
+    from datetime import datetime
+
+    campaign = _new_campaign(session)
+    service.add_selection(session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"})
+    service.set_schedule(session, campaign, ScheduleRequest(daily_quota=10), settings, 10)
+    service.build_queue(session, campaign, settings)
+    campaign.previewed_at = datetime.now()
+    session.flush()
+    return campaign
