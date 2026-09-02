@@ -1,0 +1,34 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+data/
+*.db
+*.sqlite3
+*.eml
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+.agents/
+.claude/
+.codegraph/
+skills-lock.json
+
+.vscode/
+.idea/
+
+# input corpus and resume are bind-mounted at runtime, never baked into the image
+Start Up mails/
+resume.pdf
+emails.json
+emails1.json

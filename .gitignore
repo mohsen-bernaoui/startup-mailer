@@ -1,0 +1,42 @@
+# --- secrets ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- runtime data (db dumps, previews, backups, generated json) -------------
+data/
+*.db
+*.sqlite3
+*.eml
+
+# --- personal documents -----------------------------------------------------
+resume.pdf
+
+# --- python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- editors / os -----------------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.swp
+
+# --- agent tooling (not part of the project) --------------------------------
+.agents/
+.claude/
+.codegraph/
+skills-lock.json
