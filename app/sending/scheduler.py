@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import blocklist
 from app.campaigns import service
 from app.db.engine import session_scope
 from app.db.models import (
@@ -49,6 +50,7 @@ from app.db.repositories import (
     due_followups,
     next_pending_entry,
     next_queued_campaign,
+    next_send_step,
     recent_bounce_rate,
     record_event,
     running_campaign,
@@ -59,7 +61,6 @@ from app.logging import get_logger
 from app.notify import NotificationDispatcher, Severity
 from app.sending import followups, policy
 from app.sending.broadcast import broadcaster
-from app.sending.policy import Suppression
 from app.sending.smtp_client import (
     GmailSender,
     SmtpAuthError,
@@ -69,7 +70,7 @@ from app.sending.smtp_client import (
     write_preview,
 )
 from app.sending.templates import followup_template, render
-from app.settings import Settings
+from app.settings import Settings, parse_time
 
 log = get_logger(__name__)
 
@@ -83,7 +84,6 @@ class Worker:
         self.settings = settings
         self.dispatcher = dispatcher
         self.sender = GmailSender(settings)
-        self.suppression = Suppression(settings.suppression_file)
         self.rng = random.Random()
 
         self._stop = asyncio.Event()
@@ -97,6 +97,9 @@ class Worker:
 
         self.last_tick: datetime | None = None
         self.last_error: str = ""
+        #: When the next message is expected.  Exposed so the dashboard can show
+        #: a real countdown instead of guessing from the configured delay.
+        self.next_send_at: datetime | None = None
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -133,6 +136,7 @@ class Worker:
         while not self._stop.is_set():
             try:
                 delay = await asyncio.to_thread(self._tick)
+                self.next_send_at = datetime.now() + timedelta(seconds=delay)
                 self.last_error = ""
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -195,6 +199,15 @@ class Worker:
                 return IDLE_SECONDS
 
             now = datetime.now(self.settings.timezone)
+
+            # The schedule's start date used to be validated, stored and shown in
+            # the plan preview - and never read here, so a campaign dated for
+            # next week began sending the moment it was approved.
+            if schedule.start_date is not None and now.date() < schedule.start_date:
+                self.next_send_at = datetime.combine(
+                    schedule.start_date, parse_time(schedule.window_start)
+                )
+                return _seconds_until(now, schedule.start_date)
 
             window = policy.in_send_window(
                 now, schedule.window_start, schedule.window_end, schedule.weekdays
@@ -287,11 +300,13 @@ class Worker:
             return 1.0
 
         # The same gate the campaign path uses.  Without this, an address added
-        # to the suppression list after its first message still received every
-        # follow-up - while the docs promise suppression means never contacted.
+        # to the blacklist after its first message still received every
+        # follow-up - while the docs promise blacklisting means never contacted.
         blocked = policy.is_blocked_address(recipient.email, self.settings.gmail_user)
-        if blocked or self.suppression.blocks(recipient.email):
-            self._cancel_followup(session, followup, blocked or "on suppression list")
+        entry = blocklist.find(session, recipient.email)
+        if blocked or entry is not None:
+            reason = blocked or (entry.describe() if entry else "blacklisted")
+            self._cancel_followup(session, followup, reason)
             return 1.0
 
         try:
@@ -468,8 +483,10 @@ class Worker:
         blocked = policy.is_blocked_address(recipient.email, self.settings.gmail_user)
         if blocked:
             return blocked
-        if self.suppression.blocks(recipient.email):
-            return "on suppression list"
+        # Final backstop: catches anything blacklisted after this queue was built.
+        entry = blocklist.find(session, recipient.email)
+        if entry is not None:
+            return entry.describe()
         if recipient.status in (
             RecipientStatus.SENT.value,
             RecipientStatus.BOUNCED.value,
@@ -589,6 +606,10 @@ class Worker:
             return "transient"
 
         self._consecutive_failures = 0
+        # A deliberate re-contact is a genuine second message, so it is recorded
+        # under its own step.  Recording it as step 0 collided with the
+        # duplicate guard, and the SAVEPOINT swallowed the conflict - the mail
+        # went out and the send-log lost it.
         self._record_send(
             session,
             campaign=campaign,
@@ -596,6 +617,7 @@ class Worker:
             template=template,
             status=SendStatus.SENT,
             response=result.response,
+            step=next_send_step(session, recipient.id),
         )
         self._settle(session, entry, QueueState.SENT, "")
         recipient.status = RecipientStatus.SENT.value
@@ -641,10 +663,19 @@ class Worker:
         try:
             savepoint.commit()
         except IntegrityError:
-            # one_send_per_recipient_step fired: this exact message was already
-            # recorded.  The guarantee held; only the duplicate row is discarded.
+            # The guarantee held and only the duplicate row is discarded - but a
+            # message really was delivered and is now unrecorded, and with steps
+            # allocated properly this can no longer happen by design. Treat it as
+            # the bug it would be rather than as routine.
             savepoint.rollback()
-            log.warning("send.duplicate_blocked", email=recipient.email, step=step)
+            log.error("send.duplicate_blocked", email=recipient.email, step=step)
+            record_event(
+                session,
+                "send.unrecorded",
+                f"A message to {recipient.email} was delivered but could not be "
+                f"recorded (step {step} already exists). The send-log is incomplete.",
+                level="critical",
+            )
 
     @staticmethod
     def _settle(session: Session, entry: QueueEntry, state: QueueState, note: str) -> None:
@@ -683,6 +714,13 @@ class Worker:
             return
         with contextlib.suppress(RuntimeError):
             self._loop.call_soon_threadsafe(broadcaster.publish, payload)
+
+
+def _seconds_until(now: datetime, day: date) -> float:
+    """Sleep until a scheduled start date, waking at least hourly so a change of
+    plan is noticed."""
+    target = datetime.combine(day, datetime.min.time(), now.tzinfo)
+    return max(60.0, min((target - now).total_seconds(), 3600.0))
 
 
 def _seconds_until_tomorrow(now: datetime) -> float:

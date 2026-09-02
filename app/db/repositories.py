@@ -192,12 +192,6 @@ def bump_daily_counter(session: Session, day: date, amount: int = 1) -> int:
     return counter.count
 
 
-def first_send_day(session: Session) -> date | None:
-    """The day sending started."""
-    stmt = select(func.min(DailyCounter.day)).where(DailyCounter.count > 0)
-    return session.execute(stmt).scalar_one_or_none()
-
-
 #: A gap this long means the account is cold again and the ramp should re-apply.
 WARMUP_RESET_AFTER_DAYS = 14
 
@@ -277,6 +271,22 @@ def campaign_progress(session: Session, campaign_id: int) -> dict[str, int]:
         "failed": counts.get(QueueState.FAILED.value, 0),
         "skipped": counts.get(QueueState.SKIPPED.value, 0),
     }
+
+
+def next_send_step(session: Session, recipient_id: int) -> int:
+    """The step a new initial send should use for this recipient.
+
+    Normally 0.  After a deliberate re-contact the address already has a step-0
+    row, and the uniqueness index would refuse a second one - so the re-contact
+    is recorded one step past whatever exists, which is what it actually is: a
+    further message, sent on purpose.
+    """
+    highest = session.execute(
+        select(func.max(Send.step)).where(
+            Send.recipient_id == recipient_id, Send.status == SendStatus.SENT.value
+        )
+    ).scalar()
+    return 0 if highest is None else int(highest) + 1
 
 
 def domain_sends(session: Session, domain: str) -> int:
@@ -426,6 +436,147 @@ def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
         .all()
     )
     return rows.get(SendStatus.BOUNCED.value, 0), rows.get(SendStatus.SENT.value, 0)
+
+
+# --- dashboard -------------------------------------------------------------
+
+
+def recent_replies(session: Session, limit: int = 8) -> list[dict[str, Any]]:
+    """Who replied, and when we last wrote to them.
+
+    The dashboard had no way to show replies because nothing queried them - and
+    a reply is the only outcome this whole system exists to produce.
+    """
+    rows = session.execute(
+        select(Recipient.email, Recipient.domain, func.max(Send.sent_at))
+        .join(Send, Send.recipient_id == Recipient.id)
+        .where(Recipient.status == RecipientStatus.REPLIED.value)
+        .group_by(Recipient.email, Recipient.domain)
+        .order_by(func.max(Send.sent_at).desc())
+        .limit(limit)
+    ).all()
+    return [
+        {"email": email, "domain": domain, "last_sent": sent.isoformat() if sent else None}
+        for email, domain, sent in rows
+    ]
+
+
+def followup_counts(session: Session, now: datetime) -> dict[str, int]:
+    """Due today, due this week, still scheduled, and cancelled."""
+    end_of_day = datetime.combine(now.date(), datetime.max.time())
+    end_of_week = end_of_day + timedelta(days=7)
+    pending = and_(Followup.sent_at.is_(None), Followup.cancelled_at.is_(None))
+
+    def count(*where: Any) -> int:
+        return int(session.execute(select(func.count(Followup.id)).where(*where)).scalar_one())
+
+    return {
+        "due_today": count(pending, Followup.due_at <= end_of_day),
+        "due_this_week": count(pending, Followup.due_at <= end_of_week),
+        "scheduled": count(pending),
+        "sent": count(Followup.sent_at.is_not(None)),
+        "cancelled": count(Followup.cancelled_at.is_not(None)),
+    }
+
+
+def overall_progress(session: Session) -> dict[str, int]:
+    """How far through the list you are, and what is left."""
+    by_status = dict(
+        session.execute(
+            select(Recipient.status, func.count(Recipient.id)).group_by(Recipient.status)
+        )
+        .tuples()
+        .all()
+    )
+    total = sum(by_status.values())
+    contacted = sum(by_status.get(s, 0) for s in UNREACHABLE)
+    triage = int(
+        session.execute(
+            select(func.count(Recipient.id)).where(
+                Recipient.quality.in_(("suspect", "repaired")),
+                Recipient.status.notin_(UNREACHABLE),
+                Recipient.triage_note == "",
+            )
+        ).scalar_one()
+    )
+    return {
+        "total": total,
+        "contacted": contacted,
+        "sent": by_status.get(RecipientStatus.SENT.value, 0),
+        "replied": by_status.get(RecipientStatus.REPLIED.value, 0),
+        "bounced": by_status.get(RecipientStatus.BOUNCED.value, 0),
+        "blocked": by_status.get(RecipientStatus.BLOCKED.value, 0),
+        "remaining": total - contacted,
+        "awaiting_triage": triage,
+    }
+
+
+def variant_performance(session: Session, campaign_id: int | None = None) -> list[dict[str, Any]]:
+    """Sent and replies per template variant, optionally for one campaign."""
+    stmt = (
+        select(
+            Template.name,
+            Template.variant,
+            func.count(Send.id),
+            func.coalesce(
+                func.sum(
+                    case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
+                ),
+                0,
+            ),
+        )
+        .join(Send, Send.template_id == Template.id)
+        .join(Recipient, Send.recipient_id == Recipient.id)
+        .where(Send.status == SendStatus.SENT.value)
+        .group_by(Template.name, Template.variant)
+        .order_by(Template.variant)
+    )
+    if campaign_id is not None:
+        stmt = stmt.where(Send.campaign_id == campaign_id)
+    return [
+        {
+            "template": name,
+            "variant": variant,
+            "sent": sent,
+            "replied": replied,
+            "reply_rate": round(replied / sent, 4) if sent else 0.0,
+        }
+        for name, variant, sent, replied in session.execute(stmt).all()
+    ]
+
+
+def queued_campaigns(session: Session, limit: int = 5) -> list[dict[str, Any]]:
+    """What runs after the current one, and when each starts."""
+    rows = list(
+        session.execute(
+            select(Campaign)
+            .where(Campaign.state.in_((CampaignState.QUEUED.value, CampaignState.PAUSED.value)))
+            .order_by(Campaign.approved_at, Campaign.id)
+            .limit(limit)
+        ).scalars()
+    )
+    return [
+        {
+            "id": campaign.id,
+            "name": campaign.name,
+            "state": campaign.state,
+            "pending": campaign_progress(session, campaign.id)["pending"],
+            "starts": (
+                campaign.schedule.start_date.isoformat()
+                if campaign.schedule and campaign.schedule.start_date
+                else None
+            ),
+            "last_error": campaign.last_error,
+        }
+        for campaign in rows
+    ]
+
+
+def last_event(session: Session, kind: str) -> datetime | None:
+    """When something last happened - used for "last inbox scan"."""
+    return session.execute(
+        select(func.max(Event.ts)).where(Event.kind == kind)
+    ).scalar_one_or_none()
 
 
 def due_followups(session: Session, now: datetime, limit: int = 50) -> list[Followup]:

@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import __version__
+from app import __version__, blocklist
 from app import logging as applog
 from app.api import api_router
 from app.api.deps import runtime
@@ -53,8 +53,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     with session_scope() as session:
         seeded = seed_defaults(session)
+        # Anything hand-written into suppression.txt becomes a real blacklist
+        # entry, so file editing keeps working and the table stays the single
+        # place the UI and the worker both look.
+        imported = blocklist.import_file(session, settings.suppression_file)
+        blocklist.apply_all(session)
     if seeded:
         log.info("templates.seeded", count=seeded)
+    if imported:
+        log.info("blocklist.imported", count=imported)
 
     problems = settings.check_ready_to_send()
     if problems:

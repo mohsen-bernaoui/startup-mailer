@@ -17,10 +17,10 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.blocklist import apply_all
 from app.db.models import Recipient, RecipientSource, RecipientStatus, Source
 from app.db.repositories import record_event
 from app.extract.build import ExtractionResult
-from app.extract.candidate import Quality
 
 #: Statuses that reflect real-world contact, and therefore outrank re-extraction.
 PROTECTED_STATUSES = frozenset(
@@ -40,6 +40,7 @@ class IngestReport:
     updated: int = 0
     protected: int = 0
     unchanged: int = 0
+    blocked: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -48,6 +49,7 @@ class IngestReport:
             "updated": self.updated,
             "protected": self.protected,
             "unchanged": self.unchanged,
+            "blocked": self.blocked,
         }
 
 
@@ -139,6 +141,10 @@ def ingest(session: Session, result: ExtractionResult) -> IngestReport:
             report.updated += changed
             report.unchanged += not changed
 
+    # Anything matching the blacklist is blocked on the way in, so re-running
+    # extraction never resurrects an address you excluded.
+    report.blocked = apply_all(session)
+
     stats = result.stats
     record_event(
         session,
@@ -168,5 +174,3 @@ def _link(
     existing.add(key)
 
 
-def quality_of(candidate_quality: str) -> Quality:
-    return Quality(candidate_quality)

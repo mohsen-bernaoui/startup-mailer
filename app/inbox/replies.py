@@ -18,6 +18,7 @@ from email.utils import parseaddr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import blocklist
 from app.db.models import Recipient, RecipientStatus, Send, SendStatus
 from app.db.repositories import record_event
 from app.inbox.bounces import BOUNCE_SENDERS
@@ -183,8 +184,15 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
 
                 phrase = opt_out_phrase(text)
                 if phrase:
-                    recipient.status = RecipientStatus.BLOCKED.value
+                    # Goes on the blacklist, not just the recipient row, so it
+                    # survives re-extraction and is visible with its reason.
                     recipient.optout_phrase = phrase[:255]
+                    blocklist.block_recipient(
+                        session,
+                        recipient,
+                        reason=f'replied "{phrase}"',
+                        source=blocklist.OPTOUT,
+                    )
                     followups.cancel_for(session, recipient.id, "opted out")
                     report.opt_outs.append(sender)
                     continue
