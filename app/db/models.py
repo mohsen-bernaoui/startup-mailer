@@ -170,6 +170,33 @@ class RecipientSource(Base):
     __table_args__ = (Index("ix_recipient_sources_source", "source_id", "quality"),)
 
 
+class BlocklistEntry(Base):
+    """One address or domain that must never be contacted.
+
+    There used to be two mechanisms that did not agree: a ``BLOCKED`` recipient
+    status, excluded when a selection was resolved, and ``data/suppression.txt``,
+    read only by the worker at the instant of sending. So a blacklisted address
+    still looked selectable, still counted toward the selection, still entered
+    the queue and still appeared in the list you approved - then vanished
+    silently. You approved 400 and mailed 380.
+
+    This table is now the single source of truth. Adding an entry marks matching
+    recipients ``BLOCKED``, which the existing selection filter already honours,
+    so the exclusion is visible everywhere rather than only at the last moment.
+    """
+
+    __tablename__ = "blocklist"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: An address (``rh@x.tn``) or a bare domain (``competitor.com``).
+    pattern: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    kind: Mapped[str] = mapped_column(String(8))  # email | domain
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    #: manual | optout | bounce | imported
+    source: Mapped[str] = mapped_column(String(16), default="manual", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
 class Template(Base):
     __tablename__ = "templates"
 
