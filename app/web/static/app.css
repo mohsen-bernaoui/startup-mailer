@@ -153,6 +153,47 @@ pre {
   white-space: pre-wrap; word-break: break-word;
 }
 
+/* Dashboard: three panels across on a wide screen, stacked when narrow. */
+.dash-row {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+}
+.dash-row > .panel { margin-bottom: 0; }
+.dash-row + .panel, .dash-row + .dash-row { margin-top: 16px; }
+
+.big { font-size: 34px; font-weight: 600; line-height: 1.05; letter-spacing: -0.02em; }
+.mini { margin-top: 10px; font-size: 13px; }
+.mini > div { padding: 2px 0; }
+
+.bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  margin: 10px 0;
+}
+.bar > span { display: block; height: 100%; background: var(--accent); }
+
+.kv { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 14px; }
+
+h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
+     color: var(--muted); margin: 16px 0 6px; }
+
+#drawer {
+  position: fixed;
+  top: 0; right: 0; bottom: 0;
+  width: min(460px, 100%);
+  overflow-y: auto;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.3);
+  padding: 20px;
+  z-index: 50;
+}
+#drawer ul { padding-left: 18px; margin: 4px 0; }
+
 #toast {
   position: fixed; right: 18px; bottom: 18px; z-index: 100;
   display: flex; flex-direction: column; gap: 8px; max-width: 420px;

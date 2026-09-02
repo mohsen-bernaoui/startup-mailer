@@ -13,7 +13,9 @@
       <button data-view="dashboard" class="active">Dashboard</button>
       <button data-view="recipients">Recipients</button>
       <button data-view="campaign">Campaign</button>
+      <button data-view="templates">Message</button>
       <button data-view="suspects">Triage</button>
+      <button data-view="blocklist">Blacklist</button>
       <button data-view="stats">Stats</button>
       <button data-view="settings">Settings</button>
     </nav>
@@ -25,14 +27,47 @@
   <main>
     <!-- ================= DASHBOARD ================= -->
     <section id="dashboard" class="active">
+      <!-- Outcomes first: replies are the only thing this exists to produce. -->
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Replies</h2>
+          <div id="dash-replies"></div>
+        </div>
+        <div class="panel">
+          <h2>List health</h2>
+          <div id="dash-bounces"></div>
+        </div>
+        <div class="panel">
+          <h2>Progress</h2>
+          <div id="dash-progress"></div>
+        </div>
+      </div>
+
       <div class="panel">
         <h2>Today</h2>
-        <div class="grid" id="dash-stats"></div>
+        <div class="grid" id="dash-today"></div>
       </div>
+
       <div class="panel">
         <h2>Active campaign</h2>
         <div id="dash-campaign" class="note">Nothing running.</div>
+        <div id="dash-queued" style="margin-top:12px"></div>
       </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Follow-ups</h2>
+          <div class="grid" id="dash-followups"></div>
+        </div>
+        <div class="panel">
+          <h2>Health</h2>
+          <div id="dash-health"></div>
+          <div class="row" style="margin-top:10px">
+            <button id="dash-scan">Scan inbox now</button>
+          </div>
+        </div>
+      </div>
+
       <div class="panel">
         <h2>Live activity</h2>
         <div class="log" id="live-log"><div class="note">Waiting for events…</div></div>
@@ -40,6 +75,82 @@
       <div class="panel">
         <h2>Recent events</h2>
         <div class="log" id="event-log"></div>
+      </div>
+    </section>
+
+    <!-- ================= MESSAGE / TEMPLATES ================= -->
+    <section id="templates">
+      <div class="panel">
+        <h2>Templates</h2>
+        <p class="note">
+          What actually gets sent. The company name is used only when the domain
+          identifies one — an address at Gmail or an ISP gets wording with no
+          name rather than a wrong one.
+        </p>
+        <div class="row">
+          <div style="min-width:320px">
+            <label for="t-select">Editing</label>
+            <select id="t-select" style="width:100%"></select>
+          </div>
+          <div><label for="t-sample">Preview against</label>
+            <input id="t-sample" value="rh@groupe-acmetel.net" style="width:220px"></div>
+          <button id="t-render">Preview</button>
+          <button id="t-save" class="primary">Save</button>
+        </div>
+        <p class="note" style="margin-top:8px">
+          Variables: <span class="mono">{{ sender_name }} {{ role }} {{ company }}
+          {{ domain }} {{ email }} {{ reply_to }}</span> —
+          wrap company-specific wording in
+          <span class="mono">{% if company %}…{% endif %}</span>.
+        </p>
+      </div>
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Edit</h2>
+          <label for="t-subject">Subject</label>
+          <input id="t-subject" style="width:100%">
+          <label for="t-body" style="margin-top:10px">Body</label>
+          <textarea id="t-body" rows="18"></textarea>
+        </div>
+        <div class="panel">
+          <h2>Preview</h2>
+          <div id="t-preview" class="note">Press Preview to render.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= BLACKLIST ================= -->
+    <section id="blocklist">
+      <div class="panel">
+        <h2>Never contact</h2>
+        <p class="note">
+          An entry takes effect immediately and everywhere: matching addresses are
+          marked blocked, disappear from the recipients table, and are subtracted
+          from every campaign selection <em>before</em> you approve it — not
+          skipped silently at the moment of sending.
+        </p>
+        <div class="row">
+          <div style="min-width:300px">
+            <label for="b-pattern">Address or domain</label>
+            <input id="b-pattern" placeholder="rh@company.tn  or  @competitor.com" style="width:100%">
+          </div>
+          <div style="min-width:240px">
+            <label for="b-reason">Reason (optional)</label>
+            <input id="b-reason" placeholder="asked me not to" style="width:100%">
+          </div>
+          <button id="b-add" class="primary">Block</button>
+          <button id="b-import">Re-read suppression.txt</button>
+        </div>
+        <p class="note" id="b-summary" style="margin-top:10px"></p>
+      </div>
+      <div class="panel">
+        <h2>Entries</h2>
+        <div class="scroll wide-scroll">
+          <table>
+            <thead><tr><th>Pattern</th><th>Kind</th><th>Reason</th><th>Added by</th><th></th></tr></thead>
+            <tbody id="b-body"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -96,11 +207,12 @@
 
       <div class="panel">
         <h2>Addresses <span class="note" id="rec-total"></span></h2>
+        <p class="note">Click a row to see everything that has happened to it.</p>
         <div class="scroll wide-scroll">
           <table>
             <thead>
               <tr><th style="width:34px"></th><th>Email</th><th>Domain</th>
-                  <th>Quality</th><th>Status</th><th>Source</th></tr>
+                  <th>Quality</th><th>Status</th><th>Source</th><th style="width:150px"></th></tr>
             </thead>
             <tbody id="rec-body"></tbody>
           </table>
@@ -183,6 +295,7 @@
           <button id="a-approve" class="primary">Approve and start</button>
           <button id="c-pause">Pause</button>
           <button id="c-resume">Resume</button>
+          <button id="c-clone">Clone</button>
           <button id="c-stop" class="danger">Stop</button>
         </div>
         <div id="a-out" style="margin-top:12px"></div>
@@ -198,6 +311,15 @@
           Addresses the extractor could not resolve with confidence, shown next to the raw text
           that was actually in the file. Decisions stick — re-running extraction will not ask again.
         </p>
+        <div class="row">
+          <div style="min-width:280px">
+            <label for="sus-reason">Show</label>
+            <select id="sus-reason" style="width:100%"></select>
+          </div>
+          <div class="note" id="sus-summary" style="min-width:320px"></div>
+        </div>
+      </div>
+      <div class="panel">
         <div class="scroll wide-scroll">
           <table>
             <thead>
@@ -236,6 +358,9 @@
           <button id="set-smtp">Verify Gmail login</button>
           <button id="set-notify">Send test WhatsApp</button>
           <button id="set-extract">Re-scan source files</button>
+          <a id="set-export" href="/api/export.csv" download>
+            <button type="button">Export CSV</button>
+          </a>
         </div>
       </div>
       <div class="panel">

@@ -17,6 +17,7 @@ const state = {
   picks: new Set(),
   filters: {},
   sources: [],
+  templates: [],
   stream: null,
 };
 
@@ -61,7 +62,9 @@ function show(view) {
     dashboard: loadDashboard,
     recipients: loadRecipients,
     campaign: loadCampaigns,
+    templates: loadTemplates,
     suspects: loadSuspects,
+    blocklist: loadBlocklist,
     stats: loadStats,
     settings: loadSettings,
   };
@@ -92,26 +95,110 @@ function onClick(id, fn) {
 
 async function loadDashboard() {
   const data = await api('/dashboard');
-  const today = data.today;
+  const { today, progress, replies, bounces, health, followups } = data;
 
-  $('dash-stats').replaceChildren(
-    stat(today.sent, 'sent today'),
-    stat(today.allowed ? 'open' : 'closed', 'daily allowance', today.reason),
-    stat(data.window.open ? 'open' : 'closed', 'send window', data.window.reason),
-    stat(today.warmup_day === null ? 'off' : `day ${today.warmup_day + 1}`, 'warm-up'),
-    stat(data.worker.running ? 'running' : 'stopped', 'worker', data.worker.last_error),
+  // --- outcomes -----------------------------------------------------------
+  $('dash-replies').replaceChildren(
+    el('div', { className: 'big ok' }, replies.total),
+    el('div', { className: 'k' }, `replies · ${pct(replies.rate)} of everything sent`),
+    replies.recent.length
+      ? el('div', { className: 'mini' }, ...replies.recent.map((r) =>
+          el('div', {}, el('span', { className: 'mono' }, r.email),
+             el('span', { className: 'note' }, `  ${ago(r.last_sent)}`))))
+      : el('p', { className: 'note' }, 'None yet. They arrive as the inbox is scanned.'),
   );
 
+  $('dash-bounces').replaceChildren(
+    el('div', { className: `big ${bounces.rate > 0.05 ? 'bad' : ''}` }, bounces.total),
+    el('div', { className: 'k' }, `bounced · ${pct(bounces.rate)} bounce rate`),
+    el('div', { className: 'mini note' },
+      el('div', {}, `${progress.blocked} blacklisted`),
+      el('div', {}, `${progress.awaiting_triage} awaiting triage`),
+      bounces.rate > 0.05
+        ? el('div', { className: 'bad' }, 'Above 5% - the list needs cleaning.')
+        : ''),
+  );
+
+  $('dash-progress').replaceChildren(
+    el('div', { className: 'big' }, `${progress.contacted} / ${progress.total}`),
+    el('div', { className: 'k' }, `contacted · ${progress.percent}%`),
+    bar(progress.percent),
+    el('div', { className: 'mini note' },
+      el('div', {}, `${progress.remaining} remaining`),
+      progress.days_left_at_current_pace
+        ? el('div', {}, `about ${progress.days_left_at_current_pace} sending days left`)
+        : ''),
+  );
+
+  // --- right now ----------------------------------------------------------
+  $('dash-today').replaceChildren(
+    stat(`${today.sent} / ${today.ceiling}`, 'sent today',
+         today.allowed ? '' : today.reason),
+    stat(countdown(data.next_send_at), 'next send'),
+    stat(data.window.open ? 'open' : 'closed', `window ${data.window.start}-${data.window.end}`,
+         data.window.open ? data.window.weekdays : data.window.reason),
+    stat(today.warmup_day === null ? 'off'
+         : `day ${today.warmup_day + 1}`, 'warm-up',
+         today.warmup_day !== null && today.warmup_day < today.warmup_rungs
+           ? `capped at ${today.ceiling}` : 'full quota'),
+    stat(data.timezone, 'timezone', (data.now || '').replace('T', ' ').slice(11, 16)),
+  );
+
+  // --- campaigns ----------------------------------------------------------
   const campaign = data.active_campaign;
   $('dash-campaign').replaceChildren(
     campaign
       ? el('div', {},
-          el('strong', {}, `#${campaign.id} ${campaign.name}`),
-          campaign.dry_run ? el('span', { className: 'tag warn' }, ' dry run') : '',
+          el('div', {},
+            el('strong', {}, `#${campaign.id} ${campaign.name}`),
+            el('span', { className: `tag ${campaign.state}` }, ` ${campaign.state}`),
+            campaign.dry_run ? el('span', { className: 'tag warn' }, ' dry run') : '',
+            campaign.ab_test ? el('span', { className: 'tag' }, ' A/B') : ''),
+          bar(campaign.progress.total
+            ? (campaign.progress.sent / campaign.progress.total) * 100 : 0),
           el('div', { className: 'note' },
             `${campaign.progress.sent} sent · ${campaign.progress.pending} pending · ` +
-            `${campaign.progress.failed} failed · ${campaign.progress.skipped} skipped`))
+            `${campaign.progress.failed} failed · ${campaign.progress.skipped} skipped`),
+          campaign.starts
+            ? el('p', { className: 'warn' }, `Scheduled to start ${campaign.starts}.`) : '',
+          campaign.last_error
+            ? el('p', { className: 'bad' }, `Paused: ${campaign.last_error}`) : '',
+          campaign.variants.length > 1
+            ? el('div', { className: 'mini note' }, ...campaign.variants.map((v) =>
+                el('div', {}, `variant ${v.variant}: ${v.sent} sent, ` +
+                              `${v.replied} replies (${pct(v.reply_rate)})`)))
+            : '')
       : el('span', { className: 'note' }, 'Nothing running.'),
+  );
+
+  $('dash-queued').replaceChildren(
+    data.queued.length
+      ? el('div', { className: 'note' }, 'Next up: ',
+          ...data.queued.map((c) => el('div', {},
+            `#${c.id} ${c.name} — ${c.pending} recipients` +
+            (c.starts ? `, starts ${c.starts}` : '') +
+            (c.state === 'paused' ? `  (paused${c.last_error ? ': ' + c.last_error : ''})` : ''))))
+      : '',
+  );
+
+  // --- follow-ups and health ----------------------------------------------
+  $('dash-followups').replaceChildren(
+    stat(followups.due_today, 'due today'),
+    stat(followups.due_this_week, 'due this week'),
+    stat(followups.scheduled, 'scheduled'),
+    stat(followups.sent, 'sent'),
+    stat(followups.cancelled, 'cancelled', 'replied or bounced'),
+  );
+
+  $('dash-health').replaceChildren(
+    line('Gmail', health.ready ? 'ok' : 'not ready', health.ready),
+    line('WhatsApp', health.notify_backend, health.notify_backend !== 'none'),
+    line('IMAP', health.imap_enabled ? (health.last_inbox_scan
+      ? `last reply ${ago(health.last_inbox_scan)}` : 'no replies yet') : 'disabled',
+      health.imap_enabled),
+    line('Worker', health.worker_running ? 'running' : 'stopped', health.worker_running),
+    ...health.problems.map((p) => el('div', { className: 'bad note' }, `x ${p}`)),
+    health.worker_error ? el('div', { className: 'bad note' }, health.worker_error) : '',
   );
 
   $('event-log').replaceChildren(...data.events.map((e) =>
@@ -121,12 +208,50 @@ async function loadDashboard() {
   connectStream();
 }
 
+const pct = (rate) => `${((rate || 0) * 100).toFixed(1)}%`;
+
+function bar(percent) {
+  const filled = Math.max(0, Math.min(100, Math.round(percent || 0)));
+  return el('div', { className: 'bar' }, el('span', { style: `width:${filled}%` }));
+}
+
+function line(label, value, ok) {
+  return el('div', { className: 'kv' },
+    el('span', { className: 'note' }, label),
+    el('span', { className: ok ? 'ok' : 'warn' }, value));
+}
+
+function ago(iso) {
+  if (!iso) return '';
+  const seconds = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (seconds < 90) return 'just now';
+  if (seconds < 5400) return `${Math.round(seconds / 60)}m ago`;
+  if (seconds < 172800) return `${Math.round(seconds / 3600)}h ago`;
+  return `${Math.round(seconds / 86400)}d ago`;
+}
+
+function countdown(iso) {
+  if (!iso) return 'idle';
+  const seconds = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  if (seconds <= 0) return 'now';
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.round(seconds / 3600)}h`;
+}
+
 function stat(value, key, hint = '') {
   return el('div', { className: 'stat' },
     el('div', { className: 'n' }, value),
     el('div', { className: 'k' }, key),
     hint ? el('div', { className: 'note' }, hint) : '');
 }
+
+onClick('dash-scan', async () => {
+  toast('Scanning the inbox…', 'warn', 3000);
+  const result = await api('/inbox/scan', { method: 'POST' });
+  toast(result.summary, 'ok', 9000);
+  await loadDashboard();
+});
 
 function connectStream() {
   if (state.stream) return;
@@ -158,7 +283,9 @@ async function loadSources() {
   select.replaceChildren(el('option', { value: '' }, 'All files'));
   data.sources.forEach((s) => select.append(
     el('option', { value: s.filename },
-       `${s.filename}  (${s.available} available, ${s.suspect} suspect)`)));
+       s.duplicate_of
+         ? `${s.filename}  (identical to ${s.duplicate_of})`
+         : `${s.filename}  (${s.available} available, ${s.suspect} suspect)`)));
 }
 
 function currentFilters() {
@@ -190,15 +317,72 @@ async function loadRecipients() {
       box.checked ? state.picks.add(r.email) : state.picks.delete(r.email);
       renderSelection();
     };
+    const actions = el('td', {},
+      r.status === 'blocked'
+        ? el('button', { onclick: guard(() => bulkAction([r.email], 'unblock')) }, 'Unblock')
+        : el('button', { onclick: guard(() => bulkAction([r.email], 'block')) }, 'Block'),
+      ' ',
+      el('button', { className: 'ghost', onclick: guard(() => showHistory(r.id)) }, 'History'),
+    );
     return el('tr', { className: r.selectable ? '' : 'unselectable' },
       el('td', {}, box),
       el('td', { className: 'mono' }, r.email),
       el('td', { className: 'mono' }, r.domain),
       el('td', {}, el('span', { className: `tag ${r.quality}` }, r.quality)),
-      el('td', {}, el('span', { className: `tag ${r.status}` }, r.status)),
-      el('td', { className: 'note' }, r.source));
+      el('td', {},
+        el('span', { className: `tag ${r.status}` }, r.status),
+        r.optout_phrase ? el('div', { className: 'note' }, r.optout_phrase) : ''),
+      el('td', { className: 'note' }, r.source),
+      actions);
   }));
   renderSelection();
+}
+
+async function bulkAction(emails, action) {
+  const body = { emails, action };
+  if (action === 'block') {
+    const reason = prompt(`Never contact ${emails[0]}?\nReason (optional):`, '');
+    if (reason === null) return;
+    body.reason = reason;
+  }
+  await api('/recipients/bulk', { method: 'POST', body });
+  toast(`${emails.length} address(es) ${action}ed`);
+  await loadRecipients();
+}
+
+async function showHistory(id) {
+  const r = await api(`/recipients/${id}`);
+  const rows = [];
+  rows.push(el('p', { className: 'mono' }, r.email));
+  if (r.blocked_by) rows.push(el('p', { className: 'bad' }, r.blocked_by));
+  rows.push(el('p', { className: 'note' },
+    `Appears in: ${r.appears_in.join(', ') || 'no source file'}`));
+  if (r.raw && r.raw !== r.email) {
+    rows.push(el('p', { className: 'note mono' }, `Raw in file: ${r.raw}`));
+  }
+  rows.push(el('h3', {}, 'Messages'));
+  rows.push(r.sends.length
+    ? el('ul', {}, ...r.sends.map((s) => el('li', { className: 'note' },
+        `step ${s.step} · ${s.status} · ${(s.sent_at || '').replace('T', ' ').slice(0, 16)}` +
+        (s.campaign_id ? ` · campaign #${s.campaign_id}` : ''))))
+    : el('p', { className: 'note' }, 'Never contacted.'));
+  rows.push(el('h3', {}, 'Follow-ups'));
+  rows.push(r.followups.length
+    ? el('ul', {}, ...r.followups.map((f) => el('li', { className: 'note' },
+        `step ${f.step} · due ${(f.due_at || '').slice(0, 10)}` +
+        (f.sent_at ? ' · sent' : f.cancelled_at ? ` · cancelled (${f.cancel_reason})` : ' · pending'))))
+    : el('p', { className: 'note' }, 'None scheduled.'));
+  openDrawer(rows);
+}
+
+function openDrawer(children) {
+  const close = () => $('drawer').remove();
+  const existing = $('drawer');
+  if (existing) existing.remove();
+  document.body.append(
+    el('div', { id: 'drawer' },
+      el('button', { className: 'ghost', onclick: close, style: 'float:right' }, 'Close'),
+      ...children));
 }
 
 function renderSelection() {
@@ -272,7 +456,21 @@ onClick('add-source', async () => {
 /* --------------------------------------------------------------- campaign */
 
 async function loadCampaigns() {
-  const [campaigns, templates] = await Promise.all([api('/campaigns'), api('/templates')]);
+  const [campaigns, templates, defaults] = await Promise.all(
+    [api('/campaigns'), api('/templates'), api('/defaults')]);
+
+  // Seed the schedule form from .env rather than from values hardcoded in the
+  // HTML, so changing DEFAULT_* actually changes what the form proposes.
+  if (!state.campaignId) {
+    $('s-quota').value = defaults.daily_quota;
+    $('s-start').value = defaults.window_start;
+    $('s-end').value = defaults.window_end;
+    $('s-days').value = defaults.weekdays;
+    $('s-delay').value = defaults.delay_seconds;
+    $('s-batch').value = defaults.batch_size;
+    $('s-pause').value = defaults.batch_pause_minutes;
+    $('s-domain').value = defaults.per_domain_cap;
+  }
 
   const select = $('c-select');
   select.replaceChildren(el('option', { value: '' }, '— select a campaign —'));
@@ -361,8 +559,12 @@ onClick('c-clear-selection', async () => {
 onClick('c-build-queue', async () => {
   if (!requireCampaign()) return;
   const result = await api(`/campaigns/${state.campaignId}/queue`, { method: 'POST' });
-  toast(`Send list built: ${result.queued} queued, ${result.already_contacted} already contacted, ` +
-        `${result.suspect_skipped} suspect skipped, ${result.per_domain_trimmed} trimmed per company`);
+  toast(
+    `Send list built: ${result.queued} queued · ${result.already_contacted} already contacted · ` +
+    `${result.blacklisted} blacklisted · ${result.suspect_skipped} suspect · ` +
+    `${result.per_domain_trimmed} trimmed per company` +
+    (result.isp_exempt ? ` · ${result.isp_exempt} kept at shared providers` : ''),
+    'ok', 12000);
   loadCampaignDetail();
 });
 
@@ -453,6 +655,14 @@ onClick('a-approve', async () => {
   } catch (error) { toast(error.message, 'bad', 12000); }
 });
 
+onClick('c-clone', async () => {
+  if (!requireCampaign()) return;
+  const clone = await api(`/campaigns/${state.campaignId}/clone`, { method: 'POST', body: {} });
+  state.campaignId = clone.id;
+  toast(`Cloned into draft #${clone.id} — edit and approve it as usual`);
+  await loadCampaigns();
+});
+
 for (const [id, action] of [['c-pause', 'pause'], ['c-resume', 'resume'], ['c-stop', 'stop']]) {
   onClick(id, async () => {
     if (!requireCampaign()) return;
@@ -474,8 +684,29 @@ onClick('kill', async () => {
 let suspectPage = 1;
 
 async function loadSuspects() {
-  const data = await api(`/recipients/suspects?page=${suspectPage}&per_page=100`);
-  $('sus-page').textContent = `page ${suspectPage} · ${data.total} to review`;
+  const reason = $('sus-reason').value;
+  const params = new URLSearchParams({ page: suspectPage, per_page: '100' });
+  if (reason === '__all__') params.set('include_unrecoverable', 'true');
+  else if (reason) params.set('reason', reason);
+
+  const data = await api(`/recipients/suspects?${params}`);
+
+  // Most of the pile is unrecoverable - domains truncated inside the source
+  // PDFs - so the default view is the rows a person can actually resolve.
+  if (!$('sus-reason').options.length) {
+    $('sus-reason').replaceChildren(
+      el('option', { value: '' }, `Needs a decision (${data.actionable})`),
+      ...data.breakdown.filter((b) => b.recoverable).map((b) =>
+        el('option', { value: b.reason === 'repaired' ? '' : b.reason },
+           `${b.reason} (${b.count})`)),
+      el('option', { value: '__all__' },
+         `Everything, including ${data.unrecoverable} unrecoverable`),
+    );
+  }
+  $('sus-summary').textContent =
+    `${data.actionable} worth reviewing · ${data.unrecoverable} unrecoverable ` +
+    '(domain truncated inside the source PDF - nothing can fix these)';
+  $('sus-page').textContent = `page ${suspectPage} of ${data.pages} · ${data.total} shown`;
   $('sus-body').replaceChildren(...data.recipients.map((r) => {
     const fixed = el('input', { value: r.email, className: 'mono', style: 'width:100%' });
     return el('tr', {},
@@ -502,8 +733,103 @@ async function decide(id, decision, corrected = '') {
   } catch (error) { toast(error.message, 'bad'); }
 }
 
+$('sus-reason').onchange = guard(() => { suspectPage = 1; return loadSuspects(); });
 onClick('sus-prev', () => { if (suspectPage > 1) { suspectPage--; return loadSuspects(); } });
 onClick('sus-next', () => { suspectPage++; return loadSuspects(); });
+
+/* -------------------------------------------------------------- templates */
+
+async function loadTemplates() {
+  const data = await api('/templates');
+  state.templates = data.templates;
+  const select = $('t-select');
+  select.replaceChildren(...data.templates.map((t) =>
+    el('option', { value: t.id }, `${t.name} — ${t.kind} (variant ${t.variant})`)));
+  showTemplate();
+}
+
+function showTemplate() {
+  const template = state.templates.find((t) => String(t.id) === $('t-select').value)
+    || state.templates[0];
+  if (!template) return;
+  $('t-select').value = String(template.id);
+  $('t-subject').value = template.subject;
+  $('t-body').value = template.body;
+}
+
+$('t-select').onchange = showTemplate;
+
+onClick('t-render', async () => {
+  const id = $('t-select').value;
+  const email = $('t-sample').value.trim() || 'rh@example.tn';
+  const result = await api(`/templates/${id}/render?email=${encodeURIComponent(email)}`,
+    { method: 'POST' });
+  $('t-preview').replaceChildren(
+    el('p', { className: 'note mono' },
+       `To: ${result.to}` + (result.company ? `   Company: ${result.company}`
+                                            : '   (no company name for this domain)')),
+    el('p', { className: 'note mono' }, `Subject: ${result.subject}`),
+    el('pre', {}, result.body),
+  );
+});
+
+onClick('t-save', async () => {
+  const template = state.templates.find((t) => String(t.id) === $('t-select').value);
+  if (!template) return;
+  await api(`/templates/${template.id}`, {
+    method: 'PUT',
+    body: {
+      name: template.name,
+      subject: $('t-subject').value,
+      body: $('t-body').value,
+      variant: template.variant,
+      step: template.step,
+      active: true,
+    },
+  });
+  toast('Saved. The next preview and every future send use this.');
+  await loadTemplates();
+});
+
+/* -------------------------------------------------------------- blacklist */
+
+async function loadBlocklist() {
+  const data = await api('/blocklist');
+  $('b-summary').textContent =
+    `${data.total} entries, blocking ${data.recipients_blocked} addresses in the list.`;
+  $('b-body').replaceChildren(...data.entries.map((entry) =>
+    el('tr', {},
+      el('td', { className: 'mono' }, entry.pattern),
+      el('td', {}, el('span', { className: 'tag' }, entry.kind)),
+      el('td', { className: 'note' }, entry.reason || '—'),
+      el('td', { className: 'note' }, entry.source),
+      el('td', {}, el('button', {
+        onclick: guard(async () => {
+          const result = await api(`/blocklist/${encodeURIComponent(entry.pattern)}`,
+            { method: 'DELETE' });
+          toast(`Lifted — ${result.recipients_released} address(es) released`);
+          await loadBlocklist();
+        }),
+      }, 'Unblock')))));
+}
+
+onClick('b-add', async () => {
+  const pattern = $('b-pattern').value.trim();
+  if (!pattern) return toast('Enter an address or a domain', 'warn');
+  const result = await api('/blocklist', {
+    method: 'POST', body: { pattern, reason: $('b-reason').value.trim() },
+  });
+  toast(`${result.pattern} blocked — ${result.recipients_blocked} address(es) removed from the list`);
+  $('b-pattern').value = '';
+  $('b-reason').value = '';
+  await loadBlocklist();
+});
+
+onClick('b-import', async () => {
+  const result = await api('/blocklist/import', { method: 'POST' });
+  toast(`Imported ${result.imported} new entries, blocking ${result.recipients_blocked}`);
+  await loadBlocklist();
+});
 
 /* ------------------------------------------------------------------ stats */
 
