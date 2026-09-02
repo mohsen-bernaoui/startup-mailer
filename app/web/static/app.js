@@ -192,12 +192,16 @@ async function loadDashboard() {
 
   $('dash-health').replaceChildren(
     line('Gmail', health.ready ? 'ok' : 'not ready', health.ready),
-    line('WhatsApp', health.notify_backend, health.notify_backend !== 'none'),
+    line('Alerts', health.notify_backend || 'none', health.notify_backend !== 'none'),
     line('IMAP', health.imap_enabled ? (health.last_inbox_scan
       ? `last reply ${ago(health.last_inbox_scan)}` : 'no replies yet') : 'disabled',
       health.imap_enabled),
     line('Worker', health.worker_running ? 'running' : 'stopped', health.worker_running),
+    // Blockers stop a campaign being approved; warnings never do.  Shown
+    // differently so an unconfigured alert channel is not mistaken for the
+    // reason nothing is sending.
     ...health.problems.map((p) => el('div', { className: 'bad note' }, `x ${p}`)),
+    ...(health.warnings || []).map((w) => el('div', { className: 'warn note' }, `! ${w}`)),
     health.worker_error ? el('div', { className: 'bad note' }, health.worker_error) : '',
   );
 
@@ -880,8 +884,10 @@ async function loadSettings() {
       ? el('p', { className: 'ok' }, 'Ready to send.')
       : el('p', { className: 'bad' }, 'Cannot send yet:'),
     ...ready.problems.map((p) => el('p', { className: 'bad' }, `x ${p}`)),
+    // Warnings never gate approval, so they read as advice rather than failure.
+    ...(ready.warnings || []).map((w) => el('p', { className: 'warn' }, `! ${w}`)),
     el('p', { className: 'note' },
-       `Notifications: ${health.notifications.backend} · timezone ${health.timezone}`),
+       `Alerts: ${health.notifications.active || 'none'} · timezone ${health.timezone}`),
   );
   $('set-suppression').value = suppression.content;
 }
@@ -893,8 +899,12 @@ onClick('set-smtp', async () => {
 
 onClick('set-notify', async () => {
   const result = await api('/notify/test', { method: 'POST' });
-  toast(result.delivered ? 'Sent — check your phone' : result.hint,
+  // Name the channels: with both email and WhatsApp configured, "sent" alone
+  // does not say which one you should go and look at.
+  const where = (result.configured || []).join(' + ') || 'nothing';
+  toast(result.delivered ? `Sent via ${where} — go and look` : result.hint,
         result.delivered ? 'ok' : 'bad', 12000);
+  await loadSettings();
 });
 
 onClick('set-extract', async () => {
