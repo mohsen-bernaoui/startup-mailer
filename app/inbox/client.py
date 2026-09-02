@@ -9,9 +9,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from email.message import Message
+from email.utils import parseaddr
 
 from app.logging import get_logger
-from app.settings import Settings
+from app.settings import NOTIFICATION_HEADER, Settings
 
 log = get_logger(__name__)
 
@@ -63,6 +64,26 @@ def fetch(connection: imaplib.IMAP4_SSL, uid: bytes) -> Message | None:
         if isinstance(part, tuple) and part[1]:
             return email.message_from_bytes(part[1])
     return None
+
+
+def is_own_mail(message: Message, settings: Settings) -> bool:
+    """True for mail this application sent to itself.
+
+    The ``email`` notification backend delivers into the very mailbox these
+    scanners read, so our own alerts would otherwise be walked, parsed and
+    counted on every scan.  The dangerous case - a notification being mistaken
+    for a reply - is already prevented by the join against a ``SENT`` row, but
+    relying on that is relying on an accident: it holds only for as long as you
+    never mail yourself as a recipient.  The header makes it explicit, and the
+    sender check covers anything sent before this existed.
+    """
+    if message.get(NOTIFICATION_HEADER):
+        return True
+    sender = parseaddr(message.get("From", ""))[1].strip().lower()
+    if not sender:
+        return False
+    own = {a.strip().lower() for a in (settings.gmail_user, settings.reply_to) if a.strip()}
+    return sender in own
 
 
 def body_text(message: Message, limit: int = 20000) -> str:

@@ -18,7 +18,14 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Followup, Recipient, RecipientStatus, Send, SendStatus
 from app.db.repositories import record_event
-from app.inbox.client import ImapError, body_text, fetch, mailbox, search_since
+from app.inbox.client import (
+    ImapError,
+    body_text,
+    fetch,
+    is_own_mail,
+    mailbox,
+    search_since,
+)
 from app.logging import get_logger
 from app.sending import followups
 from app.settings import Settings
@@ -134,6 +141,11 @@ def scan_bounces(session: Session, settings: Settings) -> BounceReport:
             for uid in dict.fromkeys(uids):
                 message = fetch(connection, uid)
                 if message is None:
+                    continue
+                # A critical-severity notification quotes the failing address, so
+                # a bounce alert read back as a bounce would retire a recipient
+                # on the strength of our own message about it.
+                if is_own_mail(message, settings):
                     continue
                 report.scanned += 1
                 found = failed_recipient(message, settings.gmail_user)

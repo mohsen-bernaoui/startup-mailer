@@ -22,7 +22,14 @@ from app import blocklist
 from app.db.models import Recipient, RecipientStatus, Send, SendStatus
 from app.db.repositories import record_event
 from app.inbox.bounces import BOUNCE_SENDERS
-from app.inbox.client import ImapError, body_text, fetch, mailbox, search_since
+from app.inbox.client import (
+    ImapError,
+    body_text,
+    fetch,
+    is_own_mail,
+    mailbox,
+    search_since,
+)
 from app.logging import get_logger
 from app.sending import followups
 from app.settings import Settings
@@ -147,6 +154,11 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
             for uid in search_since(connection, "ALL"):
                 message = fetch(connection, uid)
                 if message is None:
+                    continue
+                # Skipped before ``scanned`` is incremented: our own alerts are
+                # not mail anyone sent us, and counting them makes the scan
+                # totals grow with every notification.
+                if is_own_mail(message, settings):
                     continue
                 report.scanned += 1
 
