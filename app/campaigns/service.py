@@ -1,0 +1,450 @@
+"""Campaign lifecycle.
+
+    draft ──approve──► queued ──worker──► running ──► done
+      ▲                   │                  │
+      └───── stop ────────┴──── pause ◄──────┘
+
+The gates on ``approve`` are the guard rails.  They live here rather than in the
+route handler so the CLI cannot bypass what the web UI enforces.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.campaigns.materialize import mark_queued, materialize, release_queued
+from app.campaigns.schedule import ScheduleError, ScheduleRequest, plan_schedule
+from app.db.models import (
+    Campaign,
+    CampaignSchedule,
+    CampaignSelection,
+    CampaignState,
+    QueueEntry,
+    QueueState,
+    SelectionMode,
+    Template,
+)
+from app.db.repositories import campaign_progress, record_event, running_campaign
+from app.settings import Settings
+
+
+class CampaignError(RuntimeError):
+    """A lifecycle transition that is not allowed."""
+
+
+@dataclass(slots=True)
+class SchedulePreview:
+    """The plan a schedule produces, in words and in numbers."""
+
+    summary: str
+    days_needed: int
+    first_send: str
+    last_send: str
+    minutes_needed: int
+    window_minutes: int
+    warnings: list[str]
+    per_day: list[dict[str, object]]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "summary": self.summary,
+            "days_needed": self.days_needed,
+            "first_send": self.first_send,
+            "last_send": self.last_send,
+            "minutes_needed": self.minutes_needed,
+            "window_minutes": self.window_minutes,
+            "warnings": self.warnings,
+            "per_day": self.per_day,
+        }
+
+
+@dataclass(slots=True)
+class ApprovalCheck:
+    """Everything standing between a draft and a live campaign."""
+
+    problems: list[str]
+    warnings: list[str]
+    total: int
+    requires_confirmation: bool
+    confirmation_token: str
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def create_campaign(session: Session, name: str, template_id: int | None = None) -> Campaign:
+    campaign = Campaign(name=name.strip() or "Untitled campaign", template_id=template_id)
+    session.add(campaign)
+    session.flush()
+    record_event(session, "campaign.created", f"Campaign #{campaign.id} '{campaign.name}' created")
+    return campaign
+
+
+def clone_campaign(session: Session, campaign: Campaign, name: str = "") -> Campaign:
+    """Copy a campaign's selection, schedule and settings into a fresh draft.
+
+    A stopped or finished campaign cannot be edited - `_assert_editable` requires
+    a draft - so without this the documented advice to "stop it and clone it into
+    a new draft" was impossible to follow and the campaign was simply dead.
+
+    Selections are copied as *intent*, so the clone re-resolves against current
+    data: anything contacted in the meantime drops out by itself.
+    """
+    clone = Campaign(
+        name=name.strip() or f"{campaign.name} (copy)",
+        template_id=campaign.template_id,
+        dry_run=campaign.dry_run,
+        ab_test=campaign.ab_test,
+    )
+    session.add(clone)
+    session.flush()
+
+    for selection in campaign.selections:
+        session.add(
+            CampaignSelection(
+                campaign_id=clone.id, mode=selection.mode, payload=dict(selection.payload or {})
+            )
+        )
+
+    if campaign.schedule is not None:
+        source = campaign.schedule
+        clone.schedule = CampaignSchedule(
+            campaign_id=clone.id,
+            daily_quota=source.daily_quota,
+            window_start=source.window_start,
+            window_end=source.window_end,
+            weekdays=source.weekdays,
+            delay_seconds=source.delay_seconds,
+            jitter=source.jitter,
+            batch_size=source.batch_size,
+            batch_pause_minutes=source.batch_pause_minutes,
+            per_domain_cap=source.per_domain_cap,
+            timezone=source.timezone,
+        )
+
+    record_event(
+        session,
+        "campaign.cloned",
+        f"Campaign #{clone.id} '{clone.name}' cloned from #{campaign.id}",
+        payload={"campaign_id": clone.id, "cloned_from": campaign.id},
+    )
+    session.flush()
+    return clone
+
+
+def get_campaign(session: Session, campaign_id: int) -> Campaign:
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None:
+        raise CampaignError(f"campaign {campaign_id} not found")
+    return campaign
+
+
+def _assert_editable(campaign: Campaign) -> None:
+    if campaign.state != CampaignState.DRAFT.value:
+        raise CampaignError(
+            f"campaign #{campaign.id} is {campaign.state}; only drafts can be edited. "
+            "Stop it first, or clone it into a new draft."
+        )
+
+
+def add_selection(
+    session: Session, campaign: Campaign, mode: SelectionMode, payload: dict[str, object]
+) -> CampaignSelection:
+    _assert_editable(campaign)
+    selection = CampaignSelection(campaign_id=campaign.id, mode=mode.value, payload=payload)
+    session.add(selection)
+    # A changed selection invalidates both gates.  Without clearing the queue
+    # stamp you could build a queue of 72, add another 500 addresses, preview,
+    # approve - and send the original 72 with no indication anything was lost.
+    campaign.previewed_at = None
+    campaign.queue_built_at = None
+    session.flush()
+    return selection
+
+
+def clear_selections(session: Session, campaign: Campaign) -> None:
+    _assert_editable(campaign)
+    for selection in list(campaign.selections):
+        session.delete(selection)
+    campaign.previewed_at = None
+    campaign.queue_built_at = None
+    session.flush()
+
+
+def set_schedule(
+    session: Session,
+    campaign: Campaign,
+    request: ScheduleRequest,
+    settings: Settings,
+    total_recipients: int,
+) -> SchedulePreview:
+    """Validate a schedule and store it, returning the plan preview."""
+    _assert_editable(campaign)
+    plan = plan_schedule(
+        request,
+        total_recipients,
+        settings.daily_cap,
+        warmup_enabled=settings.warmup_enabled,
+    )
+
+    # Assigned through the relationship, not just the foreign key: an object
+    # added by id alone leaves campaign.schedule stale for the rest of this
+    # session, and check_approval would then report "no schedule set".
+    schedule = campaign.schedule
+    if schedule is None:
+        schedule = CampaignSchedule(campaign_id=campaign.id)
+        campaign.schedule = schedule
+    schedule.daily_quota = request.daily_quota
+    schedule.window_start = request.window_start
+    schedule.window_end = request.window_end
+    schedule.weekdays = request.weekdays
+    schedule.delay_seconds = request.delay_seconds
+    schedule.jitter = request.jitter
+    schedule.batch_size = request.batch_size
+    schedule.batch_pause_minutes = request.batch_pause_minutes
+    schedule.per_domain_cap = request.per_domain_cap
+    schedule.start_date = request.start_date
+    schedule.timezone = request.timezone
+    session.add(schedule)
+    # The per-domain cap is part of the schedule and changes who is selected, so
+    # the queue must be rebuilt after this too.
+    campaign.queue_built_at = None
+    session.flush()
+
+    return SchedulePreview(
+        summary=plan.summary(total_recipients),
+        days_needed=plan.days_needed,
+        first_send=plan.first_send.isoformat(),
+        last_send=plan.last_send.isoformat(),
+        minutes_needed=plan.minutes_needed,
+        window_minutes=plan.window_minutes,
+        warnings=plan.warnings,
+        per_day=plan.per_day[:30],
+    )
+
+
+def build_queue(
+    session: Session,
+    campaign: Campaign,
+    settings: Settings,
+    *,
+    include_suspect: bool | None = None,
+    one_per_domain: bool | None = None,
+) -> dict[str, object]:
+    _assert_editable(campaign)
+    cap = campaign.schedule.per_domain_cap if campaign.schedule else (
+        settings.max_per_domain_per_campaign
+    )
+    queued, summary = materialize(
+        session,
+        campaign,
+        include_suspect=(
+            settings.include_suspect_by_default if include_suspect is None else include_suspect
+        ),
+        per_domain_cap=cap,
+        one_per_domain=(
+            settings.one_email_per_domain if one_per_domain is None else one_per_domain
+        ),
+    )
+    campaign.queue_built_at = datetime.now()
+    session.flush()
+    return {"queued": queued, **summary.as_dict()}
+
+
+def check_approval(
+    session: Session, campaign: Campaign, settings: Settings
+) -> ApprovalCheck:
+    """Every gate, evaluated at once so the UI can show a checklist."""
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    progress = campaign_progress(session, campaign.id)
+    total = progress["pending"]
+
+    if campaign.state != CampaignState.DRAFT.value:
+        problems.append(f"campaign is {campaign.state}, not a draft")
+    if total == 0:
+        problems.append("no recipients queued - build the queue first")
+    if campaign.template_id is None:
+        problems.append("no template selected")
+    elif session.get(Template, campaign.template_id) is None:
+        problems.append("selected template no longer exists")
+    if campaign.schedule is None:
+        problems.append("no schedule set")
+    if campaign.previewed_at is None:
+        problems.append("no dry-run preview has been generated for this campaign")
+    if campaign.queue_built_at is None:
+        problems.append("the selection changed since the send list was built - rebuild it")
+
+    if not campaign.dry_run:
+        problems.extend(settings.check_ready_to_send())
+
+    if campaign.schedule is not None:
+        try:
+            plan = plan_schedule(
+                _request_from(campaign.schedule),
+                total,
+                settings.daily_cap,
+                warmup_enabled=settings.warmup_enabled,
+            )
+            warnings.extend(plan.warnings)
+        except ScheduleError as exc:
+            problems.append(str(exc))
+
+    other = running_campaign(session)
+    if other is not None and other.id != campaign.id:
+        warnings.append(
+            f"campaign #{other.id} is currently running; this one will start when that finishes"
+        )
+
+    requires = total >= settings.confirm_threshold
+    return ApprovalCheck(
+        problems=problems,
+        warnings=warnings,
+        total=total,
+        requires_confirmation=requires,
+        confirmation_token=str(total),
+    )
+
+
+def approve(
+    session: Session,
+    campaign: Campaign,
+    settings: Settings,
+    confirmation: str | None = None,
+) -> ApprovalCheck:
+    """Move a draft to ``queued``.  Raises :class:`CampaignError` if a gate fails."""
+    check = check_approval(session, campaign, settings)
+    if not check.ok:
+        raise CampaignError("; ".join(check.problems))
+    if check.requires_confirmation and (confirmation or "").strip() != check.confirmation_token:
+        raise CampaignError(
+            f"this campaign will mail {check.total} people. "
+            f"Type {check.confirmation_token} to confirm."
+        )
+
+    mark_queued(session, campaign.id)
+    campaign.state = CampaignState.QUEUED.value
+    campaign.approved_at = datetime.now()
+    record_event(
+        session,
+        "campaign.approved",
+        f"Campaign #{campaign.id} '{campaign.name}' approved: {check.total} recipients",
+        payload={"campaign_id": campaign.id, "total": check.total},
+    )
+    session.flush()
+    return check
+
+
+def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
+    if campaign.state not in (CampaignState.RUNNING.value, CampaignState.QUEUED.value):
+        raise CampaignError(f"campaign #{campaign.id} is {campaign.state} and cannot be paused")
+    campaign.state = CampaignState.PAUSED.value
+    campaign.last_error = reason
+    record_event(
+        session,
+        "campaign.paused",
+        f"Campaign #{campaign.id} paused" + (f": {reason}" if reason else ""),
+        level="high" if reason else "info",
+        payload={"campaign_id": campaign.id},
+    )
+    session.flush()
+
+
+def resume(session: Session, campaign: Campaign) -> None:
+    if campaign.state != CampaignState.PAUSED.value:
+        raise CampaignError(f"campaign #{campaign.id} is {campaign.state} and cannot be resumed")
+    campaign.state = CampaignState.QUEUED.value
+    campaign.last_error = ""
+    record_event(session, "campaign.resumed", f"Campaign #{campaign.id} resumed")
+    session.flush()
+
+
+def stop(session: Session, campaign: Campaign) -> None:
+    if campaign.state in (CampaignState.DONE.value, CampaignState.STOPPED.value):
+        return
+    release_queued(session, campaign.id)
+    campaign.state = CampaignState.STOPPED.value
+    campaign.finished_at = datetime.now()
+    record_event(session, "campaign.stopped", f"Campaign #{campaign.id} stopped")
+    session.flush()
+
+
+def finish(session: Session, campaign: Campaign) -> None:
+    # Release anything still flagged `queued`.  Only `stop` and `kill_all` used
+    # to do this, so recipients whose entry ended skipped or failed stayed
+    # `queued` for ever - and a dry run, which skips every entry, stranded its
+    # whole selection permanently.
+    release_queued(session, campaign.id)
+    campaign.state = CampaignState.DONE.value
+    campaign.finished_at = datetime.now()
+    progress = campaign_progress(session, campaign.id)
+    record_event(
+        session,
+        "campaign.finished",
+        f"Campaign #{campaign.id} finished - {progress['sent']} sent, "
+        f"{progress['failed']} failed, {progress['skipped']} skipped",
+        payload={"campaign_id": campaign.id, **progress},
+    )
+    session.flush()
+
+
+def kill_all(session: Session, reason: str = "manual kill switch") -> int:
+    """Stop everything now.  The panic button."""
+    active = list(
+        session.execute(
+            select(Campaign).where(
+                Campaign.state.in_(
+                    [
+                        CampaignState.RUNNING.value,
+                        CampaignState.QUEUED.value,
+                        CampaignState.PAUSED.value,
+                    ]
+                )
+            )
+        ).scalars()
+    )
+    for campaign in active:
+        release_queued(session, campaign.id)
+        campaign.state = CampaignState.STOPPED.value
+        campaign.finished_at = datetime.now()
+        campaign.last_error = reason
+    record_event(
+        session,
+        "kill_switch",
+        f"Kill switch: stopped {len(active)} campaign(s) - {reason}",
+        level="critical",
+    )
+    session.flush()
+    return len(active)
+
+
+def _request_from(schedule: CampaignSchedule) -> ScheduleRequest:
+    return ScheduleRequest(
+        daily_quota=schedule.daily_quota,
+        window_start=schedule.window_start,
+        window_end=schedule.window_end,
+        weekdays=schedule.weekdays,
+        delay_seconds=schedule.delay_seconds,
+        jitter=schedule.jitter,
+        batch_size=schedule.batch_size,
+        batch_pause_minutes=schedule.batch_pause_minutes,
+        per_domain_cap=schedule.per_domain_cap,
+        start_date=schedule.start_date if isinstance(schedule.start_date, date) else None,
+        timezone=schedule.timezone,
+    )
+
+
+def queue_states(session: Session, campaign_id: int) -> dict[str, int]:
+    rows = session.execute(
+        select(QueueEntry.state).where(QueueEntry.campaign_id == campaign_id)
+    ).scalars()
+    counts: dict[str, int] = {state.value: 0 for state in QueueState}
+    for state in rows:
+        counts[state] = counts.get(state, 0) + 1
+    return counts
