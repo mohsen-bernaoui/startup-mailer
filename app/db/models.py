@@ -130,6 +130,16 @@ class Recipient(Base):
     repair_rule: Mapped[str] = mapped_column(String(255), default="")
     suspect_reason: Mapped[str] = mapped_column(String(64), default="")
     triage_note: Mapped[str] = mapped_column(Text, default="")
+    #: What was decided in triage: ``kept`` | ``fixed`` | ``dropped``, empty when
+    #: never reviewed.
+    #:
+    #: The note alone used to carry this, as free prose ("rejected in triage"),
+    #: which meant the only way to ask "show me what I dropped" was to pattern
+    #: match on a sentence a user can overwrite. A decision the product acts on
+    #: belongs in the model, not inside a comment field.
+    triage_decision: Mapped[str] = mapped_column(
+        String(16), default="", server_default="", index=True
+    )
     #: The phrase that caused an automatic opt-out block, so a wrong one is
     #: visible and reversible instead of silently losing a company.
     optout_phrase: Mapped[str] = mapped_column(String(255), default="")

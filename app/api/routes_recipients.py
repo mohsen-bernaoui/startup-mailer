@@ -18,6 +18,7 @@ from app.db.repositories import (
     list_recipients,
     record_event,
 )
+from app.extract.tlds import is_tld
 from app.sending import followups
 
 router = APIRouter(prefix="/recipients", tags=["recipients"])
@@ -38,6 +39,7 @@ def _serialise(recipient: Recipient, source_names: dict[int, str]) -> dict[str, 
         "repair_rule": recipient.repair_rule,
         "suspect_reason": recipient.suspect_reason,
         "triage_note": recipient.triage_note,
+        "triage_decision": recipient.triage_decision,
         # Why this address is blocked.  Written since the opt-out fix and read
         # by nothing until now, so a wrongly blocked company stayed invisible.
         "optout_phrase": recipient.optout_phrase,
@@ -144,9 +146,32 @@ def bulk(session: SessionDep, payload: BulkAction) -> dict[str, Any]:
 
 
 class TriageDecision(BaseModel):
-    decision: Literal["approve", "reject", "fix"]
+    decision: Literal["approve", "reject", "fix", "restore"]
     corrected_email: str = ""
     note: str = ""
+
+
+def _blocked_by_triage_only(session: Any, recipient: Recipient) -> str:
+    """``""`` when a triage decision may lift this block, otherwise the reason it
+    may not.
+
+    A dropped address and a blacklisted one both sit at ``BLOCKED``, and undoing
+    a triage drop must never quietly undo either of the two decisions that are
+    not triage's to reverse: an explicit blacklist entry, and someone replying to
+    ask not to be contacted. Restoring an opt-out would mail a person who said no.
+    """
+    if recipient.optout_phrase:
+        return (
+            f"{recipient.email} asked not to be contacted "
+            f'("{recipient.optout_phrase}"). That is not a triage decision to undo.'
+        )
+    entry = blocklist.find(session, recipient.email)
+    if entry is not None:
+        return (
+            f"{recipient.email} is on the blacklist ({entry.describe()}). "
+            "Lift it on the Blacklist screen if that is what you want."
+        )
+    return ""
 
 
 #: Addresses whose domain was truncated inside the source PDF. Nothing can
@@ -161,6 +186,7 @@ def suspects(
     session: SessionDep,
     reason: str | None = None,
     include_unrecoverable: bool = False,
+    decided: Literal["dropped", "kept", "fixed", "any"] | None = None,
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=100, ge=1, le=MAX_PAGE_SIZE),
 ) -> dict[str, Any]:
@@ -168,15 +194,30 @@ def suspects(
 
     Shown with the original damaged string next to our reading of it, so a
     decision takes a glance rather than an investigation.
+
+    ``decided`` looks at what has already been reviewed instead of what is
+    waiting. Without it a decision was final in practice: a dropped address left
+    the only screen that listed it, so a mis-drop or a typo in a correction could
+    not be found again, let alone undone. Omitted, the behaviour is exactly as
+    before - the queue of undecided addresses.
     """
-    base = select(Recipient).where(
-        Recipient.quality.in_(("suspect", "repaired")),
-        Recipient.status.notin_(UNREACHABLE),
-        Recipient.triage_note == "",
-    )
+    if decided:
+        # Reviewed rows are excluded from the default view by both the note and
+        # the status, so looking at them means dropping both filters. The quality
+        # filter goes too: a corrected address is `clean` now, and it is
+        # precisely the one you may want to correct again.
+        base = select(Recipient).where(Recipient.triage_decision != "")
+        if decided != "any":
+            base = base.where(Recipient.triage_decision == decided)
+    else:
+        base = select(Recipient).where(
+            Recipient.quality.in_(("suspect", "repaired")),
+            Recipient.status.notin_(UNREACHABLE),
+            Recipient.triage_note == "",
+        )
     if reason:
         base = base.where(Recipient.suspect_reason == reason)
-    elif not include_unrecoverable:
+    elif not include_unrecoverable and not decided:
         base = base.where(Recipient.suspect_reason.notin_(UNRECOVERABLE_REASONS))
 
     total = int(
@@ -208,6 +249,19 @@ def suspects(
     )
     unrecoverable = sum(breakdown.get(r, 0) for r in UNRECOVERABLE_REASONS)
 
+    # How much has been reviewed, and how much of that was dropped. Reported
+    # always, so the filter can offer "show me what I dropped" with a real count
+    # beside it rather than an option that might lead to an empty screen.
+    reviewed = dict(
+        session.execute(
+            select(Recipient.triage_decision, func.count(Recipient.id))
+            .where(Recipient.triage_decision != "")
+            .group_by(Recipient.triage_decision)
+        )
+        .tuples()
+        .all()
+    )
+
     return {
         "total": total,
         "page": page,
@@ -215,6 +269,13 @@ def suspects(
         "pages": max(1, -(-total // per_page)),
         "actionable": sum(breakdown.values()) - unrecoverable,
         "unrecoverable": unrecoverable,
+        "decided": decided,
+        "reviewed": {
+            "dropped": reviewed.get("dropped", 0),
+            "kept": reviewed.get("kept", 0),
+            "fixed": reviewed.get("fixed", 0),
+            "total": sum(reviewed.values()),
+        },
         "breakdown": [
             {
                 "reason": key or "repaired",
@@ -297,17 +358,39 @@ def triage(session: SessionDep, recipient_id: int, decision: TriageDecision) -> 
     if recipient is None:
         raise HTTPException(status_code=404, detail="recipient not found")
 
+    warning = ""
     if decision.decision == "approve":
         recipient.quality = "clean"
         recipient.suspect_reason = ""
         recipient.triage_note = decision.note or "approved manually"
+        recipient.triage_decision = "kept"
     elif decision.decision == "reject":
         recipient.status = RecipientStatus.BLOCKED.value
         recipient.triage_note = decision.note or "rejected in triage"
+        recipient.triage_decision = "dropped"
+    elif decision.decision == "restore":
+        # Putting back something dropped by mistake. Previously impossible: the
+        # address left the only screen that listed it and there was no way back.
+        refusal = _blocked_by_triage_only(session, recipient)
+        if refusal:
+            raise HTTPException(status_code=409, detail=refusal)
+        if recipient.status == RecipientStatus.BLOCKED.value:
+            recipient.status = RecipientStatus.NEW.value
+        recipient.triage_note = ""
+        recipient.triage_decision = ""
+        record_event(
+            session,
+            "triage.restored",
+            f"{recipient.email} put back into the list",
+            payload={"recipient_id": recipient.id},
+        )
     else:
         corrected = decision.corrected_email.strip().lower()
-        if "@" not in corrected:
-            raise HTTPException(status_code=400, detail="corrected_email must be an address")
+        if "@" not in corrected or corrected.startswith("@") or corrected.endswith("@"):
+            raise HTTPException(
+                status_code=400,
+                detail="a corrected address needs a local part and a domain, like rh@company.tn",
+            )
         clash = (
             session.execute(select(Recipient).where(Recipient.email == corrected))
             .scalars()
@@ -317,11 +400,46 @@ def triage(session: SessionDep, recipient_id: int, decision: TriageDecision) -> 
             raise HTTPException(
                 status_code=409, detail=f"{corrected} already exists as recipient {clash.id}"
             )
+        # Correcting an address you had dropped is a change of mind about the
+        # drop, so it comes back into the list - but only if the block came from
+        # triage, never if it came from the blacklist or an opt-out.
+        if recipient.status == RecipientStatus.BLOCKED.value:
+            refusal = _blocked_by_triage_only(session, recipient)
+            if refusal:
+                raise HTTPException(status_code=409, detail=refusal)
+            recipient.status = RecipientStatus.NEW.value
         recipient.email = corrected
         recipient.local_part, recipient.domain = corrected.split("@", 1)
         recipient.quality = "clean"
         recipient.suspect_reason = ""
         recipient.triage_note = decision.note or "corrected manually"
+        recipient.triage_decision = "fixed"
+        warning = _undeliverable_warning(corrected)
 
     return {"id": recipient.id, "email": recipient.email, "quality": recipient.quality,
-            "status": recipient.status}
+            "status": recipient.status, "triage_decision": recipient.triage_decision,
+            "warning": warning}
+
+
+def _undeliverable_warning(email: str) -> str:
+    """Say so when a saved address cannot resolve, without refusing it.
+
+    Accepting a correction marks the address ``clean``, which makes it
+    selectable and therefore mailable. Pressing Save on an unedited row is the
+    easy mistake - it looks like confirming, and it silently promotes something
+    like ``emk@demoisp.industrie`` into the send list, where it hard-bounces and
+    costs exactly the sender reputation this application exists to protect.
+
+    A warning rather than a rejection: an internal or newly delegated domain is
+    the operator's call, not this function's.
+    """
+    domain = email.split("@", 1)[1] if "@" in email else ""
+    if "." not in domain:
+        return f"{email} has no dot in its domain, so it cannot be delivered."
+    label = domain.rsplit(".", 1)[-1]
+    if not is_tld(label):
+        return (
+            f'"{label}" is not a real top-level domain, so {email} will almost '
+            "certainly bounce. Saved anyway - drop it if that was not intended."
+        )
+    return ""
