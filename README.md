@@ -1,0 +1,274 @@
+# Startup Mailer
+
+Extracts contact addresses out of a folder of scraped company directories, then
+drips a job application over a slice of them from your own Gmail — slowly, with a
+permanent record of who was contacted, follow-ups, bounce and reply detection,
+and WhatsApp alerts so the whole thing can be left running and watched from a
+phone.
+
+---
+
+## Quick start
+
+```bash
+cp .env.example .env          # then edit it - see "Gmail setup" below
+mkdir -p data                 # the container writes previews and backups here
+docker compose up -d --build
+open http://localhost:8000
+```
+
+The UI is published on `127.0.0.1` only. There is no login, so exposing it on
+the network would let anyone reach it start a campaign as you; if you need
+access from elsewhere, put it behind a tunnel rather than changing the port
+binding.
+
+On Linux, `data/` must be writable by the container. Compose runs the app as
+`${UID}:${GID}`, so `UID=$(id -u) GID=$(id -g) docker compose up -d` is the
+reliable form; the entrypoint fails with a clear message if it cannot write.
+
+First run, in order:
+
+1. **Settings → Re-scan source files.** Reads all 34 files in `Start Up mails/`
+   and loads the addresses. Takes about a minute.
+2. **Settings → Send test WhatsApp.** Prove alerts work before anything depends
+   on them.
+3. **Settings → Verify Gmail login.** Catches a wrong App Password now rather
+   than at 2am.
+4. **Campaign → Create**, tick **dry run**, and walk the four steps. Open the
+   `.eml` files it writes to `data/preview/` and check the CV is attached.
+5. Only then create a real campaign.
+
+---
+
+## Gmail setup
+
+Gmail will reject your normal account password. You need an **App Password**,
+which requires 2-Step Verification:
+
+1. Google Account → Security → turn on **2-Step Verification**
+2. Google Account → Security → **App passwords**
+3. Create one for "Mail", copy the 16 characters into `GMAIL_APP_PASSWORD`
+
+`IMAP_ENABLED=true` uses the same credentials to read your inbox for bounces and
+replies. IMAP must be enabled in Gmail settings (it is, by default).
+
+### Limits worth taking seriously
+
+A free Gmail account is capped around **500 recipients a day**, and sustained
+bulk patterns get accounts suspended well before that number. This application
+will not exceed 400/day whatever the configuration says, warns above 150, and
+ramps a new account up gradually (10 → 20 → 40 → 80 → your quota) over the first
+days. **Leave the warm-up on.** Losing the account costs far more than a slow
+first week.
+
+---
+
+## WhatsApp alerts
+
+Three backends; pick one with `NOTIFY_BACKEND`.
+
+**CallMeBot** (default — free, no account). One-time pairing you must do by hand:
+
+1. Save **+34 621 331 709** to your phone contacts.
+2. WhatsApp that number exactly: `I allow callmebot to send me messages`
+3. It replies with an API key → `CALLMEBOT_APIKEY`, and your number →
+   `WHATSAPP_TO`.
+
+Rate-limited to roughly one message a minute, so alerts are batched and merged.
+Third-party and best-effort.
+
+**Twilio** — reliable, paid. The sandbox session expires every 72 hours, so a
+long-running deployment needs a paid number.
+
+**Meta Cloud API** — official and free for service messages, but needs a Meta
+Business account and app review.
+
+What triggers a message: campaign started / batch done / finished, daily cap
+reached, **a reply arrives** (high priority), a bounce spike, an SMTP auth
+failure or failure streak (critical, ignores quiet hours), app restart, and a
+09:00 daily digest. Quiet hours default to 22:00–08:00.
+
+---
+
+## How a campaign works
+
+Nothing is sent until you approve a **materialised list** of exactly who gets
+mailed. Four steps:
+
+**1 · Selection** — the Recipients tab is a filterable table over every
+extracted address. Add a whole file, add everything matching the current filter,
+or tick individual checkboxes to hand-pick specific addresses. Picks survive
+paging and filter changes. Already-contacted addresses are greyed out and cannot
+be selected.
+
+**2 · Message** — pick a template and generate a preview. Real messages, real
+recipients, written to `data/preview/` as `.eml` files you can open. **A campaign
+cannot be approved without this.**
+
+Two variants ship. Tick **A/B test** when creating a campaign and it alternates
+between them, with the reply rate for each shown on the Stats page — after a few
+hundred sends that is the difference between knowing which pitch works and
+guessing.
+
+The greeting names the company only when the domain actually identifies one.
+For an address at Gmail, Planet or another provider — 22% of this corpus — the
+message simply omits it, because "I came across Gmail" is a clearer sign of a
+mass mailing than no name at all.
+
+**3 · Schedule** — emails per day, the time window, weekdays, seconds between
+messages, batch size and pause, and the per-company cap. The plan comes back in
+plain language: *"412 recipients · 50/day · Mon–Fri 09:00–17:00 · finishes around
+Thu 25 Sep"*.
+
+**4 · Review and approve** — see the numbered send list, run the readiness
+check, then approve. Over 100 recipients you must type the count to confirm.
+
+### The guard rails
+
+| | |
+|---|---|
+| **Feasibility** | A schedule that cannot fit is refused with the arithmetic. 200/day at 90s needs 5h of window. |
+| **Warm-up** | New accounts are capped at 10 → 20 → 40 → 80 for the first days. |
+| **Hard ceiling** | 400/day, regardless of configuration. Warning above 150. |
+| **No duplicates** | A Postgres partial unique index makes a second send to the same address impossible — not "the UI prevents it". |
+| **One at a time** | A second partial index allows only one campaign in `running`. |
+| **Dry-run gate** | No preview, no approval. |
+| **Typed confirmation** | Above 100 recipients, type the count. |
+| **Fresh queue** | Changing the selection or schedule invalidates the send list; approval refuses a stale one. |
+| **Auto-pause** | 5 consecutive failures, a bounce rate over 20%, or an auth error pauses the campaign and sends a critical alert. |
+| **Blocklist** | `noreply@`, `postmaster@`, `abuse@` and friends, plus your own address and `data/suppression.txt` — applied to follow-ups too. |
+| **Suspects excluded** | Addresses the extractor could not resolve are opt-in only. |
+| **Kill switch** | One button, always visible, stops everything. |
+
+---
+
+## The extraction problem, and what was done about it
+
+The source PDFs are scraped directory tables with no separator between cells, so
+addresses arrive welded to their neighbours:
+
+```
+admi.mpt@sampleisp.tnComposants        ->  admi.mpt@sampleisp.tn
+emploi-sst@samplesys.comstages          ->  emploi-sst@samplesys.com
+first-last@acmetel.com.tnsampletal    ->  first-last@acmetel.com.tn
+sample-edu.eusam.taylor@sample-edu.eu   ->  sam.taylor@sample-edu.eu
+```
+
+Three rules, in decreasing order of confidence:
+
+- **Domain trimming.** A domain whose last label is a real TLD is left alone.
+  One that is not gets cut at the longest known TLD prefix. Longest-first is
+  load-bearing: shortest-first turns `samplesys.comstages` into `samplesys.co`.
+- **Local-part trimming.** Only fires when the welded-on prefix is a domain the
+  corpus produced elsewhere. Without that evidence it does nothing — a naive
+  version of this rule mangled 585 good addresses, turning `john.smith` into
+  `kik` because `.re` is a TLD.
+- **Leading numbers.** Row numbers and phone numbers are stripped only from
+  addresses that are *already invalid*, so `2m.samplemetal@gmail.com` is left
+  alone.
+
+Anything unresolvable goes to the **Triage** tab with the raw string next to our
+reading of it, and is never mailed by default.
+
+### Results on this corpus
+
+| | before | after |
+|---|---|---|
+| Unique sendable addresses | 3,281 | **6,170** |
+| `american companies.xls` | 0 (silent failure) | **2,115** |
+| `emails-emploi.docx` | 0 (unsupported) | **579** |
+| Addresses with glued-on junk | 88 | **0** |
+| Read errors | invisible | **0, and reported** |
+
+The two files contributing zero were the largest single data loss in the
+original script: `.xls` was routed to `openpyxl`, which cannot read the legacy
+format, and the exception was swallowed by a blanket `except`.
+
+Some addresses are genuinely unrecoverable — several PDFs truncate the email
+column at ten characters *in the source document* (`taoufik.kh`, `astunisie@`).
+No extraction mode recovers those; they are marked suspect rather than guessed at.
+
+---
+
+## Command line
+
+Everything in the UI is scriptable, through the same code path:
+
+```bash
+docker compose exec app mailer extract                 # rescan the corpus
+docker compose exec app mailer sources                 # per-file counts
+docker compose exec app mailer recipients --source "STARTUPSTECH.pdf" --local rh
+docker compose exec app mailer campaign new "TN startups" --source "STARTUPSTECH.pdf"
+docker compose exec app mailer campaign pick 1 --email rh@acmetel.com.tn
+docker compose exec app mailer campaign schedule 1 --per-day 50 --window 09:00-17:00
+docker compose exec app mailer campaign preview 1
+docker compose exec app mailer campaign approve 1 --confirm 412
+docker compose exec app mailer campaign clone 1 "second pass"
+docker compose exec app mailer status
+docker compose exec app mailer scan-inbox
+docker compose exec app mailer export --out data/applications.csv
+docker compose exec app mailer kill                    # stop everything
+```
+
+---
+
+## Running it forever
+
+`restart: unless-stopped` on both services and all state in Postgres. A restart
+mid-campaign resumes at the next unsent address — guaranteed by the
+`one_send_per_recipient_step` index, not by hoping.
+
+- **Healthcheck**: `/api/health/live`, which returns 503 only for what a restart
+  actually repairs — a dead worker or an unreachable database. Its staleness
+  threshold is derived from the campaign's own batch pause, so a fifteen-minute
+  gap between batches is not mistaken for a hang. `/api/health` is the detailed,
+  always-200 view the dashboard reads.
+- **Graceful shutdown**: `SIGTERM` finishes the in-flight message and commits.
+- **Crash-loop guard**: more than 5 restarts in 10 minutes triggers a warning and
+  a 5-minute cooldown instead of spinning.
+- **Backups**: nightly `pg_dump` to `data/backups/`, 14 days retained.
+
+Missing credentials do **not** stop the container: dry runs are meant to work
+before Gmail is set up. What they stop is approving a live campaign — the
+readiness check is an approval gate, and the Settings page lists whatever is
+still missing.
+
+> **`docker compose down -v` deletes the database volume**, and with it the
+> record of everyone you have already contacted. Use `docker compose down`.
+
+---
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+ruff check app/ && mypy app/
+DATABASE_URL="sqlite:///data/dev.db" python -m app.cli extract
+```
+
+SQLite is supported for local work; Postgres is what runs in Docker. The engine
+is a connection-string choice — everything above `app/db/engine.py` is agnostic.
+
+### Layout
+
+```
+app/
+  extract/     readers per format, matcher, repair rules, validation
+  campaigns/   selection, schedule feasibility, materialisation, lifecycle
+  sending/     SMTP, templates, pacing policy, the endless worker
+  inbox/       bounce and reply scanning
+  notify/      WhatsApp backends behind one protocol
+  api/ web/    HTTP surface and the vanilla-JS UI
+  db/          models, migrations, query helpers
+```
+
+---
+
+## Deliverability
+
+Worth more than pacing for staying out of spam folders, and all of it is already
+how the templates are built: plain text with no HTML part, no tracking pixels, no
+shortened links, a real subject line, the company's name in the greeting, and a
+genuine opt-out line. Replying "no" marks the recipient blocked automatically —
+the templates promise that, so it is enforced in code.
