@@ -14,8 +14,9 @@ from email.message import Message
 import pytest
 
 from app.inbox.bounces import failed_recipient
-from app.inbox.client import body_text
+from app.inbox.client import body_text, is_own_mail
 from app.inbox.replies import is_auto_reply, is_opt_out, opt_out_phrase
+from app.settings import NOTIFICATION_HEADER, Settings
 
 OWN = "owner@gmail.com"
 DEAD = "rh@deadcompany.tn"
@@ -214,3 +215,37 @@ class TestAutoReply:
         assert not is_auto_reply(
             "Re: Application", {}, "Thanks, can you come in on Thursday?"
         )
+
+
+class TestOwnMail:
+    """The ``email`` notification backend delivers into the very mailbox these
+    scanners read.  Without a way to recognise our own alerts, every scan walks
+    them - and a bounce alert quotes the address that bounced, so the bounce
+    scanner could retire a recipient on the strength of our own message about it.
+    """
+
+    def _settings(self) -> Settings:
+        return Settings(
+            gmail_user="me@gmail.com",
+            reply_to="me@gmail.com",
+            database_url="sqlite:///./test.db",
+            notify_backend="none",
+        )
+
+    def test_a_notification_is_recognised_by_its_header(self) -> None:
+        message = email.message_from_string(
+            f"From: someone@else.tn\n{NOTIFICATION_HEADER}: 1\n\nbody\n"
+        )
+        assert is_own_mail(message, self._settings())
+
+    def test_mail_from_our_own_address_is_recognised(self) -> None:
+        """Covers anything sent before the header existed."""
+        message = email.message_from_string("From: Me <me@gmail.com>\n\nbody\n")
+        assert is_own_mail(message, self._settings())
+
+    def test_a_real_reply_is_not_our_own_mail(self) -> None:
+        message = email.message_from_string("From: rh@acmetel.com.tn\n\nInterested\n")
+        assert not is_own_mail(message, self._settings())
+
+    def test_an_empty_sender_is_not_ours(self) -> None:
+        assert not is_own_mail(email.message_from_string("\nbody\n"), self._settings())

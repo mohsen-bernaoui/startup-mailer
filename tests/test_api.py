@@ -74,6 +74,25 @@ class TestDashboardShape:
         assert {"contacted", "remaining", "percent", "blocked"} <= set(data["progress"])
         assert {"due_today", "due_this_week", "scheduled"} <= set(data["followups"])
 
+    def test_warnings_are_separate_from_blockers(self, client) -> None:  # type: ignore[no-untyped-def]
+        """An unconfigured notification channel must be visible without being
+        counted as a reason the campaign cannot send."""
+        health = client.get("/api/dashboard").json()["health"]
+        assert "warnings" in health
+        assert health["ready"] == (not health["problems"])
+
+
+class TestNotificationReadiness:
+    def test_a_missing_whatsapp_key_does_not_make_the_app_not_ready(self, client) -> None:  # type: ignore[no-untyped-def]
+        readiness = client.get("/api/health").json()["send_readiness"]
+        assert not [p for p in readiness["problems"] if "callmebot" in p.lower()]
+
+    def test_the_test_button_names_the_channels(self, client) -> None:  # type: ignore[no-untyped-def]
+        """With more than one channel configured, "delivered" alone does not say
+        which one to go and look at."""
+        body = client.post("/api/notify/test").json()
+        assert {"delivered", "backend", "configured", "unconfigured", "hint"} <= set(body)
+
 
 class TestBlocklistEndpoints:
     def test_add_list_and_remove(self, client) -> None:  # type: ignore[no-untyped-def]
