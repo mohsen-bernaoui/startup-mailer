@@ -18,6 +18,7 @@ from app.campaigns.schedule import WARMUP_LADDER, warmup_quota
 from app.db.models import Campaign, Recipient, Send, Template
 from app.db.repositories import (
     campaign_progress,
+    daily_activity,
     followup_counts,
     last_event,
     overall_progress,
@@ -28,6 +29,7 @@ from app.db.repositories import (
     send_stats,
     sending_days_before,
     sends_today,
+    status_breakdown,
     variant_performance,
 )
 from app.sending import policy
@@ -222,6 +224,15 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "variants": variant_performance(session, campaign.id),
         },
         "queued": queued_campaigns(session),
+        # --- charts ----------------------------------------------------------
+        # Served with the rest of the page rather than from their own endpoint:
+        # they are read on every refresh, and a second round trip would let the
+        # numbers above and the picture below disagree by one poll interval.
+        "charts": {
+            "daily": daily_activity(session, days=30),
+            "statuses": status_breakdown(session),
+            "variants": variant_performance(session),
+        },
         # --- follow-ups and health ------------------------------------------
         "followups": followup_counts(session, datetime.now()),
         "health": {

@@ -479,6 +479,80 @@ def followup_counts(session: Session, now: datetime) -> dict[str, int]:
     }
 
 
+def daily_activity(session: Session, days: int = 30) -> list[dict[str, Any]]:
+    """One row per calendar day: sent, bounced, failed, and replies received.
+
+    Every day in the window is present, including the ones with nothing on them.
+    Charting only the days that have rows draws a line whose x-axis silently
+    skips weekends and pauses, which makes a stalled week look like a busy one.
+
+    Replies are counted on the day of the *send* they answer, not the day they
+    arrived: nothing records when a reply landed, and attributing it to the send
+    is what makes the two series comparable at all.
+    """
+    today = date.today()
+    start = today - timedelta(days=days - 1)
+    start_dt = datetime.combine(start, datetime.min.time())
+
+    rows = session.execute(
+        select(func.date(Send.sent_at), Send.status, func.count(Send.id))
+        .where(Send.sent_at >= start_dt)
+        .group_by(func.date(Send.sent_at), Send.status)
+    ).all()
+
+    replies = session.execute(
+        select(func.date(Send.sent_at), func.count(func.distinct(Send.recipient_id)))
+        .join(Recipient, Send.recipient_id == Recipient.id)
+        .where(Send.sent_at >= start_dt, Recipient.status == RecipientStatus.REPLIED.value)
+        .group_by(func.date(Send.sent_at))
+    ).all()
+
+    def key(value: Any) -> str:
+        # SQLite returns a string from date(); Postgres returns a date object.
+        return str(value)[:10]
+
+    tally: dict[str, dict[str, int]] = {}
+    for day, status, count in rows:
+        tally.setdefault(key(day), {})[str(status)] = int(count)
+    reply_by_day = {key(day): int(count) for day, count in replies}
+
+    series = []
+    for offset in range(days):
+        day = start + timedelta(days=offset)
+        stamp = day.isoformat()
+        counts = tally.get(stamp, {})
+        series.append(
+            {
+                "day": stamp,
+                "weekday": day.weekday(),
+                "sent": counts.get(SendStatus.SENT.value, 0),
+                "bounced": counts.get(SendStatus.BOUNCED.value, 0),
+                "failed": counts.get(SendStatus.FAILED.value, 0),
+                "replied": reply_by_day.get(stamp, 0),
+            }
+        )
+    return series
+
+
+def status_breakdown(session: Session) -> list[dict[str, Any]]:
+    """Every recipient status with a count, largest first - the whole list in one
+    picture rather than four separate numbers that do not visibly add up."""
+    rows = session.execute(
+        select(Recipient.status, func.count(Recipient.id))
+        .group_by(Recipient.status)
+        .order_by(func.count(Recipient.id).desc())
+    ).all()
+    total = sum(int(count) for _, count in rows)
+    return [
+        {
+            "status": str(status),
+            "count": int(count),
+            "share": round(int(count) / total, 4) if total else 0.0,
+        }
+        for status, count in rows
+    ]
+
+
 def overall_progress(session: Session) -> dict[str, int]:
     """How far through the list you are, and what is left."""
     by_status = dict(
