@@ -1,0 +1,437 @@
+"""Command line, with the same powers as the web UI.
+
+Every command goes through the same service functions the API uses, so a
+campaign built here obeys the identical guard rails - the CLI is a second skin,
+not a back door.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import date, datetime
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from app import logging as applog
+from app.campaigns import service
+from app.campaigns.schedule import ScheduleError, ScheduleRequest
+from app.campaigns.selection import resolve_selection
+from app.db.engine import create_all, session_scope
+from app.db.models import Recipient, SelectionMode, Template
+from app.db.repositories import (
+    RecipientFilter,
+    campaign_progress,
+    list_recipients,
+    send_stats,
+    source_summary,
+)
+from app.extract.build import extract, format_report, write_report
+from app.extract.ingest import ingest
+from app.inbox import scan_bounces, scan_replies
+from app.notify import NotificationDispatcher, Severity, build_notifier
+from app.sending.smtp_client import GmailSender
+from app.sending.templates import seed_defaults
+from app.settings import get_settings
+
+app = typer.Typer(help="Extract contact addresses and drip a job application over them.")
+campaign_app = typer.Typer(help="Build, inspect and control campaigns.")
+app.add_typer(campaign_app, name="campaign")
+
+echo = typer.echo
+
+
+def _bootstrap() -> None:
+    settings = get_settings()
+    applog.configure(settings.log_level, json_output=False)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    create_all()
+    with session_scope() as session:
+        seed_defaults(session)
+
+
+# --- extraction ------------------------------------------------------------
+
+
+@app.command("extract")
+def extract_cmd(
+    input_dir: Annotated[Path | None, typer.Option("--input", help="Folder to scan")] = None,
+    save_json: Annotated[bool, typer.Option(help="Also write data/emails_db.json")] = True,
+) -> None:
+    """Rescan the corpus and load the results into the database."""
+    _bootstrap()
+    settings = get_settings()
+    source_dir = input_dir or settings.input_dir
+    if not source_dir.exists():
+        raise typer.BadParameter(f"input folder not found: {source_dir}")
+
+    legacy = [source_dir.parent / "emails.json", source_dir.parent / "emails1.json"]
+    echo(f"Scanning {source_dir} ...")
+    result = extract(source_dir, legacy_files=[p for p in legacy if p.exists()])
+    echo(format_report(result))
+
+    if save_json:
+        path = write_report(result, settings.report_file)
+        echo(f"\nReport written to {path}")
+
+    with session_scope() as session:
+        report = ingest(session, result)
+    echo(
+        f"Database: {report.created} new, {report.updated} updated, "
+        f"{report.protected} protected (already contacted or hand-triaged)"
+    )
+
+
+# --- browsing --------------------------------------------------------------
+
+
+@app.command()
+def sources() -> None:
+    """List source files with their address counts."""
+    _bootstrap()
+    with session_scope() as session:
+        rows = source_summary(session)
+    width = max((len(r["filename"]) for r in rows), default=10)
+    for row in rows:
+        echo(
+            f"{row['filename']:<{width}}  available {row['available']:>5}  "
+            f"clean {row['clean']:>5}  repaired {row['repaired']:>4}  "
+            f"suspect {row['suspect']:>5}  contacted {row['contacted']:>5}"
+        )
+    echo(f"\n{len(rows)} sources, {sum(r['available'] for r in rows)} addresses available")
+
+
+@app.command()
+def recipients(
+    source: Annotated[str | None, typer.Option(help="Source filename")] = None,
+    quality: Annotated[str | None, typer.Option(help="clean, repaired or suspect")] = None,
+    status: Annotated[str | None, typer.Option(help="new, sent, bounced, replied, blocked")] = None,
+    domain: Annotated[str | None, typer.Option(help="Substring of the domain")] = None,
+    local: Annotated[str | None, typer.Option(help="Substring of the local part")] = None,
+    limit: int = 50,
+) -> None:
+    """Search addresses using the same filters as the web UI."""
+    _bootstrap()
+    filters = RecipientFilter(
+        source=source,
+        quality=[quality] if quality else [],
+        status=[status] if status else [],
+        domain=domain,
+        local_part=local,
+    )
+    with session_scope() as session:
+        rows = list_recipients(session, filters, limit=limit)
+        for recipient in rows:
+            echo(f"{recipient.email:<45} {recipient.quality:<9} {recipient.status}")
+        echo(f"\n{len(rows)} shown")
+
+
+# --- campaigns -------------------------------------------------------------
+
+
+@campaign_app.command("new")
+def campaign_new(
+    name: str,
+    source: Annotated[str | None, typer.Option(help="Add a whole source file")] = None,
+    quality: Annotated[str, typer.Option(help="Comma-separated qualities")] = "clean,repaired",
+    local: Annotated[str | None, typer.Option(help="Local-part filter, e.g. rh")] = None,
+    template: Annotated[str, typer.Option(help="Template name")] = "en_initial",
+    dry_run: bool = False,
+) -> None:
+    """Create a draft campaign, optionally seeded with a source or a filter."""
+    _bootstrap()
+    with session_scope() as session:
+        found = session.query(Template).filter(Template.name == template).first()
+        if found is None:
+            raise typer.BadParameter(f"template {template!r} not found")
+        campaign = service.create_campaign(session, name, found.id)
+        campaign.dry_run = dry_run
+
+        if source:
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": source}
+            )
+        if local:
+            service.add_selection(
+                session,
+                campaign,
+                SelectionMode.INCLUDE_FILTER,
+                {"local_part": local, "quality": quality.split(",")},
+            )
+        echo(f"Created campaign #{campaign.id} '{campaign.name}' (draft)")
+
+
+@campaign_app.command("pick")
+def campaign_pick(
+    campaign_id: int,
+    email: Annotated[list[str], typer.Option("--email", help="Address to include")],
+    exclude: bool = False,
+) -> None:
+    """Include or exclude individual addresses by hand."""
+    _bootstrap()
+    mode = SelectionMode.EXCLUDE_ONE if exclude else SelectionMode.INCLUDE_ONE
+    with session_scope() as session:
+        campaign = service.get_campaign(session, campaign_id)
+        applied = 0
+        for raw in email:
+            address = raw.strip().lower()
+            # A pick that matches nothing would otherwise vanish silently, and
+            # the count alone would not show it.
+            if session.query(Recipient).filter(Recipient.email == address).first() is None:
+                echo(f"! {address} is not in the database - skipped")
+                continue
+            service.add_selection(session, campaign, mode, {"email": address})
+            applied += 1
+        _, summary = resolve_selection(session, campaign)
+        echo(
+            f"{'Excluded' if exclude else 'Included'} {applied} of {len(email)} address(es); "
+            f"selection now {summary.selected} recipients"
+        )
+
+
+@campaign_app.command("schedule")
+def campaign_schedule(
+    campaign_id: int,
+    per_day: Annotated[int, typer.Option(help="Emails per day")] = 50,
+    window: Annotated[str, typer.Option(help="e.g. 09:00-17:00")] = "09:00-17:00",
+    weekdays: str = "mon,tue,wed,thu,fri",
+    delay: Annotated[int, typer.Option(help="Seconds between emails")] = 90,
+    batch_size: int = 5,
+    batch_pause: Annotated[int, typer.Option(help="Minutes between batches")] = 15,
+    per_domain: Annotated[int, typer.Option(help="Max addresses per company")] = 2,
+    start: Annotated[str | None, typer.Option(help="YYYY-MM-DD")] = None,
+) -> None:
+    """Set the pace, and print the resulting plan."""
+    _bootstrap()
+    settings = get_settings()
+    start_at, end_at = window.split("-")
+    request = ScheduleRequest(
+        daily_quota=per_day,
+        window_start=start_at.strip(),
+        window_end=end_at.strip(),
+        weekdays=weekdays,
+        delay_seconds=delay,
+        batch_size=batch_size,
+        batch_pause_minutes=batch_pause,
+        per_domain_cap=per_domain,
+        start_date=date.fromisoformat(start) if start else None,
+        timezone=settings.tz,
+    )
+    with session_scope() as session:
+        campaign = service.get_campaign(session, campaign_id)
+        chosen, _ = resolve_selection(session, campaign, per_domain_cap=per_domain)
+        try:
+            plan = service.set_schedule(session, campaign, request, settings, len(chosen))
+        except ScheduleError as exc:
+            echo(f"Refused: {exc}")
+            raise typer.Exit(code=1) from exc
+        echo(plan.summary)
+        for warning in plan.warnings:
+            echo(f"  ! {warning}")
+
+
+@campaign_app.command("queue")
+def campaign_queue(campaign_id: int) -> None:
+    """Materialise the send list so it can be reviewed."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        campaign = service.get_campaign(session, campaign_id)
+        result = service.build_queue(session, campaign, settings)
+    echo(json.dumps(result, indent=2))
+
+
+@campaign_app.command("preview")
+def campaign_preview(campaign_id: int, samples: int = 3) -> None:
+    """Render sample messages to disk.  Required before approval."""
+    _bootstrap()
+    settings = get_settings()
+    from app.sending.smtp_client import build_message, write_preview
+    from app.sending.templates import render
+
+    with session_scope() as session:
+        campaign = service.get_campaign(session, campaign_id)
+        template = session.get(Template, campaign.template_id) if campaign.template_id else None
+        if template is None:
+            raise typer.BadParameter("campaign has no template")
+        chosen, _ = resolve_selection(session, campaign)
+        if not chosen:
+            raise typer.BadParameter("selection is empty")
+        attachment = settings.resume_path if settings.resume_path.exists() else None
+        if attachment is None:
+            echo(f"! No CV at {settings.resume_path} - previews will have no attachment")
+        for index, recipient in enumerate(chosen[:samples], start=1):
+            rendered = render(template, recipient.email, settings)
+            message = build_message(
+                to=recipient.email,
+                subject=rendered.subject,
+                body=rendered.body,
+                settings=settings,
+                attachment=attachment,
+            )
+            path = write_preview(
+                message, settings.preview_dir / f"campaign-{campaign.id}", index
+            )
+            echo(f"{recipient.email} -> {path}")
+        campaign.previewed_at = datetime.now()
+
+
+@campaign_app.command("approve")
+def campaign_approve(
+    campaign_id: int,
+    confirm: Annotated[str, typer.Option(help="Recipient count, for large campaigns")] = "",
+) -> None:
+    """Move a draft to queued so the worker picks it up."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        campaign = service.get_campaign(session, campaign_id)
+        check = service.check_approval(session, campaign, settings)
+        for warning in check.warnings:
+            echo(f"! {warning}")
+        if not check.ok:
+            for problem in check.problems:
+                echo(f"x {problem}")
+            raise typer.Exit(code=1)
+        try:
+            service.approve(session, campaign, settings, confirm)
+        except service.CampaignError as exc:
+            echo(f"Refused: {exc}")
+            raise typer.Exit(code=1) from exc
+        echo(f"Campaign #{campaign.id} approved: {check.total} recipients queued")
+
+
+@campaign_app.command("clone")
+def campaign_clone(campaign_id: int, name: str = "") -> None:
+    """Copy a campaign into a new draft, so a stopped one can be reused."""
+    _bootstrap()
+    with session_scope() as session:
+        original = service.get_campaign(session, campaign_id)
+        clone = service.clone_campaign(session, original, name)
+        echo(f"Created campaign #{clone.id} '{clone.name}' from #{campaign_id}")
+
+
+@campaign_app.command("stop")
+def campaign_stop(campaign_id: int) -> None:
+    """Stop a campaign."""
+    _bootstrap()
+    with session_scope() as session:
+        service.stop(session, service.get_campaign(session, campaign_id))
+    echo(f"Campaign #{campaign_id} stopped")
+
+
+@app.command()
+def kill(reason: str = "cli kill switch") -> None:
+    """Stop every campaign immediately."""
+    _bootstrap()
+    with session_scope() as session:
+        stopped = service.kill_all(session, reason)
+    echo(f"Stopped {stopped} campaign(s)")
+
+
+# --- operations ------------------------------------------------------------
+
+
+@app.command()
+def status() -> None:
+    """Show what is running and how the numbers look."""
+    _bootstrap()
+    settings = get_settings()
+    problems = settings.check_ready_to_send()
+    with session_scope() as session:
+        from app.db.repositories import running_campaign
+
+        campaign = running_campaign(session)
+        stats = send_stats(session)
+        if campaign is not None:
+            echo(
+                f"Running: #{campaign.id} '{campaign.name}' "
+                f"{campaign_progress(session, campaign.id)}"
+            )
+        else:
+            echo("No campaign running")
+        echo(
+            f"Totals: {stats['sent_total']} sent, {stats['bounced']} bounced, "
+            f"{stats['replied']} replies ({stats['reply_rate']:.1%})"
+        )
+    if problems:
+        echo("\nNot ready to send:")
+        for problem in problems:
+            echo(f"  x {problem}")
+
+
+@app.command("scan-inbox")
+def scan_inbox() -> None:
+    """Scan for bounces and replies now."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        bounces = scan_bounces(session, settings)
+        replies = scan_replies(session, settings)
+    echo(f"Bounces: {json.dumps(bounces.as_dict())}")
+    echo(f"Replies: {json.dumps(replies.as_dict())}")
+
+
+@app.command("notify-test")
+def notify_test() -> None:
+    """Send a test WhatsApp message."""
+    _bootstrap()
+    settings = get_settings()
+    dispatcher = NotificationDispatcher(build_notifier(settings))
+    delivered = asyncio.run(
+        dispatcher.send_now(
+            "test", "Test message from the mailer CLI.", Severity.HIGH
+        )
+    )
+    echo("Delivered" if delivered else "Not delivered - check the notify settings in .env")
+
+
+@app.command("smtp-check")
+def smtp_check() -> None:
+    """Log in to Gmail to verify the App Password."""
+    _bootstrap()
+    ok, detail = GmailSender(get_settings()).verify_credentials()
+    echo(detail if ok else f"Failed: {detail}")
+    raise typer.Exit(code=0 if ok else 1)
+
+
+@app.command()
+def export(out: Annotated[Path, typer.Option(help="CSV path")] = Path("data/export.csv")) -> None:
+    """Export contacted addresses and their outcomes as CSV."""
+    _bootstrap()
+    import csv
+
+    from sqlalchemy import select
+
+    from app.db.models import Recipient, Send
+
+    with session_scope() as session:
+        rows = session.execute(
+            select(Recipient.email, Recipient.domain, Recipient.status, Send.sent_at, Send.status)
+            .join(Send, Send.recipient_id == Recipient.id)
+            .order_by(Send.sent_at)
+        ).all()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["email", "domain", "recipient_status", "sent_at", "send_status"])
+        writer.writerows(rows)
+    echo(f"{len(rows)} rows written to {out}")
+
+
+@app.command()
+def backup() -> None:
+    """Write a database backup now."""
+    _bootstrap()
+    settings = get_settings()
+    dispatcher = NotificationDispatcher(build_notifier(settings))
+    from app.maintenance import Maintenance
+
+    path = Maintenance(settings, dispatcher).write_backup()
+    echo(f"Backup written to {path}" if path else "Backup skipped (see logs)")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

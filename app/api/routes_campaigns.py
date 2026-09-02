@@ -1,0 +1,437 @@
+"""The campaign wizard: selection, schedule, preview, approve, control."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import date, datetime
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sse_starlette.sse import EventSourceResponse
+
+from app.api.deps import SessionDep, SettingsDep, runtime
+from app.campaigns import service
+from app.campaigns.materialize import queue_preview
+from app.campaigns.schedule import ScheduleError, ScheduleRequest
+from app.campaigns.selection import resolve_selection
+from app.db.models import Campaign, Recipient, SelectionMode, Template
+from app.db.repositories import campaign_progress, record_event
+from app.sending.broadcast import broadcaster
+from app.sending.smtp_client import build_message, write_preview
+from app.sending.templates import render
+
+router = APIRouter(prefix="/campaigns", tags=["campaigns"])
+
+PREVIEW_SAMPLE_SIZE = 3
+
+
+def _serialise(session: Any, campaign: Campaign) -> dict[str, Any]:
+    schedule = campaign.schedule
+    return {
+        "id": campaign.id,
+        "name": campaign.name,
+        "state": campaign.state,
+        "dry_run": campaign.dry_run,
+        "ab_test": campaign.ab_test,
+        "template_id": campaign.template_id,
+        "previewed": campaign.previewed_at is not None,
+        "queue_fresh": campaign.queue_built_at is not None,
+        "approved_at": campaign.approved_at.isoformat() if campaign.approved_at else None,
+        "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
+        "last_error": campaign.last_error,
+        "progress": campaign_progress(session, campaign.id),
+        "selections": [
+            {"id": s.id, "mode": s.mode, "payload": s.payload} for s in campaign.selections
+        ],
+        "schedule": None
+        if schedule is None
+        else {
+            "daily_quota": schedule.daily_quota,
+            "window_start": schedule.window_start,
+            "window_end": schedule.window_end,
+            "weekdays": schedule.weekdays,
+            "delay_seconds": schedule.delay_seconds,
+            "jitter": schedule.jitter,
+            "batch_size": schedule.batch_size,
+            "batch_pause_minutes": schedule.batch_pause_minutes,
+            "per_domain_cap": schedule.per_domain_cap,
+            "start_date": schedule.start_date.isoformat() if schedule.start_date else None,
+            "timezone": schedule.timezone,
+        },
+    }
+
+
+def _get(session: Any, campaign_id: int) -> Campaign:
+    try:
+        return service.get_campaign(session, campaign_id)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+class CampaignCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    template_id: int | None = None
+    dry_run: bool = False
+    #: Rotate through every active initial template instead of one, so the
+    #: per-variant reply rate on the Stats page has something to compare.
+    ab_test: bool = False
+
+
+@router.get("")
+def list_campaigns(session: SessionDep) -> dict[str, Any]:
+    campaigns = list(
+        session.execute(select(Campaign).order_by(Campaign.id.desc())).scalars()
+    )
+    return {"campaigns": [_serialise(session, c) for c in campaigns]}
+
+
+@router.post("")
+def create(session: SessionDep, payload: CampaignCreate) -> dict[str, Any]:
+    campaign = service.create_campaign(session, payload.name, payload.template_id)
+    campaign.dry_run = payload.dry_run
+    campaign.ab_test = payload.ab_test
+    return _serialise(session, campaign)
+
+
+@router.get("/{campaign_id}")
+def detail(session: SessionDep, campaign_id: int) -> dict[str, Any]:
+    return _serialise(session, _get(session, campaign_id))
+
+
+class CloneBody(BaseModel):
+    name: str = ""
+
+
+@router.post("/{campaign_id}/clone")
+def clone(session: SessionDep, campaign_id: int, payload: CloneBody) -> dict[str, Any]:
+    """Copy a campaign into a new draft.
+
+    A stopped or finished campaign is otherwise unusable, since only drafts can
+    be edited.
+    """
+    original = _get(session, campaign_id)
+    return _serialise(session, service.clone_campaign(session, original, payload.name))
+
+
+# --- step 1: selection -----------------------------------------------------
+
+
+class SelectionAdd(BaseModel):
+    """One selection operation.
+
+    ``include_source`` takes a whole file, ``include_filter`` a filtered subset,
+    and ``include_one`` / ``exclude_one`` an individual address - which is what
+    makes hand-picking specific recipients possible.
+    """
+
+    mode: Literal["include_source", "include_filter", "include_one", "exclude_one"]
+    source: str | None = None
+    email: str | None = None
+    filters: dict[str, Any] | None = None
+
+
+@router.post("/{campaign_id}/selection")
+def add_selection(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, payload: SelectionAdd
+) -> dict[str, Any]:
+    campaign = _get(session, campaign_id)
+    mode = SelectionMode(payload.mode)
+
+    if mode is SelectionMode.INCLUDE_SOURCE and not payload.source:
+        raise HTTPException(status_code=400, detail="source is required for include_source")
+    if mode in (SelectionMode.INCLUDE_ONE, SelectionMode.EXCLUDE_ONE):
+        if not payload.email:
+            raise HTTPException(status_code=400, detail="email is required for individual picks")
+        # Reject an unknown address rather than storing a pick that resolves to
+        # nothing - a silently ignored pick is worse than an error.
+        address = payload.email.strip().lower()
+        known = session.execute(
+            select(Recipient.id).where(Recipient.email == address)
+        ).scalars().first()
+        if known is None:
+            raise HTTPException(status_code=404, detail=f"{address} is not in the database")
+
+    body: dict[str, Any] = {}
+    if payload.source:
+        body["source"] = payload.source
+    if payload.email:
+        body["email"] = payload.email.strip().lower()
+    if payload.filters:
+        body.update(payload.filters)
+
+    try:
+        service.add_selection(session, campaign, mode, body)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    _, summary = resolve_selection(
+        session,
+        campaign,
+        include_suspect=settings.include_suspect_by_default,
+        per_domain_cap=settings.max_per_domain_per_campaign,
+        one_per_domain=settings.one_email_per_domain,
+    )
+    return {"campaign_id": campaign.id, **summary.as_dict()}
+
+
+@router.delete("/{campaign_id}/selection")
+def clear_selection(session: SessionDep, campaign_id: int) -> dict[str, str]:
+    campaign = _get(session, campaign_id)
+    try:
+        service.clear_selections(session, campaign)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"status": "cleared"}
+
+
+# --- step 2: template and preview ------------------------------------------
+
+
+class PreviewRequest(BaseModel):
+    template_id: int | None = None
+    sample_size: int = Field(default=PREVIEW_SAMPLE_SIZE, ge=1, le=10)
+
+
+@router.post("/{campaign_id}/preview")
+def preview(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, payload: PreviewRequest
+) -> dict[str, Any]:
+    """Render real messages against real recipients and write them to disk.
+
+    A campaign cannot be approved until this has run, and the written ``.eml``
+    files are what prove the CV is actually attached.
+    """
+    campaign = _get(session, campaign_id)
+    if payload.template_id is not None:
+        campaign.template_id = payload.template_id
+    template = session.get(Template, campaign.template_id) if campaign.template_id else None
+    if template is None:
+        raise HTTPException(status_code=400, detail="select a template first")
+
+    # The campaign's own cap, not the global default: otherwise the preview
+    # samples come from a differently-filtered set than the queue, and can show
+    # recipients who will never actually be mailed.
+    cap = campaign.schedule.per_domain_cap if campaign.schedule else (
+        settings.max_per_domain_per_campaign
+    )
+    recipients, _ = resolve_selection(
+        session,
+        campaign,
+        include_suspect=settings.include_suspect_by_default,
+        per_domain_cap=cap,
+        one_per_domain=settings.one_email_per_domain,
+    )
+    if not recipients:
+        raise HTTPException(status_code=400, detail="selection is empty - nothing to preview")
+
+    # is_file, not exists: a missing bind-mount source shows up as a directory.
+    attachment = settings.resume_path if settings.resume_path.is_file() else None
+    samples = []
+    for index, recipient in enumerate(recipients[: payload.sample_size], start=1):
+        rendered = render(template, recipient.email, settings)
+        message = build_message(
+            to=recipient.email,
+            subject=rendered.subject,
+            body=rendered.body,
+            settings=settings,
+            attachment=attachment,
+        )
+        path = write_preview(message, settings.preview_dir / f"campaign-{campaign.id}", index)
+        samples.append(
+            {
+                "to": recipient.email,
+                "subject": rendered.subject,
+                "body": rendered.body,
+                "file": str(path),
+            }
+        )
+
+    campaign.previewed_at = campaign.previewed_at or datetime.now()
+    record_event(
+        session,
+        "campaign.previewed",
+        f"Campaign #{campaign.id} preview generated ({len(samples)} samples)",
+    )
+    return {
+        "samples": samples,
+        "attachment": str(settings.resume_path) if attachment else None,
+        "attachment_warning": None
+        if attachment
+        else f"No CV found at {settings.resume_path} - messages would go out with no attachment.",
+    }
+
+
+# --- step 3: schedule ------------------------------------------------------
+
+
+class ScheduleBody(BaseModel):
+    daily_quota: int = Field(ge=1)
+    window_start: str = "09:00"
+    window_end: str = "17:00"
+    weekdays: str = "mon,tue,wed,thu,fri"
+    delay_seconds: int = Field(default=90, ge=1)
+    jitter: float = Field(default=0.3, ge=0.0, le=0.9)
+    batch_size: int = Field(default=5, ge=1)
+    batch_pause_minutes: int = Field(default=15, ge=1)
+    per_domain_cap: int = Field(default=2, ge=1)
+    start_date: date | None = None
+    timezone: str | None = None
+
+
+@router.post("/{campaign_id}/schedule")
+def set_schedule(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, payload: ScheduleBody
+) -> dict[str, Any]:
+    campaign = _get(session, campaign_id)
+    recipients, _ = resolve_selection(
+        session,
+        campaign,
+        include_suspect=settings.include_suspect_by_default,
+        per_domain_cap=payload.per_domain_cap,
+        one_per_domain=settings.one_email_per_domain,
+    )
+    request = ScheduleRequest(
+        daily_quota=payload.daily_quota,
+        window_start=payload.window_start,
+        window_end=payload.window_end,
+        weekdays=payload.weekdays,
+        delay_seconds=payload.delay_seconds,
+        jitter=payload.jitter,
+        batch_size=payload.batch_size,
+        batch_pause_minutes=payload.batch_pause_minutes,
+        per_domain_cap=payload.per_domain_cap,
+        start_date=payload.start_date,
+        timezone=payload.timezone or settings.tz,
+    )
+    try:
+        plan = service.set_schedule(session, campaign, request, settings, len(recipients))
+    except ScheduleError as exc:
+        # 422 rather than 500: the schedule is understood and refused, and the
+        # message contains the arithmetic explaining why.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"total": len(recipients), "plan": plan.as_dict()}
+
+
+# --- queue and approval ----------------------------------------------------
+
+
+@router.post("/{campaign_id}/queue")
+def build_queue(session: SessionDep, settings: SettingsDep, campaign_id: int) -> dict[str, Any]:
+    campaign = _get(session, campaign_id)
+    try:
+        return service.build_queue(session, campaign, settings)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/{campaign_id}/queue")
+def show_queue(session: SessionDep, campaign_id: int, limit: int = 200) -> dict[str, Any]:
+    _get(session, campaign_id)
+    return {"queue": queue_preview(session, campaign_id, limit=limit)}
+
+
+@router.get("/{campaign_id}/approval")
+def approval_check(
+    session: SessionDep, settings: SettingsDep, campaign_id: int
+) -> dict[str, Any]:
+    campaign = _get(session, campaign_id)
+    check = service.check_approval(session, campaign, settings)
+    return {
+        "ok": check.ok,
+        "problems": check.problems,
+        "warnings": check.warnings,
+        "total": check.total,
+        "requires_confirmation": check.requires_confirmation,
+        "confirmation_hint": (
+            f"type {check.confirmation_token} to confirm"
+            if check.requires_confirmation
+            else ""
+        ),
+    }
+
+
+class ApproveBody(BaseModel):
+    confirmation: str = ""
+
+
+@router.post("/{campaign_id}/approve")
+def approve(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, payload: ApproveBody
+) -> dict[str, Any]:
+    campaign = _get(session, campaign_id)
+    try:
+        check = service.approve(session, campaign, settings, payload.confirmation)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if runtime.worker is not None:
+        runtime.worker.wake()
+    return {"state": campaign.state, "total": check.total, "warnings": check.warnings}
+
+
+# --- control ---------------------------------------------------------------
+
+
+@router.post("/{campaign_id}/pause")
+def pause(session: SessionDep, campaign_id: int) -> dict[str, str]:
+    campaign = _get(session, campaign_id)
+    try:
+        service.pause(session, campaign)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"state": campaign.state}
+
+
+@router.post("/{campaign_id}/resume")
+def resume(session: SessionDep, campaign_id: int) -> dict[str, str]:
+    campaign = _get(session, campaign_id)
+    try:
+        service.resume(session, campaign)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if runtime.worker is not None:
+        runtime.worker.wake()
+    return {"state": campaign.state}
+
+
+@router.post("/{campaign_id}/stop")
+def stop(session: SessionDep, campaign_id: int) -> dict[str, str]:
+    campaign = _get(session, campaign_id)
+    service.stop(session, campaign)
+    return {"state": campaign.state}
+
+
+@router.get("/{campaign_id}/stream")
+async def stream(campaign_id: int) -> EventSourceResponse:
+    """Live progress for one campaign.
+
+    Sends a keep-alive every 15 seconds: an idle campaign between batches can go
+    a quarter of an hour without an event, and proxies drop silent connections.
+    """
+
+    async def events() -> Any:
+        async with broadcaster.subscribe() as queue:
+            while True:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
+                    yield {"event": "ping", "data": "{}"}
+                    continue
+                # campaign_id 0 means "everything", which is what the dashboard
+                # subscribes to.  Filtering it against a literal 0 meant the live
+                # log matched nothing at all, because every event carries a real id.
+                if campaign_id == 0 or payload.get("campaign_id") in (None, campaign_id):
+                    yield {"event": payload.get("type", "message"), "data": _json(payload)}
+
+    return EventSourceResponse(events())
+
+
+def _json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, default=str)
+
+
+__all__ = ["router"]

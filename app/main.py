@@ -1,0 +1,148 @@
+"""Application entrypoint and lifespan.
+
+Startup order matters: configuration is validated, the schema is ensured, the
+default templates are seeded, then the notification dispatcher, the send worker
+and the maintenance loop start - in that order, so the first thing the worker can
+do is report a problem through a dispatcher that is already listening.
+
+Shutdown is the reverse, and gives the worker time to finish the message in
+flight rather than abandoning it half-sent.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app import __version__
+from app import logging as applog
+from app.api import api_router
+from app.api.deps import runtime
+from app.db.engine import create_all, session_scope
+from app.maintenance import Maintenance
+from app.notify import NotificationDispatcher, Severity, build_notifier
+from app.sending.scheduler import Worker
+from app.sending.templates import seed_defaults
+from app.settings import get_settings
+
+STATIC_DIR = Path(__file__).resolve().parent / "web" / "static"
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    applog.configure(settings.log_level, settings.log_json)
+    log = applog.get_logger("app.main")
+
+    for directory in (settings.data_dir, settings.preview_dir, settings.backup_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    _seed_suppression_file(settings.suppression_file)
+
+    # Alembic owns the Postgres schema; the entrypoint runs it before we start.
+    # Creating tables here as well would let a failed migration hide behind an
+    # unversioned schema built by the app. SQLite has no migration step, so it
+    # still needs this.
+    if settings.database_url.startswith("sqlite"):
+        create_all()
+
+    with session_scope() as session:
+        seeded = seed_defaults(session)
+    if seeded:
+        log.info("templates.seeded", count=seeded)
+
+    problems = settings.check_ready_to_send()
+    if problems:
+        log.warning("settings.not_ready_to_send", problems=problems)
+
+    dispatcher = NotificationDispatcher(
+        build_notifier(settings),
+        min_interval_seconds=settings.notify_min_interval_seconds,
+        quiet_hours=settings.quiet_hours,
+    )
+    await dispatcher.start()
+
+    worker = Worker(settings, dispatcher)
+    maintenance = Maintenance(settings, dispatcher)
+
+    runtime.dispatcher = dispatcher
+    runtime.worker = worker
+    runtime.maintenance = maintenance
+
+    await worker.start()
+    await maintenance.start()
+
+    # Not CRITICAL: missing credentials are a normal state for a dry-run-only
+    # setup, and CRITICAL bypasses quiet hours - so every restart woke you.
+    await dispatcher.notify(
+        "app.started",
+        _startup_message(settings, problems),
+        Severity.HIGH if problems else Severity.INFO,
+    )
+    log.info("app.started", version=__version__, notify_backend=settings.notify_backend)
+
+    try:
+        yield
+    finally:
+        log.info("app.stopping")
+        await maintenance.stop()
+        await worker.stop()
+        await dispatcher.stop()
+        runtime.worker = None
+        runtime.maintenance = None
+        runtime.dispatcher = None
+        log.info("app.stopped")
+
+
+def _startup_message(settings: Any, problems: list[str]) -> str:
+    if problems:
+        return "Mailer started but cannot send yet: " + "; ".join(problems)
+    return f"Mailer started - ready to send as {settings.gmail_user}"
+
+
+def _seed_suppression_file(path: Path) -> None:
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "# Addresses and domains that must never be contacted.\n"
+        "# One per line. A line starting with @ blocks the whole domain.\n"
+        "# Edited here or in the UI; picked up without a restart.\n"
+        "#\n"
+        "# example@company.tn\n"
+        "# @competitor.com\n",
+        encoding="utf-8",
+    )
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="Startup Mailer",
+        version=__version__,
+        description=(
+            "Extracts contact addresses from scraped company directories and "
+            "drips a job application over them under strict pacing."
+        ),
+        lifespan=lifespan,
+    )
+    app.include_router(api_router)
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index() -> Any:
+        page = STATIC_DIR / "index.html"
+        if not page.exists():  # pragma: no cover - packaging guard
+            return JSONResponse({"detail": "UI not built"}, status_code=500)
+        return FileResponse(page)
+
+    return app
+
+
+app = create_app()

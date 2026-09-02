@@ -1,0 +1,259 @@
+"""Background jobs that keep a long-running deployment honest.
+
+Everything here runs on one supervisor task alongside the send worker: inbox
+scanning, the morning digest, and nightly backups.  Each job is wrapped so a
+failure in one never stops the others or the worker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gzip
+import shutil
+import subprocess
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlparse
+
+from sqlalchemy import select
+
+from app.db.engine import session_scope
+from app.db.models import Event
+from app.db.repositories import record_event, send_stats
+from app.inbox.bounces import BounceReport, scan_bounces
+from app.inbox.replies import ReplyReport, scan_replies
+from app.logging import get_logger
+from app.notify import NotificationDispatcher, Severity
+from app.settings import Settings
+
+log = get_logger(__name__)
+
+#: A bounce burst means the list is bad, and continuing digs the hole deeper.
+BOUNCE_SPIKE_THRESHOLD = 10
+
+#: Local hour for the daily summary.
+DIGEST_HOUR = 9
+
+#: Events announced per pass; the dispatcher coalesces beyond this anyway.
+EVENT_ALERT_BATCH = 20
+
+
+@dataclass(slots=True)
+class Job:
+    name: str
+    interval: timedelta
+    run: Callable[[], Awaitable[None]]
+    next_run: datetime
+
+
+class Maintenance:
+    def __init__(self, settings: Settings, dispatcher: NotificationDispatcher) -> None:
+        self.settings = settings
+        self.dispatcher = dispatcher
+        self._task: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
+        self._last_digest: date | None = None
+
+    async def start(self) -> None:
+        if self._task is None:
+            self._stop.clear()
+            self._task = asyncio.create_task(self._run(), name="maintenance")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+    def _jobs(self) -> list[Job]:
+        now = datetime.now()
+        return [
+            Job(
+                "bounce-scan",
+                timedelta(minutes=self.settings.bounce_scan_interval_minutes),
+                self.run_bounce_scan,
+                now + timedelta(minutes=2),
+            ),
+            Job(
+                "reply-scan",
+                timedelta(minutes=self.settings.reply_scan_interval_minutes),
+                self.run_reply_scan,
+                now + timedelta(minutes=1),
+            ),
+            Job("event-alerts", timedelta(seconds=60), self.drain_event_alerts, now),
+            Job("daily-digest", timedelta(minutes=15), self.maybe_send_digest, now),
+            Job("backup", timedelta(hours=6), self.run_backup, now + timedelta(minutes=10)),
+        ]
+
+    async def _run(self) -> None:
+        jobs = self._jobs()
+        log.info("maintenance.started", jobs=[j.name for j in jobs])
+        while not self._stop.is_set():
+            now = datetime.now()
+            for job in jobs:
+                if now < job.next_run:
+                    continue
+                job.next_run = now + job.interval
+                try:
+                    await job.run()
+                except Exception as exc:
+                    log.exception("maintenance.job_failed", job=job.name)
+                    await self.dispatcher.notify(
+                        "maintenance.error", f"{job.name} failed: {exc}", Severity.HIGH
+                    )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=30)
+
+    # --- jobs --------------------------------------------------------------
+
+    async def run_bounce_scan(self) -> None:
+        if not self.settings.imap_enabled:
+            return
+        report = await asyncio.to_thread(self._bounce_scan)
+        count = len(report.permanent)
+        if count:
+            severity = Severity.HIGH if count >= BOUNCE_SPIKE_THRESHOLD else Severity.INFO
+            text = (
+                f"{count} bounces detected - list quality problem"
+                if severity is Severity.HIGH
+                else f"{count} address(es) marked dead after bouncing"
+            )
+            await self.dispatcher.notify("bounce.detected", text, severity)
+
+    def _bounce_scan(self) -> BounceReport:
+        with session_scope() as session:
+            return scan_bounces(session, self.settings)
+
+    async def run_reply_scan(self) -> None:
+        if not self.settings.imap_enabled:
+            return
+        report = await asyncio.to_thread(self._reply_scan)
+        for address in report.replies:
+            await self.dispatcher.notify(
+                "reply.received", f"Reply from {address} - check your inbox", Severity.HIGH
+            )
+        if report.opt_outs:
+            await self.dispatcher.notify(
+                "optout.received",
+                f"{len(report.opt_outs)} recipient(s) asked not to be contacted again",
+            )
+
+    def _reply_scan(self) -> ReplyReport:
+        with session_scope() as session:
+            return scan_replies(session, self.settings)
+
+    async def drain_event_alerts(self) -> None:
+        """Send anything important that was recorded but never announced.
+
+        ``record_event`` only wrote to the database; the worker separately called
+        the dispatcher.  So events raised from the API - the kill switch
+        (critical), a manual pause (high) - reached the events table and nothing
+        else.  ``Event.notified`` existed for this and was never used.
+        """
+        pending = await asyncio.to_thread(self._claim_event_alerts)
+        for kind, message, level in pending:
+            severity = Severity.CRITICAL if level == "critical" else Severity.HIGH
+            await self.dispatcher.notify(kind, message, severity)
+
+    def _claim_event_alerts(self) -> list[tuple[str, str, str]]:
+        with session_scope() as session:
+            events = list(
+                session.execute(
+                    select(Event)
+                    .where(Event.notified.is_(False), Event.level.in_(("high", "critical")))
+                    .order_by(Event.id)
+                    .limit(EVENT_ALERT_BATCH)
+                ).scalars()
+            )
+            claimed = [(e.kind, e.message, e.level) for e in events]
+            for event in events:
+                event.notified = True
+            return claimed
+
+    async def maybe_send_digest(self) -> None:
+        """One summary a day, in the 09:00 hour local time.
+
+        The check used to be ``hour < 9``, so a container started at 22:00 fired
+        a "daily digest" immediately.
+        """
+        now = datetime.now(self.settings.timezone)
+        if now.hour != DIGEST_HOUR or self._last_digest == now.date():
+            return
+        self._last_digest = now.date()
+        text = await asyncio.to_thread(self._digest_text)
+        await self.dispatcher.notify("daily.digest", text)
+
+    def _digest_text(self) -> str:
+        with session_scope() as session:
+            stats = send_stats(session, days=1)
+            record_event(session, "daily.digest", "Daily digest generated", payload=stats)
+        return (
+            f"Yesterday: {stats['sent_total']} sent, {stats['bounced']} bounced, "
+            f"{stats['replied']} replies ({stats['reply_rate']:.1%} reply rate)"
+        )
+
+    async def run_backup(self) -> None:
+        """Nightly database dump.
+
+        The sent-log is the one thing here that cannot be regenerated: losing it
+        means re-mailing people who were already contacted.
+        """
+        path = await asyncio.to_thread(self.write_backup)
+        if path is not None:
+            log.info("backup.written", path=str(path))
+
+    def write_backup(self) -> Path | None:
+        directory = self.settings.backup_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = date.today().isoformat()
+
+        url = urlparse(self.settings.database_url.replace("postgresql+psycopg", "postgresql"))
+        if url.scheme.startswith("sqlite"):
+            source = Path(self.settings.database_url.split("///")[-1])
+            if not source.exists():
+                return None
+            target = directory / f"sender-{stamp}.db"
+            shutil.copy2(source, target)
+            self._prune(directory)
+            return target
+
+        target = directory / f"sender-{stamp}.sql.gz"
+        if target.exists():
+            return target
+        if shutil.which("pg_dump") is None:
+            log.warning("backup.skipped", reason="pg_dump not installed in this image")
+            return None
+
+        command = [
+            "pg_dump",
+            "--no-owner",
+            "--no-privileges",
+            f"--host={url.hostname}",
+            f"--port={url.port or 5432}",
+            f"--username={url.username}",
+            (url.path or "/").lstrip("/"),
+        ]
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            env={"PGPASSWORD": url.password or "", "PATH": "/usr/bin:/bin:/usr/local/bin"},
+            check=False,
+        )
+        if result.returncode != 0:
+            log.warning("backup.failed", stderr=result.stderr.decode()[:300])
+            return None
+        with gzip.open(target, "wb") as handle:
+            handle.write(result.stdout)
+        self._prune(directory)
+        return target
+
+    def _prune(self, directory: Path) -> None:
+        cutoff = datetime.now() - timedelta(days=self.settings.backup_retention_days)
+        for old in directory.glob("sender-*"):
+            if datetime.fromtimestamp(old.stat().st_mtime) < cutoff:
+                old.unlink(missing_ok=True)

@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Startup Mailer</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <h1>Startup Mailer</h1>
+    <nav>
+      <button data-view="dashboard" class="active">Dashboard</button>
+      <button data-view="recipients">Recipients</button>
+      <button data-view="campaign">Campaign</button>
+      <button data-view="suspects">Triage</button>
+      <button data-view="stats">Stats</button>
+      <button data-view="settings">Settings</button>
+    </nav>
+    <div class="spacer"></div>
+    <span id="health" class="note">…</span>
+    <button id="kill" class="danger">Stop everything</button>
+  </header>
+
+  <main>
+    <!-- ================= DASHBOARD ================= -->
+    <section id="dashboard" class="active">
+      <div class="panel">
+        <h2>Today</h2>
+        <div class="grid" id="dash-stats"></div>
+      </div>
+      <div class="panel">
+        <h2>Active campaign</h2>
+        <div id="dash-campaign" class="note">Nothing running.</div>
+      </div>
+      <div class="panel">
+        <h2>Live activity</h2>
+        <div class="log" id="live-log"><div class="note">Waiting for events…</div></div>
+      </div>
+      <div class="panel">
+        <h2>Recent events</h2>
+        <div class="log" id="event-log"></div>
+      </div>
+    </section>
+
+    <!-- ================= RECIPIENTS ================= -->
+    <section id="recipients">
+      <div class="panel">
+        <h2>Filter</h2>
+        <div class="row">
+          <div style="min-width:280px">
+            <label for="f-source">Source file</label>
+            <select id="f-source" style="width:100%"><option value="">All files</option></select>
+          </div>
+          <div>
+            <label for="f-quality">Quality</label>
+            <select id="f-quality">
+              <option value="">Any</option>
+              <option value="clean">clean</option>
+              <option value="repaired">repaired</option>
+              <option value="suspect">suspect</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-status">Status</label>
+            <select id="f-status">
+              <option value="">Not contacted</option>
+              <option value="new">new</option>
+              <option value="sent">sent</option>
+              <option value="bounced">bounced</option>
+              <option value="replied">replied</option>
+              <option value="blocked">blocked</option>
+            </select>
+          </div>
+          <div><label for="f-domain">Domain</label><input id="f-domain" placeholder=".tn"></div>
+          <div><label for="f-local">Local part</label><input id="f-local" placeholder="rh"></div>
+          <div><label for="f-q">Search</label><input id="f-q" placeholder="any text"></div>
+          <div><button id="f-apply" class="primary">Apply</button></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Selection</h2>
+        <div class="row">
+          <div class="note" id="sel-count" style="min-width:320px">Nothing selected.</div>
+          <button id="sel-all-page">Select page</button>
+          <button id="sel-clear" class="ghost">Clear picks</button>
+          <button id="add-picks" class="primary">Add picks to campaign</button>
+          <button id="add-filter">Add whole filter to campaign</button>
+          <button id="add-source">Add whole file to campaign</button>
+        </div>
+        <p class="note" id="active-campaign-hint" style="margin:10px 0 0">
+          No campaign selected — create one in the Campaign tab first.
+        </p>
+      </div>
+
+      <div class="panel">
+        <h2>Addresses <span class="note" id="rec-total"></span></h2>
+        <div class="scroll wide-scroll">
+          <table>
+            <thead>
+              <tr><th style="width:34px"></th><th>Email</th><th>Domain</th>
+                  <th>Quality</th><th>Status</th><th>Source</th></tr>
+            </thead>
+            <tbody id="rec-body"></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="rec-prev">Previous</button>
+          <span class="note" id="rec-page"></span>
+          <button id="rec-next">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= CAMPAIGN ================= -->
+    <section id="campaign">
+      <div class="panel">
+        <h2>Campaigns</h2>
+        <div class="row">
+          <div style="min-width:320px">
+            <label for="c-select">Working on</label>
+            <select id="c-select" style="width:100%"></select>
+          </div>
+          <div><label for="c-name">New campaign</label><input id="c-name" placeholder="TN startups"></div>
+          <div>
+            <label for="c-dry">&nbsp;</label>
+            <label class="note"><input type="checkbox" id="c-dry"> dry run (write .eml, send nothing)</label>
+          </div>
+          <div>
+            <label for="c-ab">&nbsp;</label>
+            <label class="note"><input type="checkbox" id="c-ab"> A/B test both variants</label>
+          </div>
+          <button id="c-create" class="primary">Create</button>
+        </div>
+        <div class="steps" id="c-steps" style="margin-top:14px"></div>
+      </div>
+
+      <div class="panel">
+        <h2>1 · Selection</h2>
+        <div id="c-selection" class="note">No selection yet — pick addresses in the Recipients tab.</div>
+        <div class="row" style="margin-top:10px">
+          <button id="c-clear-selection" class="ghost">Clear selection</button>
+          <button id="c-build-queue">Build send list</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>2 · Message</h2>
+        <div class="row">
+          <div style="min-width:260px">
+            <label for="c-template">Template</label>
+            <select id="c-template" style="width:100%"></select>
+          </div>
+          <button id="c-preview" class="primary">Generate preview</button>
+        </div>
+        <div id="c-preview-out" style="margin-top:12px"></div>
+      </div>
+
+      <div class="panel">
+        <h2>3 · Schedule</h2>
+        <div class="row">
+          <div><label for="s-quota">Emails per day</label><input id="s-quota" type="number" value="50" min="1" max="400"></div>
+          <div><label for="s-start">Window start</label><input id="s-start" type="time" value="09:00"></div>
+          <div><label for="s-end">Window end</label><input id="s-end" type="time" value="17:00"></div>
+          <div><label for="s-days">Weekdays</label><input id="s-days" value="mon,tue,wed,thu,fri"></div>
+          <div><label for="s-delay">Seconds between</label><input id="s-delay" type="number" value="90" min="30"></div>
+          <div><label for="s-batch">Batch size</label><input id="s-batch" type="number" value="5" min="1" max="25"></div>
+          <div><label for="s-pause">Batch pause (min)</label><input id="s-pause" type="number" value="15" min="2"></div>
+          <div><label for="s-domain">Max per company</label><input id="s-domain" type="number" value="2" min="1" max="5"></div>
+          <div><label for="s-date">Start date</label><input id="s-date" type="date"></div>
+          <button id="s-apply" class="primary">Check plan</button>
+        </div>
+        <div id="s-plan" style="margin-top:12px"></div>
+      </div>
+
+      <div class="panel">
+        <h2>4 · Review and approve</h2>
+        <div class="row">
+          <button id="q-show">Show send list</button>
+          <button id="a-check">Check readiness</button>
+          <div><label for="a-confirm">Confirmation</label><input id="a-confirm" placeholder="type the count"></div>
+          <button id="a-approve" class="primary">Approve and start</button>
+          <button id="c-pause">Pause</button>
+          <button id="c-resume">Resume</button>
+          <button id="c-stop" class="danger">Stop</button>
+        </div>
+        <div id="a-out" style="margin-top:12px"></div>
+        <div class="scroll wide-scroll" id="q-out" style="margin-top:12px; display:none"></div>
+      </div>
+    </section>
+
+    <!-- ================= TRIAGE ================= -->
+    <section id="suspects">
+      <div class="panel">
+        <h2>Triage</h2>
+        <p class="note">
+          Addresses the extractor could not resolve with confidence, shown next to the raw text
+          that was actually in the file. Decisions stick — re-running extraction will not ask again.
+        </p>
+        <div class="scroll wide-scroll">
+          <table>
+            <thead>
+              <tr><th>Raw in file</th><th>Our reading</th><th>Why</th><th>Source</th><th style="width:260px">Decision</th></tr>
+            </thead>
+            <tbody id="sus-body"></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="sus-prev">Previous</button>
+          <span class="note" id="sus-page"></span>
+          <button id="sus-next">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= STATS ================= -->
+    <section id="stats">
+      <div class="panel"><h2>Totals</h2><div class="grid" id="st-totals"></div></div>
+      <div class="panel">
+        <h2>By template variant</h2>
+        <p class="note">Which pitch gets answered. Turn on A/B when creating a campaign
+           to split it across both variants.</p>
+        <div class="wide-scroll" id="st-templates"></div>
+      </div>
+      <div class="panel"><h2>Sent per day</h2><div id="st-days" class="wide-scroll"></div></div>
+      <div class="panel"><h2>By source file</h2><div class="scroll" id="st-sources"></div></div>
+    </section>
+
+    <!-- ================= SETTINGS ================= -->
+    <section id="settings">
+      <div class="panel">
+        <h2>Readiness</h2>
+        <div id="set-ready"></div>
+        <div class="row" style="margin-top:10px">
+          <button id="set-smtp">Verify Gmail login</button>
+          <button id="set-notify">Send test WhatsApp</button>
+          <button id="set-extract">Re-scan source files</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Suppression list</h2>
+        <p class="note">One entry per line. A line starting with <span class="mono">@</span>
+           blocks a whole domain. Applied without a restart.</p>
+        <textarea id="set-suppression" rows="10"></textarea>
+        <div class="row" style="margin-top:10px"><button id="set-save-suppression" class="primary">Save</button></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
