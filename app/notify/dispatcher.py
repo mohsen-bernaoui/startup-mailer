@@ -1,0 +1,156 @@
+"""Rate limiting, coalescing and quiet hours.
+
+Three rules, all of them about keeping the phone usable:
+
+* at most one message every ``NOTIFY_MIN_INTERVAL_SECONDS`` (CallMeBot itself
+  allows roughly one a minute, so this is a real constraint, not politeness);
+* anything queued during that interval is merged into the next message rather
+  than dropped or spammed one by one;
+* during quiet hours only ``CRITICAL`` gets through - everything else waits for
+  morning.
+
+The whole thing is failure-tolerant on purpose.  ``notify()`` never raises, so
+no path through the send loop can be broken by a notification problem.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import datetime, time
+
+from app.logging import get_logger
+from app.notify.base import Notification, Notifier, Severity
+
+log = get_logger(__name__)
+
+#: Beyond this, the merged message is truncated - WhatsApp is not a log viewer.
+MAX_COALESCED = 8
+
+
+def in_quiet_hours(now: time, start: time, end: time) -> bool:
+    """Quiet hours normally wrap midnight (22:00-08:00), so the comparison
+    flips depending on whether the window crosses the day boundary."""
+    if start <= end:
+        return start <= now < end
+    return now >= start or now < end
+
+
+class NotificationDispatcher:
+    def __init__(
+        self,
+        notifier: Notifier,
+        *,
+        min_interval_seconds: int = 60,
+        quiet_hours: tuple[time, time] | None = None,
+    ) -> None:
+        self._notifier = notifier
+        self._min_interval = min_interval_seconds
+        self._quiet_hours = quiet_hours
+        self._pending: list[Notification] = []
+        self._held: list[Notification] = []
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._wake = asyncio.Event()
+        self._stopping = False
+
+    @property
+    def backend_name(self) -> str:
+        return getattr(self._notifier, "name", "unknown")
+
+    async def start(self) -> None:
+        if self._task is None:
+            self._stopping = False
+            self._task = asyncio.create_task(self._run(), name="notification-dispatcher")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._wake.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+    async def notify(
+        self, kind: str, text: str, severity: Severity = Severity.INFO
+    ) -> None:
+        """Queue a notification.  Never raises."""
+        try:
+            async with self._lock:
+                self._pending.append(Notification(kind=kind, text=text, severity=severity))
+            self._wake.set()
+        except Exception as exc:
+            log.warning("notify.queue_failed", kind=kind, error=str(exc))
+
+    async def send_now(self, kind: str, text: str, severity: Severity = Severity.INFO) -> bool:
+        """Bypass the queue - used by the "send a test message" button, where
+        the whole point is immediate feedback."""
+        notification = Notification(kind=kind, text=text, severity=severity)
+        return await asyncio.to_thread(self._safe_send, notification)
+
+    def release_held(self) -> None:
+        """Move anything held for quiet hours back into the queue."""
+        self._pending.extend(self._held)
+        self._held.clear()
+        self._wake.set()
+
+    # --- internals ---------------------------------------------------------
+
+    async def _run(self) -> None:
+        while not self._stopping:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=self._min_interval)
+            self._wake.clear()
+            if not self._stopping:
+                await self._flush()
+                await asyncio.sleep(self._min_interval)
+
+    async def _flush(self) -> None:
+        async with self._lock:
+            batch, self._pending = self._pending, []
+
+        quiet = self._quiet_hours is not None and in_quiet_hours(
+            datetime.now().time(), *self._quiet_hours
+        )
+        if quiet:
+            self._held.extend(n for n in batch if not n.urgent)
+            batch = [n for n in batch if n.urgent]
+        elif self._held:
+            # Quiet hours are over: whatever waited overnight goes out now,
+            # ahead of anything queued since.  Without this the held list would
+            # only ever drain on an explicit call, which nothing makes.
+            batch = [*self._held, *batch]
+            self._held.clear()
+
+        if not batch:
+            return
+
+        notification = self._coalesce(batch)
+        await asyncio.to_thread(self._safe_send, notification)
+
+    @staticmethod
+    def _coalesce(batch: list[Notification]) -> Notification:
+        if len(batch) == 1:
+            return batch[0]
+        severity = max((n.severity for n in batch), key=_severity_rank)
+        lines = [n.text for n in batch[:MAX_COALESCED]]
+        if len(batch) > MAX_COALESCED:
+            lines.append(f"... and {len(batch) - MAX_COALESCED} more")
+        return Notification(kind="digest", text="\n".join(lines), severity=severity)
+
+    def _safe_send(self, notification: Notification) -> bool:
+        try:
+            return self._notifier.send(notification)
+        except Exception as exc:
+            log.warning(
+                "notify.backend_raised",
+                backend=self.backend_name,
+                kind=notification.kind,
+                error=str(exc),
+            )
+            return False
+
+
+def _severity_rank(severity: Severity) -> int:
+    return {Severity.INFO: 0, Severity.HIGH: 1, Severity.CRITICAL: 2}[severity]
