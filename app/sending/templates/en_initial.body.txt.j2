@@ -1,0 +1,18 @@
+Hello,
+
+My name is {{ sender_name }} and I am looking for a {{ role }} position.
+{% if company %}I came across {{ company }} and wanted to get in touch directly in case you have
+an opening, now or in the near future.{% else %}I am writing directly in case you have an opening, now or in the near future.{% endif %}
+
+I have attached my CV. If there is a better address for applications{% if company %} at
+{{ company }}{% endif %}, I would be grateful if you could point me to it.
+
+Thank you for your time.
+
+Best regards,
+{{ sender_name }}
+{{ reply_to }}
+
+--
+If you would rather not hear from me again, just reply with "no" and I will not
+write again.
