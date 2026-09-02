@@ -8,11 +8,12 @@ application once a minute, indefinitely.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 
 import pytest
 
+from app import blocklist
 from app.db.models import (
     Campaign,
     CampaignSchedule,
@@ -173,28 +174,45 @@ class TestFollowUps:
             assert followup.sent_at is not None
             assert followup.cancelled_at is None
 
-    def test_suppression_list_stops_a_follow_up(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
-        """Suppression means never contacted - including by a follow-up that was
-        scheduled before the address was suppressed."""
+    def test_the_blacklist_stops_a_follow_up(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """Blacklisting means never contacted - including by a follow-up that was
+        scheduled before the address was blacklisted."""
         with app_db.session_scope() as session:
             _seed(session)
         worker._tick()
 
-        worker.suppression.path.write_text("rh@acmetel.com.tn\n", encoding="utf-8")
-        worker.suppression.reload()
-
         with app_db.session_scope() as session:
+            blocklist.add(session, "rh@acmetel.com.tn", reason="changed my mind")
             session.query(Campaign).one().state = CampaignState.DONE.value
             session.query(Followup).filter(Followup.step == 1).one().due_at = (
                 datetime.now() - timedelta(days=1)
             )
         worker._tick()
 
-        assert len(worker.sender.delivered) == 1, "no follow-up to a suppressed address"
+        assert len(worker.sender.delivered) == 1, "no follow-up to a blacklisted address"
         with app_db.session_scope() as session:
             followup = session.query(Followup).filter(Followup.step == 1).one()
+            # Cancelled either by the unreachable sweep (the blacklist marks the
+            # recipient blocked) or by the send-time check. Both are correct;
+            # what matters is that nothing was delivered.
             assert followup.cancelled_at is not None
-            assert "suppression" in followup.cancel_reason
+            assert followup.cancel_reason
+
+    def test_a_blacklisted_domain_stops_a_follow_up(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """Blocking a whole company covers everyone at it."""
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        with app_db.session_scope() as session:
+            blocklist.add(session, "@acmetel.com.tn", reason="not hiring")
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+        worker._tick()
+
+        assert len(worker.sender.delivered) == 1
 
     def test_a_transient_error_retries_rather_than_discarding(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
         with app_db.session_scope() as session:
@@ -241,6 +259,75 @@ class TestFollowUps:
             followup = session.query(Followup).filter(Followup.step == 1).one()
             assert followup.cancelled_at is None, "credentials are not the follow-up's fault"
             assert followup.sent_at is None
+
+
+class TestReContact:
+    def test_a_deliberate_re_contact_is_delivered_and_recorded(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """Re-contact used to send the mail and then fail to record it.
+
+        The send index was keyed on ``(recipient_id, step)`` and the re-contact
+        reused step 0, so the insert conflicted; the SAVEPOINT swallowed it and
+        the send-log silently lost a message that had really gone out.
+        """
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+        assert len(worker.sender.delivered) == 1
+
+        # What POST /recipients/bulk with action=recontact does.
+        with app_db.session_scope() as session:
+            session.query(Recipient).one().status = RecipientStatus.NEW.value
+            campaign = session.query(Campaign).one()
+            campaign.state = CampaignState.QUEUED.value
+            campaign.finished_at = None
+            entry = session.query(QueueEntry).one()
+            entry.state = QueueState.PENDING.value
+            entry.processed_at = None
+
+        worker._tick()
+
+        assert len(worker.sender.delivered) == 2, "the re-contact must actually go out"
+        with app_db.session_scope() as session:
+            sends = sorted(
+                session.query(Send).filter(Send.status == SendStatus.SENT.value).all(),
+                key=lambda s: s.step,
+            )
+            assert [s.step for s in sends] == [0, 1], "both messages are on the log"
+
+    def test_an_accidental_duplicate_is_still_impossible(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from sqlalchemy.exc import IntegrityError
+
+        with app_db.session_scope() as session:
+            session.add(
+                Recipient(
+                    email="x@y.tn", domain="y.tn", local_part="x", quality="clean",
+                    status=RecipientStatus.SENT.value,
+                )
+            )
+            session.flush()
+            rid = session.query(Recipient).one().id
+            session.add(Send(recipient_id=rid, status=SendStatus.SENT.value, step=0))
+
+        with pytest.raises(IntegrityError), app_db.session_scope() as session:
+            session.add(Send(recipient_id=rid, status=SendStatus.SENT.value, step=0))
+
+
+class TestStartDate:
+    def test_a_campaign_scheduled_ahead_does_not_send_yet(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """The start date was validated, stored and shown in the plan preview,
+        and never read by the worker - so a campaign dated for next week began
+        sending the moment it was approved."""
+        with app_db.session_scope() as session:
+            campaign = _seed(session)
+            campaign.schedule.start_date = date.today() + timedelta(days=3)
+
+        worker._tick()
+        assert worker.sender.delivered == [], "nothing goes out before the start date"
+
+        with app_db.session_scope() as session:
+            session.query(CampaignSchedule).one().start_date = date.today()
+        worker._tick()
+        assert len(worker.sender.delivered) == 1, "and it sends once the date arrives"
 
 
 class TestDryRun:

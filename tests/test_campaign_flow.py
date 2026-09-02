@@ -8,6 +8,8 @@ without a preview.
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 
 from app.campaigns import service
@@ -25,6 +27,7 @@ from app.db.models import (
     Source,
     Template,
 )
+from app.extract.tlds import is_consumer_domain
 from app.settings import get_settings
 
 CORPUS = [
@@ -169,7 +172,47 @@ class TestSelection:
                 session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
             )
             chosen, _ = resolve_selection(session, campaign, one_per_domain=True)
-            assert len({r.domain for r in chosen}) == len(chosen)
+            # Company domains collapse to one address each; provider domains do
+            # not, because each address there is a different company.
+            companies = [r.domain for r in chosen if not is_consumer_domain(r.domain)]
+            assert len(set(companies)) == len(companies)
+
+    def test_provider_domains_are_not_treated_as_one_company(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The cap used to keep 2 addresses at sampleisp.tn - a Tunisian ISP - and
+        discard the other 346, which were 346 unrelated businesses. Across the
+        corpus that silently removed 1,290 prospects."""
+        with app_db.session_scope() as session:
+            source = Source(filename="isp.pdf", sha256="y", kind="pdf")
+            session.add(source)
+            session.flush()
+            for index in range(6):
+                for domain in ("sampleisp.tn", "realcompany.tn"):
+                    recipient = Recipient(
+                        email=f"person{index}@{domain}",
+                        source_id=source.id,
+                        domain=domain,
+                        local_part=f"person{index}",
+                        quality="clean",
+                        status=RecipientStatus.NEW.value,
+                    )
+                    session.add(recipient)
+                    session.flush()
+                    session.add(
+                        RecipientSource(
+                            recipient_id=recipient.id, source_id=source.id, quality="clean"
+                        )
+                    )
+
+            campaign = _new_campaign(session, "isp")
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "isp.pdf"}
+            )
+            chosen, summary = resolve_selection(session, campaign, per_domain_cap=2)
+            by_domain = Counter(r.domain for r in chosen)
+
+            assert by_domain["sampleisp.tn"] == 6, "an ISP is not one company"
+            assert by_domain["realcompany.tn"] == 2, "a real company is still capped"
+            assert summary.isp_exempt == 6
 
 
 class TestMaterialize:
