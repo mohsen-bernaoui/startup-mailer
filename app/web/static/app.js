@@ -19,6 +19,9 @@ const state = {
   sources: [],
   templates: [],
   stream: null,
+  //: Which triage view is showing: '' for the undecided queue, otherwise
+  //: 'dropped' | 'kept' | 'fixed' | 'any'. Changes what a row's actions mean.
+  triageView: '',
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1358,30 +1361,66 @@ async function loadSuspects() {
   const reason = $('sus-reason').value;
   const params = new URLSearchParams({ page: suspectPage, per_page: '100' });
   if (reason === '__all__') params.set('include_unrecoverable', 'true');
+  else if (reason.startsWith('decided:')) params.set('decided', reason.split(':')[1]);
   else if (reason) params.set('reason', reason);
 
   const data = await api(`/recipients/suspects?${params}`);
+  state.triageView = data.decided || '';
 
-  // Most of the pile is unrecoverable - domains truncated inside the source
-  // PDFs - so the default view is the rows a person can actually resolve.
-  if (!$('sus-reason').options.length) {
-    $('sus-reason').replaceChildren(
+  // Rebuilt on every load rather than once: the reviewed counts change as you
+  // work, and an option reading "Dropped (0)" after you have dropped forty is
+  // worse than no option at all.
+  const keep = $('sus-reason').value;
+  const reviewed = data.reviewed || { dropped: 0, kept: 0, fixed: 0, total: 0 };
+  $('sus-reason').replaceChildren(
+    el('optgroup', { label: 'Still to review' },
       el('option', { value: '' }, `Needs a decision (${data.actionable})`),
       ...data.breakdown.filter((b) => b.recoverable).map((b) =>
         el('option', { value: b.reason === 'repaired' ? '' : b.reason },
            `${b.reason} (${b.count})`)),
       el('option', { value: '__all__' },
-         `Everything, including ${data.unrecoverable} unrecoverable`),
-    );
-  }
+         `Everything, including ${data.unrecoverable} unrecoverable`)),
+    // Reviewed addresses were unreachable once decided: dropping one removed it
+    // from the only screen that listed it, so a mis-drop could not be found
+    // again. These views are how you get back to them.
+    el('optgroup', { label: 'Already reviewed' },
+      el('option', { value: 'decided:dropped' }, `Dropped (${reviewed.dropped})`),
+      el('option', { value: 'decided:fixed' }, `Corrected (${reviewed.fixed})`),
+      el('option', { value: 'decided:kept' }, `Kept (${reviewed.kept})`),
+      el('option', { value: 'decided:any' }, `Everything reviewed (${reviewed.total})`)),
+  );
+  $('sus-reason').value = keep;
   if (!triageStart) triageStart = data.actionable;
   updateTriageProgress();
-  $('sus-summary').replaceChildren(
-    el('div', {}, `${data.actionable.toLocaleString()} worth reviewing`),
-    el('div', { className: 'note' },
-      `${data.unrecoverable.toLocaleString()} unrecoverable: the domain was truncated `
-      + 'inside the source PDF, so nothing can fix these.'));
-  $('sus-page').textContent = `page ${suspectPage} of ${data.pages} · ${data.total} shown`;
+  $('sus-summary').replaceChildren(...(state.triageView
+    ? [
+        el('div', {}, `${data.total.toLocaleString()} already reviewed`),
+        el('div', { className: 'note' },
+          'Edit any address and press Enter to save it, or bring a row back into '
+          + 'the undecided list.'),
+      ]
+    : [
+        el('div', {}, `${data.actionable.toLocaleString()} worth reviewing`),
+        el('div', { className: 'note' },
+          `${data.unrecoverable.toLocaleString()} unrecoverable: the domain was truncated `
+          + 'inside the source PDF, so nothing can fix these.'),
+      ]));
+  $('sus-page').textContent = data.total
+    ? `page ${suspectPage} of ${data.pages} · ${data.total.toLocaleString()} shown`
+    : 'nothing here';
+  $('sus-prev').disabled = suspectPage <= 1;
+  $('sus-next').disabled = suspectPage >= data.pages;
+  $('sus-why').textContent = state.triageView ? 'Decision' : 'Why';
+
+  if (!data.recipients.length) {
+    $('sus-body').replaceChildren(el('tr', {}, el('td', { colSpan: 5 },
+      emptyState('i-check',
+        state.triageView ? 'Nothing reviewed in this category yet' : 'Triage is clear',
+        state.triageView
+          ? 'Decisions you make in the undecided list show up here, and can be undone.'
+          : 'Every address the extractor was unsure about has been dealt with.'))));
+    return;
+  }
 
   $('sus-body').replaceChildren(...data.recipients.map((r) => suspectRow(r)));
   focusRow(0);
@@ -1397,17 +1436,41 @@ async function loadSuspects() {
 function suspectRow(r) {
   const fixed = el('input', {
     value: r.email, className: 'mono', style: 'width:100%',
-    'aria-label': `Corrected address for ${r.raw || r.email}`,
+    'aria-label': `Address for ${r.raw || r.email}. Edit it and press Enter to save.`,
+    title: 'Edit the address and press Enter, or use Save fix.',
   });
+  const reviewed = !!r.triage_decision;
+
+  // A reviewed row offers the way back rather than the same three choices it
+  // has already been given. The address stays editable in every view: correcting
+  // a typo in a correction was previously impossible.
+  const actions = reviewed
+    ? [
+        el('button', {
+          className: 'primary',
+          onclick: guard(() => decide(row, r.id, 'restore')),
+          title: 'Put this back into the list as undecided',
+        }, r.triage_decision === 'dropped' ? 'Bring back' : 'Undo decision'),
+        el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
+      ]
+    : [
+        el('button', { onclick: guard(() => decide(row, r.id, 'approve')) }, 'Keep'),
+        el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
+        el('button', {
+          className: 'danger', onclick: guard(() => decide(row, r.id, 'reject')),
+        }, 'Drop'),
+      ];
+
   const row = el('tr', { tabIndex: -1 },
     el('td', { className: 'mono note' }, r.raw || '-'),
     el('td', {}, fixed),
-    el('td', { className: 'note' }, r.suspect_reason || r.repair_rule || '-'),
+    el('td', { className: 'note' },
+      reviewed
+        ? el('span', { className: `tag ${r.triage_decision === 'dropped' ? 'suspect' : 'clean'}` },
+             r.triage_decision)
+        : (r.suspect_reason || r.repair_rule || '-')),
     el('td', { className: 'note' }, r.source),
-    el('td', { className: 'triage-actions' },
-      el('button', { onclick: guard(() => decide(row, r.id, 'approve')) }, 'Keep'),
-      el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
-      el('button', { className: 'danger', onclick: guard(() => decide(row, r.id, 'reject')) }, 'Drop')));
+    el('td', { className: 'triage-actions' }, ...actions));
 
   // Enter in the field means "this is the right address", which is the same
   // decision as Save fix. Typing then reaching for the mouse is the slow path.
@@ -1418,6 +1481,7 @@ function suspectRow(r) {
     }
   };
   row.dataset.id = r.id;
+  row.dataset.reviewed = reviewed ? '1' : '';
   return row;
 }
 
@@ -1440,7 +1504,11 @@ $('sus-body').closest('table').onkeydown = (event) => {
   // Letter shortcuts are ignored while typing a correction, or the first letter
   // of a fixed address would drop the row.
   if (event.target.tagName === 'INPUT') return;
-  const decision = TRIAGE_KEYS[event.key.toLowerCase()];
+  // A reviewed row has one shortcut, and it is not one that could destroy the
+  // decision again: K and D do nothing here.
+  const decision = row.dataset.reviewed
+    ? (event.key.toLowerCase() === 'r' ? 'restore' : null)
+    : TRIAGE_KEYS[event.key.toLowerCase()];
   if (!decision) return;
   event.preventDefault();
   const input = row.querySelector('input');
@@ -1456,13 +1524,25 @@ function focusRow(index) {
 async function decide(row, id, decision, corrected = '') {
   const rows = [...$('sus-body').children];
   const index = rows.indexOf(row);
+  let result;
   try {
-    await api(`/recipients/${id}/triage`, {
+    result = await api(`/recipients/${id}/triage`, {
       method: 'POST', body: { decision, corrected_email: corrected },
     });
   } catch (error) {
-    toast(error.message, 'bad');
+    // Restoring can be refused for a good reason - the address opted out, or is
+    // on the blacklist - and that reason has to be readable, not a flash.
+    toast(error.message, 'bad', decision === 'restore' ? 14000 : 6000);
     return;
+  }
+  if (decision === 'restore') {
+    toast(`${result.email} is back in the list, undecided.`, 'ok');
+  } else if (decision === 'fix') {
+    // Accepting a correction marks the address clean, which makes it mailable.
+    // Pressing Save on an unedited row looks like confirming and is how a
+    // broken domain gets promoted into the send list.
+    if (result.warning) toast(result.warning, 'warn', 15000);
+    else toast(`Saved as ${result.email}`, 'ok');
   }
   // The row leaves and the next one takes focus, so a run of decisions is a run
   // of keypresses. Reloading the page of a hundred rows after each one, which is
@@ -1488,15 +1568,19 @@ let triageStart = 0;
 function updateTriageProgress() {
   const node = $('sus-progress');
   if (!node) return;
+  const keys = state.triageView
+    ? 'Edit any address and press Enter to save it. R brings a row back.'
+    : 'Keys: K keep, F save the fix, D drop, arrows to move. The address is editable in every row.';
   if (!triageDone) {
-    node.replaceChildren(el('span', { className: 'note' },
-      'Keys: K keep, F save the fix, D drop, arrows to move.'));
+    node.replaceChildren(el('span', { className: 'note' }, keys));
     return;
   }
   const left = Math.max(0, triageStart - triageDone);
   node.replaceChildren(
     el('span', {}, `${triageDone} decided this session`),
-    el('span', { className: 'note' }, `${left.toLocaleString()} still to review`));
+    state.triageView
+      ? el('span', { className: 'note' }, keys)
+      : el('span', { className: 'note' }, `${left.toLocaleString()} still to review`));
 }
 
 $('sus-reason').onchange = guard(() => { suspectPage = 1; return loadSuspects(); });
