@@ -1,0 +1,46 @@
+"""Persistence layer: SQLAlchemy models, session factory and query helpers."""
+
+from app.db.engine import get_session, session_scope
+from app.db.models import (
+    Base,
+    Campaign,
+    CampaignSchedule,
+    CampaignSelection,
+    CampaignState,
+    DailyCounter,
+    Event,
+    Followup,
+    QueueEntry,
+    QueueState,
+    Recipient,
+    RecipientSource,
+    RecipientStatus,
+    SelectionMode,
+    Send,
+    SendStatus,
+    Source,
+    Template,
+)
+
+__all__ = [
+    "Base",
+    "Campaign",
+    "CampaignSchedule",
+    "CampaignSelection",
+    "CampaignState",
+    "DailyCounter",
+    "Event",
+    "Followup",
+    "QueueEntry",
+    "QueueState",
+    "Recipient",
+    "RecipientSource",
+    "RecipientStatus",
+    "SelectionMode",
+    "Send",
+    "SendStatus",
+    "Source",
+    "Template",
+    "get_session",
+    "session_scope",
+]
