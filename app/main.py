@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.engine import make_url
 
 from app import __version__, blocklist
 from app import logging as applog
@@ -64,8 +65,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.info("blocklist.imported", count=imported)
 
     problems = settings.check_ready_to_send()
-    if problems:
-        log.warning("settings.not_ready_to_send", problems=problems)
+    warnings = settings.check_warnings()
+    _log_startup_checklist(log, settings, problems, warnings)
 
     dispatcher = NotificationDispatcher(
         build_notifier(settings),
@@ -91,7 +92,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _startup_message(settings, problems),
         Severity.HIGH if problems else Severity.INFO,
     )
-    log.info("app.started", version=__version__, notify_backend=settings.notify_backend)
+    log.info("app.started", version=__version__, notify_backend=dispatcher.backend_name)
 
     try:
         yield
@@ -104,6 +105,38 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         runtime.maintenance = None
         runtime.dispatcher = None
         log.info("app.stopped")
+
+
+def _log_startup_checklist(
+    log: Any, settings: Any, problems: list[str], warnings: list[str]
+) -> None:
+    """Say what is and is not working, at the top of the log.
+
+    ``docker compose logs app`` is where you go when nothing happens, and until
+    now the answer was spread across a warning listing every problem at once and
+    a stack trace for the ones that were fatal.  One ordered checklist, blockers
+    and warnings kept apart, means the first screen answers the question.
+    """
+    log.info(
+        "startup.checklist",
+        database=make_url(settings.database_url).render_as_string(hide_password=True),
+        gmail_user=settings.gmail_user or "(unset)",
+        resume=str(settings.resume_path),
+        resume_ok=settings.resume_path.is_file(),
+        notify_backends=list(settings.notify_backends) or ["none"],
+        imap=settings.imap_enabled,
+        timezone=settings.tz,
+    )
+    for problem in problems:
+        log.error("startup.blocker", detail=problem)
+    for warning in warnings:
+        log.warning("startup.warning", detail=warning)
+    if problems:
+        log.warning(
+            "settings.not_ready_to_send",
+            problems=problems,
+            note="dry runs still work; live campaigns cannot be approved until these are fixed",
+        )
 
 
 def _startup_message(settings: Any, problems: list[str]) -> str:

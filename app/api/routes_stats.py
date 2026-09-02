@@ -156,6 +156,7 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
     progress = overall_progress(session)
     worker = runtime.worker
     problems = settings.check_ready_to_send()
+    warnings = settings.check_warnings()
 
     return {
         "now": now.isoformat(timespec="seconds"),
@@ -226,9 +227,14 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         "health": {
             "ready": not problems,
             "problems": problems,
+            # Separate from ``problems`` and excluded from ``ready``: these are
+            # things to know about, not things that stop a send.
+            "warnings": warnings,
             "worker_running": bool(worker and worker.running),
             "worker_error": worker.last_error if worker else "",
-            "notify_backend": settings.notify_backend,
+            "notify_backend": (
+                runtime.dispatcher.backend_name if runtime.dispatcher else settings.notify_backend
+            ),
             "imap_enabled": settings.imap_enabled,
             "last_inbox_scan": (
                 scan.isoformat(timespec="seconds")

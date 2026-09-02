@@ -62,6 +62,7 @@ def health(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
     worker_ok = bool(worker and worker.running and ticking)
 
     problems = settings.check_ready_to_send()
+    warnings = settings.check_warnings()
 
     return {
         "status": "ok" if database_ok and worker_ok else "degraded",
@@ -75,9 +76,14 @@ def health(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         },
         "notifications": {
             "backend": settings.notify_backend,
+            "backends": list(settings.notify_backends),
+            "active": runtime.dispatcher.backend_name if runtime.dispatcher else "none",
             "dispatcher_running": runtime.dispatcher is not None,
         },
-        "send_readiness": {"ready": not problems, "problems": problems},
+        # Warnings are reported apart from problems and never affect ``ready``:
+        # an unconfigured notification channel is worth seeing and must not stop
+        # a campaign that would send perfectly well without it.
+        "send_readiness": {"ready": not problems, "problems": problems, "warnings": warnings},
         "timezone": settings.tz,
     }
 
@@ -124,15 +130,34 @@ async def notify_test(settings: SettingsDep) -> dict[str, Any]:
         "If you can read this, alerts are working.",
         Severity.HIGH,
     )
+    # Which channels are live, and why any named one is not.  Without this the
+    # button could only say "delivered" or not, which with several channels
+    # configured says nothing about which of them worked.
+    configured = list(settings.notify_backends)
+    skipped = {name: settings.notifier_problems(name) for name in configured}
+    skipped = {name: why for name, why in skipped.items() if why}
+
+    if delivered:
+        hint = ""
+    elif not configured:
+        hint = (
+            "NOTIFY_BACKEND is 'none' - set it to 'email' to use the Gmail "
+            "account already configured."
+        )
+    elif skipped:
+        hint = " ".join(skipped.values())
+    else:
+        hint = (
+            "Every configured channel refused the message. Check the log for "
+            "'notify.backend_failed' - it names the one that failed and why."
+        )
+
     return {
         "delivered": delivered,
-        "backend": settings.notify_backend,
-        "hint": (
-            ""
-            if delivered
-            else "Check CALLMEBOT_APIKEY / WHATSAPP_TO, and that you completed the "
-            "one-time CallMeBot pairing on your phone."
-        ),
+        "backend": dispatcher.backend_name,
+        "configured": configured,
+        "unconfigured": skipped,
+        "hint": hint,
     }
 
 
