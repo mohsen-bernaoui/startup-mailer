@@ -1,0 +1,31 @@
+# Column headings from the scraped PDF directories.  When a PDF table has no
+# separator between cells, the heading of the next column gets welded onto the
+# end of an address, so these show up as the trailing junk in a domain.
+#
+# They are used two ways, and the difference decides whether an address is
+# salvageable:
+#
+#   x@sampleisp.tn  + "Composants"   -> the domain survived intact, trim and keep.
+#   x@consilium. + "Industrie"    -> the heading swallowed the domain's own TLD
+#                                    ("in" + "dustrie"), so the real domain is
+#                                    gone and the address is unrecoverable.
+#
+# Matched against the trailing junk, never against the address as a whole.
+# One heading per line, lowercase.
+
+commerce
+industrie
+composants
+agroalimentaire
+equipements
+appareils
+accumulateurs
+moteurs
+ordinateurs
+instruments
+fils
+email
+publics
+tunisie
+stmicroelectronics
+genitechparc

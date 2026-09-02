@@ -1,0 +1,146 @@
+# Mailbox providers and ISPs.  An address at one of these tells us nothing about
+# the company, so the message must not try to name it - "I came across Planet"
+# or "I came across Gmail" is the clearest possible sign of a mass mailing.
+#
+# 22% of this corpus sits on these domains, so this list is load-bearing.
+#
+# Two kinds of entry, distinguished by whether the line contains a dot:
+#   full domain  gmail.com    - matched exactly
+#   brand name   gmail        - matched against the registrable label, which
+#                              catches the scraped typos this corpus is full of
+#                              (gmail.co, orange.tn, wanadoo.tn, sampleisp.net)
+# Lowercase, one per line.
+
+# --- brand names (no dot) ---------------------------------------------------
+gmail
+googlemail
+yahoo
+ymail
+hotmail
+outlook
+live
+msn
+aol
+icloud
+protonmail
+gmx
+zoho
+yandex
+tutanota
+fastmail
+orange
+wanadoo
+laposte
+sfr
+bbox
+numericable
+aliceadsl
+voila
+planet
+gnet
+topnet
+tunet
+hexabyte
+globalnet
+menara
+djaweb
+libero
+virgilio
+tiscali
+terra
+freenet
+
+# --- full domains -----------------------------------------------------------
+
+# global
+gmail.com
+googlemail.com
+yahoo.com
+yahoo.fr
+yahoo.co.uk
+yahoo.es
+yahoo.it
+yahoo.de
+ymail.com
+rocketmail.com
+hotmail.com
+hotmail.fr
+hotmail.co.uk
+hotmail.it
+hotmail.es
+hotmail.de
+outlook.com
+outlook.fr
+live.com
+live.fr
+live.co.uk
+msn.com
+aol.com
+icloud.com
+me.com
+mac.com
+protonmail.com
+proton.me
+pm.me
+gmx.com
+gmx.net
+gmx.de
+gmx.fr
+mail.com
+zoho.com
+yandex.com
+yandex.ru
+tutanota.com
+fastmail.com
+hushmail.com
+inbox.com
+mail.ru
+qq.com
+163.com
+126.com
+
+# France
+orange.fr
+wanadoo.fr
+free.fr
+laposte.net
+sfr.fr
+neuf.fr
+bbox.fr
+numericable.fr
+club-internet.fr
+aliceadsl.fr
+voila.fr
+gmx.fr
+
+# Tunisia
+sampleisp.tn
+gnet.tn
+topnet.tn
+tunet.tn
+hexabyte.tn
+globalnet.tn
+3s.tn
+attijari.tn
+
+# Morocco / Algeria
+menara.ma
+iam.net.ma
+maroctelecom.ma
+wanadoo.ma
+djaweb.dz
+
+# other regional
+terra.com.br
+uol.com.br
+bol.com.br
+libero.it
+virgilio.it
+tiscali.it
+alice.it
+web.de
+t-online.de
+freenet.de
+telefonica.net
+telecom.pt
+sapo.pt

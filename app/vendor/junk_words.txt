@@ -1,0 +1,11 @@
+# Garbled fragments that mark an address as a concatenation artefact wherever
+# they appear inside it.  Matched as a SUBSTRING of the whole address, so keep
+# this list narrow: anything here that could occur in a real domain would reject
+# good addresses.  Column headings belong in headings.txt, not here.
+#
+# These three come from the original Script.py, where they were hardcoded in
+# is_valid_email().  They are repeated-word artefacts, not real words.
+
+fabricatio
+tallurgie
+dtransforma
