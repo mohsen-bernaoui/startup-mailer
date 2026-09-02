@@ -20,8 +20,16 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Campaign, Recipient, RecipientSource, SelectionMode, Source
+from app.db.models import (
+    Campaign,
+    Recipient,
+    RecipientSource,
+    RecipientStatus,
+    SelectionMode,
+    Source,
+)
 from app.db.repositories import UNREACHABLE, RecipientFilter, recipient_query
+from app.extract.tlds import is_consumer_domain
 
 
 @dataclass(slots=True)
@@ -32,7 +40,12 @@ class SelectionSummary:
     excluded: int = 0
     already_contacted: int = 0
     suspect_skipped: int = 0
+    blacklisted: int = 0
     per_domain_trimmed: int = 0
+    #: Addresses kept despite the per-company cap because their domain is a
+    #: mailbox provider, not a company.  Reported separately so the total is
+    #: explainable rather than merely large.
+    isp_exempt: int = 0
     sources: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
@@ -41,7 +54,9 @@ class SelectionSummary:
             "excluded": self.excluded,
             "already_contacted": self.already_contacted,
             "suspect_skipped": self.suspect_skipped,
+            "blacklisted": self.blacklisted,
             "per_domain_trimmed": self.per_domain_trimmed,
+            "isp_exempt": self.isp_exempt,
             "sources": self.sources,
         }
 
@@ -123,6 +138,12 @@ def resolve_selection(
 
     kept: list[Recipient] = []
     for recipient in recipients:
+        if recipient.status == RecipientStatus.BLOCKED.value:
+            # Counted apart from "already contacted": you excluded these on
+            # purpose, and saying so is the difference between a number you
+            # understand and one you have to go and investigate.
+            summary.blacklisted += 1
+            continue
         if recipient.status in UNREACHABLE:
             summary.already_contacted += 1
             continue
@@ -132,11 +153,13 @@ def resolve_selection(
         kept.append(recipient)
 
     if one_per_domain:
-        kept, trimmed = _one_per_domain(kept)
+        kept, trimmed, exempt = _one_per_domain(kept)
         summary.per_domain_trimmed += trimmed
+        summary.isp_exempt += exempt
     elif per_domain_cap:
-        kept, trimmed = _cap_per_domain(kept, per_domain_cap)
+        kept, trimmed, exempt = _cap_per_domain(kept, per_domain_cap)
         summary.per_domain_trimmed += trimmed
+        summary.isp_exempt += exempt
 
     summary.selected = len(kept)
     return kept, summary
@@ -168,29 +191,51 @@ def _role_rank(recipient: Recipient) -> int:
     return len(ROLE_PREFERENCE)
 
 
-def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int]:
+def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int, int]:
+    """One address per company, best role first.  Providers are exempt for the
+    same reason as in :func:`_cap_per_domain`."""
     best: dict[str, Recipient] = {}
+    kept: list[Recipient] = []
+    exempt = 0
     for recipient in recipients:
+        if is_consumer_domain(recipient.domain):
+            kept.append(recipient)
+            exempt += 1
+            continue
         current = best.get(recipient.domain)
         if current is None or _role_rank(recipient) < _role_rank(current):
             best[recipient.domain] = recipient
-    kept = sorted(best.values(), key=lambda r: r.email)
-    return kept, len(recipients) - len(kept)
+    kept.extend(best.values())
+    kept.sort(key=lambda r: r.email)
+    return kept, len(recipients) - len(kept), exempt
 
 
-def _cap_per_domain(recipients: list[Recipient], cap: int) -> tuple[list[Recipient], int]:
-    """Keep at most ``cap`` addresses per company, best roles first, so one
-    company does not receive eight near-identical applications."""
+def _cap_per_domain(recipients: list[Recipient], cap: int) -> tuple[list[Recipient], int, int]:
+    """Keep at most ``cap`` addresses per company, best roles first.
+
+    Returns ``(kept, trimmed, isp_exempt)``.
+
+    A shared mailbox provider is not a company, and capping one as though it
+    were is expensive: ``sampleisp.tn`` carries 348 addresses belonging to 348
+    unrelated Tunisian businesses, and a cap of 2 discarded 346 of them. Across
+    the corpus that silently removed 1,290 prospects - 21% of the list - and
+    reported them as ordinary per-company trimming, so nothing looked wrong.
+    """
     by_domain: dict[str, list[Recipient]] = {}
     for recipient in recipients:
         by_domain.setdefault(recipient.domain, []).append(recipient)
 
     kept: list[Recipient] = []
-    for group in by_domain.values():
+    exempt = 0
+    for domain, group in by_domain.items():
+        if is_consumer_domain(domain):
+            kept.extend(group)
+            exempt += len(group)
+            continue
         group.sort(key=lambda r: (_role_rank(r), r.email))
         kept.extend(group[:cap])
     kept.sort(key=lambda r: r.email)
-    return kept, len(recipients) - len(kept)
+    return kept, len(recipients) - len(kept), exempt
 
 
 def summarise_selection(

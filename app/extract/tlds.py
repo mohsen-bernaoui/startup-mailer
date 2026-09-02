@@ -70,6 +70,36 @@ def consumer_names() -> frozenset[str]:
     return frozenset(e for e in _load_lines(CONSUMER_DOMAINS_FILE) if "." not in e)
 
 
+#: Subdomains that are infrastructure, never part of a provider's name.
+_INFRA_LABELS = frozenset(
+    {"www", "mail", "smtp", "webmail", "mx", "email", "e", "m", "imap", "pop", "post", "srv"}
+)
+
+
+def is_consumer_domain(domain: str) -> bool:
+    """True when this domain is a mailbox provider rather than a company.
+
+    Two callers depend on this and both get it wrong without it: the greeting
+    would say "Dear Planet", and - far more expensively - the per-company cap
+    would treat all 348 addresses at ``sampleisp.tn`` as one company and keep two
+    of them, discarding 346 unrelated businesses.
+    """
+    domain = domain.strip().lower().strip(".")
+    if not domain or "." not in domain:
+        return False
+    if domain in consumer_domains():
+        return True
+
+    labels = domain.split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in suffixes2():
+        labels = labels[:-2]
+    else:
+        labels = labels[:-1]
+    while labels and labels[0] in _INFRA_LABELS:
+        labels = labels[1:]
+    return bool(labels) and labels[-1] in consumer_names()
+
+
 def is_tld(label: str) -> bool:
     return label.lower() in tlds()
 
