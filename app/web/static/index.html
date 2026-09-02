@@ -49,6 +49,26 @@
       </div>
 
       <div class="panel">
+        <h2>Activity — last 30 days</h2>
+        <p class="note">
+          Sent, and how it turned out. Every day is drawn, including the empty
+          ones, so a quiet week looks quiet instead of vanishing.
+        </p>
+        <div id="chart-daily"></div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Where the list stands</h2>
+          <div id="chart-statuses"></div>
+        </div>
+        <div class="panel">
+          <h2>Which pitch works</h2>
+          <div id="chart-variants"></div>
+        </div>
+      </div>
+
+      <div class="panel">
         <h2>Active campaign</h2>
         <div id="dash-campaign" class="note">Nothing running.</div>
         <div id="dash-queued" style="margin-top:12px"></div>
@@ -103,6 +123,29 @@
           wrap company-specific wording in
           <span class="mono">{% if company %}…{% endif %}</span>.
         </p>
+      </div>
+
+      <!-- Approval. Rendering proves a template *can* render; only reading it
+           on a real device proves it is worth sending. -->
+      <div class="panel">
+        <h2>Approval</h2>
+        <div id="t-approval"></div>
+        <div class="row" style="margin-top:10px">
+          <button id="t-test">Send this to me</button>
+          <button id="t-approve" class="primary">I've read it — approve</button>
+          <button id="t-revoke">Withdraw approval</button>
+        </div>
+        <p class="note" style="margin-top:8px">
+          The test is the real message: same renderer, same CV, addressed to mock
+          data. A live campaign is blocked until every template it can use — the
+          initial message <em>and</em> each follow-up — has been read and approved
+          here. Editing the wording withdraws approval.
+        </p>
+      </div>
+
+      <div class="panel">
+        <h2>All templates</h2>
+        <div id="t-status"></div>
       </div>
       <div class="dash-row">
         <div class="panel">

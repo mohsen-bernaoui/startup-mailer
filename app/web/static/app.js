@@ -181,6 +181,12 @@ async function loadDashboard() {
       : '',
   );
 
+  // --- charts ---------------------------------------------------------------
+  const charts = data.charts || {};
+  $('chart-daily').replaceChildren(dailyChart(charts.daily));
+  $('chart-statuses').replaceChildren(statusChart(charts.statuses));
+  $('chart-variants').replaceChildren(variantChart(charts.variants));
+
   // --- follow-ups and health ----------------------------------------------
   $('dash-followups').replaceChildren(
     stat(followups.due_today, 'due today'),
@@ -248,6 +254,143 @@ function stat(value, key, hint = '') {
     el('div', { className: 'n' }, value),
     el('div', { className: 'k' }, key),
     hint ? el('div', { className: 'note' }, hint) : '');
+}
+
+/* ----------------------------------------------------------------- charts */
+/* Hand-drawn SVG rather than a charting library: the page has no build step
+   and loads nothing from a CDN, and these four shapes are less code than the
+   glue any library would need. Colours come from CSS custom properties so the
+   charts follow the theme instead of hardcoding it. */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svg(tag, attrs = {}, ...kids) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+  kids.flat().filter(Boolean).forEach((k) => node.append(k));
+  return node;
+}
+
+function svgText(x, y, text, cls = 'c-label', anchor = 'middle') {
+  const node = svg('text', { x, y, class: cls, 'text-anchor': anchor });
+  node.textContent = String(text);
+  return node;
+}
+
+function empty(message) {
+  return el('div', { className: 'note' }, message);
+}
+
+/** Stacked daily bars: sent (of which replied, highlighted) plus bounced. */
+function dailyChart(days) {
+  if (!days || !days.length) return empty('No sends yet.');
+  const W = 720, H = 200, PAD_L = 34, PAD_B = 26, PAD_T = 10;
+  const peak = Math.max(1, ...days.map((d) => d.sent + d.bounced + d.failed));
+  const plotH = H - PAD_B - PAD_T;
+  const slot = (W - PAD_L) / days.length;
+  const barW = Math.max(2, slot * 0.68);
+
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img',
+    'aria-label': `Daily sending over ${days.length} days`,
+  });
+
+  // Gridlines with real values - a bar chart with no scale is a decoration.
+  for (let i = 0; i <= 2; i += 1) {
+    const value = Math.round((peak / 2) * i);
+    const y = PAD_T + plotH - (value / peak) * plotH;
+    node.append(svg('line', { x1: PAD_L, y1: y, x2: W, y2: y, class: 'c-grid' }));
+    node.append(svgText(PAD_L - 6, y + 4, value, 'c-label', 'end'));
+  }
+
+  days.forEach((day, i) => {
+    const x = PAD_L + i * slot + (slot - barW) / 2;
+    let y = PAD_T + plotH;
+    const scale = (n) => (n / peak) * plotH;
+
+    for (const [count, cls] of [
+      [day.sent - day.replied, 'c-sent'],
+      [day.replied, 'c-replied'],
+      [day.bounced + day.failed, 'c-bounced'],
+    ]) {
+      if (count <= 0) continue;
+      const h = scale(count);
+      y -= h;
+      node.append(svg('rect', { x, y, width: barW, height: h, class: cls, rx: 1 },
+        svg('title', {}, titleText(`${day.day}: ${count} ${cls.slice(2)}`))));
+    }
+    // Weekly ticks only; 30 labels on a 720px axis is an unreadable smear.
+    if (i % 7 === 0 || i === days.length - 1) {
+      node.append(svgText(x + barW / 2, H - 8, day.day.slice(5), 'c-label'));
+    }
+  });
+
+  const totals = days.reduce((a, d) => ({
+    sent: a.sent + d.sent, replied: a.replied + d.replied,
+    bounced: a.bounced + d.bounced + d.failed,
+  }), { sent: 0, replied: 0, bounced: 0 });
+
+  return el('div', {},
+    node,
+    el('div', { className: 'legend' },
+      swatch('c-sent', `${totals.sent - totals.replied} awaiting reply`),
+      swatch('c-replied', `${totals.replied} replied`),
+      swatch('c-bounced', `${totals.bounced} bounced or failed`)));
+}
+
+function titleText(text) {
+  return document.createTextNode(text);
+}
+
+function swatch(cls, label) {
+  return el('span', { className: 'legend-item' },
+    el('span', { className: `swatch ${cls}` }), label);
+}
+
+/** One horizontal bar split by status - the whole list in a single picture. */
+function statusChart(rows) {
+  if (!rows || !rows.length) return empty('Nothing extracted yet.');
+  const total = rows.reduce((sum, r) => sum + r.count, 0);
+  if (!total) return empty('Nothing extracted yet.');
+
+  const W = 720, H = 34;
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart chart-thin', role: 'img',
+    'aria-label': 'Recipients by status',
+  });
+  let x = 0;
+  rows.forEach((row) => {
+    const width = (row.count / total) * W;
+    node.append(svg('rect', {
+      x, y: 0, width, height: H, class: `c-status c-${row.status}`,
+    }, svg('title', {}, titleText(`${row.status}: ${row.count} (${pct(row.share)})`))));
+    x += width;
+  });
+
+  return el('div', {},
+    node,
+    el('div', { className: 'legend' },
+      ...rows.map((r) => swatch(`c-${r.status}`, `${r.status} ${r.count.toLocaleString()}`))));
+}
+
+/** Reply rate per variant, with the sample size beside it.
+    A rate on nine sends is noise, and showing it without the count invites
+    acting on it. */
+function variantChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet — no variants to compare.');
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...withSends.map((row) => el('div', {},
+    el('div', { className: 'kv' },
+      el('span', {}, `${row.template} (${row.variant})`),
+      el('span', { className: 'note' },
+        `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+    el('div', { className: 'bar' },
+      el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+    row.sent < 30
+      ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
+      : '')));
 }
 
 onClick('dash-scan', async () => {
@@ -747,9 +890,14 @@ async function loadTemplates() {
   const data = await api('/templates');
   state.templates = data.templates;
   const select = $('t-select');
+  // The state is in the option text so an unapproved follow-up is visible
+  // without selecting it one at a time.
   select.replaceChildren(...data.templates.map((t) =>
-    el('option', { value: t.id }, `${t.name} — ${t.kind} (variant ${t.variant})`)));
+    el('option', { value: t.id },
+       `${t.name} — ${t.kind} (variant ${t.variant})`
+       + (t.approval.usable ? '' : `  ·  ${APPROVAL_LABEL[t.approval.state]}`))));
   showTemplate();
+  showTemplateStatus();
 }
 
 function showTemplate() {
@@ -759,9 +907,82 @@ function showTemplate() {
   $('t-select').value = String(template.id);
   $('t-subject').value = template.subject;
   $('t-body').value = template.body;
+  showApproval(template);
+}
+
+const APPROVAL_LABEL = {
+  approved: 'Approved', stale: 'Needs re-approval',
+  tested: 'Awaiting your approval', untested: 'Never tested',
+};
+
+function showApproval(template) {
+  const a = template.approval;
+  $('t-approval').replaceChildren(
+    el('div', { className: 'approval' },
+      el('span', { className: `pill pill-${a.state}` }, APPROVAL_LABEL[a.state]),
+      el('span', { className: 'note' }, a.hint)),
+    a.test_sent_at
+      ? el('p', { className: 'note', style: 'margin-top:8px' },
+          `Last sent to ${a.test_sent_to} ${ago(a.test_sent_at)}`
+          + (a.approved_at ? ` · approved ${ago(a.approved_at)}` : ''))
+      : '',
+  );
+  // Approving something you have not read is the failure this whole check
+  // exists to prevent, so the button is not available until a test has gone.
+  $('t-approve').disabled = !a.test_sent_at || a.state === 'approved';
+  $('t-revoke').disabled = a.state !== 'approved' && a.state !== 'stale';
+}
+
+/** Every template with its state — the campaign gate reads this same set, so
+    the blocked list on the Review step can never be a surprise. */
+function showTemplateStatus() {
+  $('t-status').replaceChildren(el('table', {},
+    el('thead', {}, el('tr', {},
+      ...['Template', 'Kind', 'Variant', 'State', 'Last tested'].map((h) =>
+        el('th', {}, h)))),
+    el('tbody', {}, ...state.templates.map((t) => el('tr', {},
+      el('td', {}, t.name),
+      el('td', { className: 'note' }, t.kind),
+      el('td', { className: 'note' }, t.variant),
+      el('td', {}, el('span', { className: `pill pill-${t.approval.state}` },
+        APPROVAL_LABEL[t.approval.state])),
+      el('td', { className: 'note' },
+        t.approval.test_sent_at ? ago(t.approval.test_sent_at) : 'never'))))));
 }
 
 $('t-select').onchange = showTemplate;
+
+function currentTemplate() {
+  return state.templates.find((t) => String(t.id) === $('t-select').value);
+}
+
+onClick('t-test', async () => {
+  const template = currentTemplate();
+  if (!template) return;
+  toast('Sending it to you…', 'warn', 4000);
+  const result = await api(`/templates/${template.id}/test`, { method: 'POST' });
+  toast(`Sent to ${result.sent_to}`
+        + (result.attached ? ' with the CV attached' : ' — WARNING: no CV attached')
+        + '. Read it, then approve.',
+        result.attached ? 'ok' : 'warn', 14000);
+  await loadTemplates();
+});
+
+onClick('t-approve', async () => {
+  const template = currentTemplate();
+  if (!template) return;
+  await api(`/templates/${template.id}/approve`, { method: 'POST' });
+  toast(`'${template.name}' approved — campaigns may use it.`, 'ok', 8000);
+  await loadTemplates();
+});
+
+onClick('t-revoke', async () => {
+  const template = currentTemplate();
+  if (!template) return;
+  await api(`/templates/${template.id}/revoke`, { method: 'POST' });
+  toast(`'${template.name}' withdrawn. Campaigns using it are blocked again.`, 'warn', 8000);
+  await loadTemplates();
+});
 
 onClick('t-render', async () => {
   const id = $('t-select').value;
