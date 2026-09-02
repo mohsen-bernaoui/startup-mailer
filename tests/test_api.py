@@ -74,6 +74,16 @@ class TestDashboardShape:
         assert {"contacted", "remaining", "percent", "blocked"} <= set(data["progress"])
         assert {"due_today", "due_this_week", "scheduled"} <= set(data["followups"])
 
+    def test_it_carries_the_series_the_charts_need(self, client) -> None:  # type: ignore[no-untyped-def]
+        """Served with the page rather than from their own endpoint, so the
+        numbers and the picture can never be a poll apart."""
+        charts = client.get("/api/dashboard").json()["charts"]
+        assert {"daily", "statuses", "variants"} <= set(charts)
+        # Every day in the window, including the empty ones: charting only the
+        # days with rows draws an axis that silently skips quiet weeks.
+        assert len(charts["daily"]) == 30
+        assert {"day", "sent", "bounced", "failed", "replied"} <= set(charts["daily"][0])
+
     def test_warnings_are_separate_from_blockers(self, client) -> None:  # type: ignore[no-untyped-def]
         """An unconfigured notification channel must be visible without being
         counted as a reason the campaign cannot send."""
@@ -134,6 +144,34 @@ class TestTemplateEditing:
         ).json()
         assert rendered["company"] == "Groupe Acmetel"
         assert "Hello from" in rendered["body"]
+
+    def test_every_template_reports_its_approval_state(self, client) -> None:  # type: ignore[no-untyped-def]
+        for template in client.get("/api/templates").json()["templates"]:
+            approval = template["approval"]
+            assert approval["state"] in ("approved", "stale", "tested", "untested")
+            assert approval["usable"] is (approval["state"] == "approved")
+
+    def test_approving_an_untested_template_is_refused(self, client) -> None:  # type: ignore[no-untyped-def]
+        """The whole point: you cannot vouch for something you have not read."""
+        template = client.get("/api/templates").json()["templates"][0]
+        response = client.post(f"/api/templates/{template['id']}/approve")
+        assert response.status_code == 409
+        assert "send the template" in response.json()["detail"]
+
+    def test_editing_the_wording_drops_approval(self, client) -> None:  # type: ignore[no-untyped-def]
+        template = client.get("/api/templates").json()["templates"][0]
+        saved = client.put(
+            f"/api/templates/{template['id']}",
+            json={
+                "name": template["name"],
+                "subject": template["subject"],
+                "body": "Completely different wording.\n",
+                "variant": template["variant"],
+                "step": template["step"],
+                "active": True,
+            },
+        )
+        assert saved.json()["approval"]["usable"] is False
 
     def test_a_template_that_cannot_render_is_refused(self, client) -> None:  # type: ignore[no-untyped-def]
         """Rendering uses StrictUndefined, so an unknown variable would otherwise
@@ -208,3 +246,14 @@ class TestUiContract:
             assert path in source, f"{path} is still unreachable from the UI"
         assert "/clone" in source
         assert "export.csv" in (STATIC / "index.html").read_text(encoding="utf-8")
+
+    def test_the_approval_controls_are_wired_up(self, client) -> None:  # type: ignore[no-untyped-def]
+        source = (STATIC / "app.js").read_text(encoding="utf-8")
+        for fragment in ("/test", "/approve", "/revoke"):
+            assert fragment in source, f"template {fragment} has no button"
+
+    def test_every_chart_has_somewhere_to_render(self, client) -> None:  # type: ignore[no-untyped-def]
+        """A chart function with no container silently draws nothing."""
+        markup = (STATIC / "index.html").read_text(encoding="utf-8")
+        for container in ("chart-daily", "chart-statuses", "chart-variants", "t-approval"):
+            assert f'id="{container}"' in markup, f"{container} is missing from the page"

@@ -142,6 +142,39 @@ failure or failure streak (critical, ignores quiet hours), app restart, and a
 
 ---
 
+## Nothing goes out that you have not read
+
+Every template — the initial message **and each follow-up** — has to be mailed to
+you and approved before a live campaign may use it. On the **Message** tab:
+
+1. **Send this to me.** The real message: same renderer, same assembly, the CV
+   attached, addressed to mock data (`rh@groupe-acmetel.com.tn`). Only the
+   recipient and a `[TEST]` subject marker differ. Below a rule it also shows the
+   same template rendered for a mailbox provider, where no company name can be
+   derived and the wording has to stand without one — about a fifth of this list.
+2. Read it on the device you would read it on.
+3. **I've read it — approve.**
+
+Editing the wording withdraws approval automatically; renaming a template or
+switching it off does not, because neither changes a character of what a
+recipient reads.
+
+This exists because rendering a template only ever proved it *could* render. It
+said nothing about whether the paragraphs survive a real mail client or whether
+the CV opens. Follow-ups were worse off: the campaign preview renders step 0
+only, so steps 1 and 2 — the messages most likely to irritate someone who did
+not answer the first — went to strangers having been read by nobody.
+
+From the command line:
+
+```bash
+docker compose exec app mailer template list
+docker compose exec app mailer template test en_followup1
+docker compose exec app mailer template approve en_followup1
+```
+
+---
+
 ## How a campaign works
 
 Nothing is sent until you approve a **materialised list** of exactly who gets
