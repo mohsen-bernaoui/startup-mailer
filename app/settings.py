@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 #: Gmail's own limit is around 500 recipients a day on a free account, and
 #: sustained bulk sending gets accounts suspended well before that.  Nothing in
@@ -28,6 +30,23 @@ MIN_DELAY_SECONDS = 30
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 _WINDOW_RE = re.compile(r"^(?P<start>\d{1,2}:\d{2})\s*-\s*(?P<end>\d{1,2}:\d{2})$")
+
+#: Notification channels.  ``email`` needs no third-party account at all - it
+#: reuses the Gmail App Password already required for sending.
+NOTIFY_BACKENDS = ("none", "email", "callmebot", "twilio", "meta")
+
+#: SQLAlchemy backends this application could plausibly run on.  Anything else
+#: in ``DATABASE_URL`` is a typo, and the failure it produces otherwise -
+#: ``NoSuchModuleError: Can't load plugin: sqlalchemy.dialects:localhost`` - says
+#: nothing about how to fix it.
+KNOWN_DB_BACKENDS = ("postgresql", "sqlite", "mysql", "mariadb")
+
+#: The canonical URL, quoted in error messages so the fix is copy-pasteable.
+EXAMPLE_DB_URL = "postgresql+psycopg://user:password@db:5432/mailer"
+
+#: Set on every notification message so the inbox scanner can recognise our own
+#: mail rather than inferring it from the sender.
+NOTIFICATION_HEADER = "X-Mailer-Notification"
 
 
 class ConfigError(RuntimeError):
@@ -61,6 +80,37 @@ def parse_weekdays(value: str) -> tuple[int, ...]:
     return tuple(sorted(set(days)))
 
 
+def parse_notify_backends(value: str) -> tuple[str, ...]:
+    """``"email,callmebot"`` -> ``("email", "callmebot")``.
+
+    A list rather than a single choice because the channels have different
+    failure modes: CallMeBot is a free best-effort service that can stop
+    answering without warning, while email reuses credentials the application
+    already cannot run without.  Configuring both means one going quiet does not
+    take the notifications with it.
+
+    Order is preserved and duplicates dropped; ``none`` anywhere collapses the
+    whole list, since asking for "no notifications and also email" is a mistake
+    worth catching rather than guessing at.
+    """
+    names: list[str] = []
+    for part in value.split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        if name not in NOTIFY_BACKENDS:
+            raise ValueError(
+                f"unknown notify backend {part.strip()!r}; "
+                f"expected one or more of {', '.join(NOTIFY_BACKENDS)}"
+            )
+        if name not in names:
+            names.append(name)
+
+    if not names or "none" in names:
+        return ()
+    return tuple(names)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
@@ -72,10 +122,20 @@ class Settings(BaseSettings):
     sender_name: str = "Mohsen Bernaoui"
     target_role: str = "Software Engineer"
     reply_to: str = ""
-    resume_path: Path = Path("/app/data/resume.pdf")
+    # Outside DATA_DIR on purpose.  Mounting a single read-only file *inside*
+    # another bind mount is fragile on Docker Desktop, and putting the CV in the
+    # writable data directory made people look for it on the host, where it has
+    # never existed.
+    resume_path: Path = Path("/app/resume.pdf")
 
     # --- database ----------------------------------------------------------
     database_url: str = "postgresql+psycopg://mailer:mailer@db:5432/mailer"
+    # Read only so the two can be compared: these three create the database in
+    # the ``db`` container, ``database_url`` connects to it, and a silent
+    # disagreement between them looks like a wrong password with no clue why.
+    postgres_user: str = ""
+    postgres_password: str = ""
+    postgres_db: str = ""
 
     # --- paths -------------------------------------------------------------
     input_dir: Path = Path("/app/inputs")
@@ -109,6 +169,9 @@ class Settings(BaseSettings):
     reply_scan_interval_minutes: int = Field(default=15, ge=5)
 
     # --- notifications -----------------------------------------------------
+    #: One or more channels, comma-separated: ``email,callmebot``.  Kept as a
+    #: string rather than a list so a plain ``NOTIFY_BACKEND=callmebot`` keeps
+    #: working exactly as before; use :attr:`notify_backends` to read it.
     notify_backend: str = "none"
     whatsapp_to: str = ""
     notify_min_interval_seconds: int = Field(default=60, ge=1)
@@ -141,9 +204,34 @@ class Settings(BaseSettings):
     @classmethod
     def _known_backend(cls, value: str) -> str:
         value = value.strip().lower() or "none"
-        allowed = {"none", "callmebot", "twilio", "meta"}
-        if value not in allowed:
-            raise ValueError(f"notify_backend must be one of {sorted(allowed)}, got {value!r}")
+        parse_notify_backends(value)  # raises with the offending name
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def _usable_database_url(cls, value: str) -> str:
+        """Catch the dialect typo here rather than at the first query.
+
+        ``localhost://user:pass@db:5432/mailer`` looks reasonable and is not: the
+        part before ``://`` names the *driver*, not the host.  SQLAlchemy accepts
+        it happily and then fails, much later, with a message about plugins.
+        """
+        value = value.strip()
+        if not value:
+            raise ValueError(f"DATABASE_URL is empty; expected something like {EXAMPLE_DB_URL}")
+        try:
+            url = make_url(value)
+        except ArgumentError as exc:
+            raise ValueError(f"DATABASE_URL could not be parsed: {exc}") from exc
+
+        backend = url.get_backend_name()
+        if backend not in KNOWN_DB_BACKENDS:
+            raise ValueError(
+                f"DATABASE_URL starts with {url.drivername!r}, which is not a database "
+                f"driver. The scheme names the driver, not the host - the host goes "
+                f"after '@'. Expected one of {', '.join(KNOWN_DB_BACKENDS)}, "
+                f"for example: {EXAMPLE_DB_URL}"
+            )
         return value
 
     @field_validator("tz")
@@ -161,9 +249,39 @@ class Settings(BaseSettings):
         parse_window(self.notify_quiet_hours)
         parse_weekdays(self.default_weekdays)
         self.followup_offsets()
+        self._reject_localhost_in_container()
         return self
 
+    def _reject_localhost_in_container(self) -> None:
+        """Inside the container, ``localhost`` is the container itself.
+
+        Postgres runs in a *separate* container reachable by its compose service
+        name, so a localhost URL here is the same mistake as a missing dialect,
+        only better disguised: it parses, connects to nothing, and reports a
+        refused connection that looks like the database being down.
+        """
+        if self.data_dir != Path("/app/data"):
+            return  # not the containerised layout; the user knows their network
+        host = (make_url(self.database_url).host or "").lower()
+        if host in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError(
+                f"DATABASE_URL points at {host!r}, which inside the container means "
+                "the container itself. Postgres runs as a separate service - use the "
+                "compose service name as the host, for example: " + EXAMPLE_DB_URL
+            )
+
     # --- derived -----------------------------------------------------------
+
+    @property
+    def notify_backends(self) -> tuple[str, ...]:
+        """The configured channels, in order.  Empty means notifications off."""
+        return parse_notify_backends(self.notify_backend)
+
+    @property
+    def notification_recipient(self) -> str:
+        """Where notification email goes.  ``REPLY_TO`` is where you already read
+        replies, so it is the right inbox by definition."""
+        return self.reply_to or self.gmail_user
 
     @property
     def timezone(self) -> ZoneInfo:
@@ -206,10 +324,17 @@ class Settings(BaseSettings):
     # --- boot check --------------------------------------------------------
 
     def check_ready_to_send(self) -> list[str]:
-        """Problems that would stop a live send.  Empty means good to go.
+        """Problems that genuinely stop a live send.  Empty means good to go.
 
         Reported rather than raised, so the UI can show a checklist and a dry
         run can still work with an incomplete setup.
+
+        Deliberately narrow: only things without which a message cannot be
+        delivered.  Notification problems belong in :meth:`check_warnings` - this
+        list gates campaign approval, and an unconfigured WhatsApp key used to
+        refuse approval of a campaign that would have sent perfectly well.  A
+        notification is a convenience; it is never a precondition for the job the
+        application exists to do.
         """
         problems: list[str] = []
         if not self.gmail_user:
@@ -233,19 +358,77 @@ class Settings(BaseSettings):
             )
         elif self.resume_path.stat().st_size == 0:
             problems.append(f"resume at {self.resume_path} is empty")
-        if self.notify_backend == "callmebot" and not (self.callmebot_apikey and self.whatsapp_to):
-            problems.append(
-                "notify_backend is callmebot but CALLMEBOT_APIKEY/WHATSAPP_TO are unset"
+        return problems
+
+    def check_warnings(self) -> list[str]:
+        """Things worth knowing that must never block a send.
+
+        Shown on the dashboard beside the blockers, styled differently. A channel
+        listed in ``NOTIFY_BACKEND`` but missing its credentials is silently dead,
+        which is worth saying out loud - but the campaign still runs.
+        """
+        warnings: list[str] = []
+        for problem in (self.notifier_problems(name) for name in self.notify_backends):
+            if problem:
+                warnings.append(problem)
+        if not self.notify_backends:
+            warnings.append(
+                "notifications are off (NOTIFY_BACKEND=none) - nothing will tell you "
+                "about a reply, a bounce spike or a stalled campaign"
             )
-        if self.notify_backend == "twilio" and not (
+
+        warnings.extend(self._database_credential_warnings())
+        return warnings
+
+    def notifier_problems(self, backend: str) -> str:
+        """Why this channel cannot send, or ``""``.
+
+        One place for the question, because both the warning list and
+        ``build_notifier`` need the answer and they must not disagree about which
+        channels are live.
+        """
+        if backend == "email" and not (self.gmail_user and self.gmail_app_password):
+            return "notify backend 'email' needs GMAIL_USER and GMAIL_APP_PASSWORD"
+        if backend == "callmebot" and not (self.callmebot_apikey and self.whatsapp_to):
+            return (
+                "notify backend 'callmebot' is unconfigured: CALLMEBOT_APIKEY/WHATSAPP_TO "
+                "are unset. Pairing is manual - WhatsApp 'I allow callmebot to send me "
+                "messages' to +34 621 331 709 and paste the key it replies with"
+            )
+        if backend == "twilio" and not (
             self.twilio_account_sid and self.twilio_auth_token and self.twilio_whatsapp_from
         ):
-            problems.append("notify_backend is twilio but its credentials are incomplete")
-        if self.notify_backend == "meta" and not (
-            self.meta_phone_number_id and self.meta_access_token
-        ):
-            problems.append("notify_backend is meta but its credentials are incomplete")
-        return problems
+            return "notify backend 'twilio' is unconfigured: its credentials are incomplete"
+        if backend == "meta" and not (self.meta_phone_number_id and self.meta_access_token):
+            return "notify backend 'meta' is unconfigured: its credentials are incomplete"
+        return ""
+
+    def _database_credential_warnings(self) -> list[str]:
+        """A mismatch between ``DATABASE_URL`` and ``POSTGRES_*`` surfaces as a
+        bare authentication failure with nothing pointing at the cause.
+
+        A warning rather than an error: pointing at an external database with
+        different credentials is legitimate, and only the compose-managed case
+        can be wrong here.
+        """
+        url = make_url(self.database_url)
+        if url.get_backend_name() != "postgresql" or not self.postgres_user:
+            return []
+
+        mismatches = []
+        if url.username and url.username != self.postgres_user:
+            mismatches.append(f"user {url.username!r} vs POSTGRES_USER {self.postgres_user!r}")
+        if self.postgres_password and url.password and url.password != self.postgres_password:
+            mismatches.append("password differs from POSTGRES_PASSWORD")
+        if url.database and self.postgres_db and url.database != self.postgres_db:
+            mismatches.append(f"database {url.database!r} vs POSTGRES_DB {self.postgres_db!r}")
+        if not mismatches:
+            return []
+        return [
+            "DATABASE_URL disagrees with the POSTGRES_* variables that create the "
+            "database (" + "; ".join(mismatches) + "). If Postgres runs in compose, "
+            "these must match or authentication will fail."
+        ]
 
 
 @lru_cache(maxsize=1)

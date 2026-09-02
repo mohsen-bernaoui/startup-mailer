@@ -5,7 +5,8 @@ set -eu
 
 DATA_DIR="${DATA_DIR:-/app/data}"
 INPUT_DIR="${INPUT_DIR:-/app/inputs}"
-RESUME_PATH="${RESUME_PATH:-$DATA_DIR/resume.pdf}"
+# Outside DATA_DIR: see the comment on the bind mount in docker-compose.yml.
+RESUME_PATH="${RESUME_PATH:-/app/resume.pdf}"
 BOOT_LOG="$DATA_DIR/.boots"
 MAX_BOOTS_IN_WINDOW=5
 WINDOW_SECONDS=600
@@ -65,6 +66,34 @@ if [ "$boots" -gt "$MAX_BOOTS_IN_WINDOW" ]; then
     sleep "$COOLDOWN_SECONDS"
 fi
 
+# --- configuration ----------------------------------------------------------
+# Before anything retries, check that .env can be read at all.  A malformed
+# DATABASE_URL is a permanent failure, and letting the retry loop below swallow
+# it meant two silent minutes followed by "database still unreachable" - which
+# points at Postgres when the problem is a typo in a URL.
+# Only the messages are printed, never the parsed values: a pydantic validation
+# error carries the whole settings object as its ``input``, and that object holds
+# GMAIL_APP_PASSWORD.
+if ! config_error=$(python -c "
+import sys
+from pydantic import ValidationError
+from app.settings import get_settings
+try:
+    get_settings()
+except ValidationError as exc:
+    for error in exc.errors():
+        field = '.'.join(str(p) for p in error['loc']) or 'configuration'
+        print(f\"  {field}: {error['msg'].removeprefix('Value error, ')}\", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f'  {exc}', file=sys.stderr)
+    sys.exit(1)
+" 2>&1); then
+    printf '%s\n' "$config_error" >&2
+    die "the configuration in .env is not usable - see the error above.
+     Nothing was started; fix .env and run: docker compose up -d"
+fi
+
 # --- wait for the database, then migrate ------------------------------------
 if [ -n "${DATABASE_URL:-}" ] && [ "${DATABASE_URL#*sqlite}" = "$DATABASE_URL" ]; then
     log "waiting for the database ..."
@@ -83,7 +112,19 @@ except Exception as exc:
 " 2>/dev/null; do
         attempt=$((attempt + 1))
         if [ "$attempt" -ge 60 ]; then
-            die "database still unreachable after 60 attempts"
+            # Show why, rather than only that.  The loop suppresses stderr so a
+            # database still starting does not fill the log with tracebacks, but
+            # the last failure is the only useful thing at this point.
+            python -c "
+from sqlalchemy import create_engine, text
+from app.settings import get_settings
+engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+with engine.connect() as connection:
+    connection.execute(text('SELECT 1'))
+" >&2 || true
+            die "database still unreachable after 60 attempts - see the error above.
+     Check that DATABASE_URL's host matches the compose service name (db), and
+     that its user/password match POSTGRES_USER/POSTGRES_PASSWORD."
         fi
         sleep 2
     done
