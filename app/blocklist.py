@@ -220,8 +220,21 @@ def import_file(session: Session, path: Path) -> int:
         return 0
     added = 0
     for line in path.read_text(encoding="utf-8").splitlines():
-        raw = line.strip()
-        if not raw or raw.startswith("#"):
+        # Strip a trailing comment before the pattern is read.
+        #
+        # `export_file` writes the reason inline as "pattern  # reason", and this
+        # only skipped lines that *begin* with a hash, so a whole exported line
+        # was imported as the pattern. Every export/import cycle then produced
+        # another entry one comment longer than the last:
+        #
+        #   contact@x.io
+        #   contact@x.io  # already emailed
+        #   contact@x.io  # already emailed  # from suppression.txt
+        #
+        # Neither an address nor a domain can contain a hash, so splitting on it
+        # is unambiguous.
+        raw = line.split("#", 1)[0].strip()
+        if not raw:
             continue
         try:
             normalised, _ = normalise(raw)
