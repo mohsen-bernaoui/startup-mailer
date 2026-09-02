@@ -15,6 +15,7 @@ from typing import Annotated
 
 import typer
 
+from app import blocklist
 from app import logging as applog
 from app.campaigns import service
 from app.campaigns.schedule import ScheduleError, ScheduleRequest
@@ -47,9 +48,13 @@ def _bootstrap() -> None:
     settings = get_settings()
     applog.configure(settings.log_level, json_output=False)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    create_all()
+    # Alembic owns the Postgres schema. Creating tables here as well would let a
+    # failed migration hide behind a schema the CLI quietly built.
+    if settings.database_url.startswith("sqlite"):
+        create_all()
     with session_scope() as session:
         seed_defaults(session)
+        blocklist.import_file(session, settings.suppression_file)
 
 
 # --- extraction ------------------------------------------------------------
@@ -139,6 +144,7 @@ def campaign_new(
     local: Annotated[str | None, typer.Option(help="Local-part filter, e.g. rh")] = None,
     template: Annotated[str, typer.Option(help="Template name")] = "en_initial",
     dry_run: bool = False,
+    ab_test: Annotated[bool, typer.Option(help="Rotate through both variants")] = False,
 ) -> None:
     """Create a draft campaign, optionally seeded with a source or a filter."""
     _bootstrap()
@@ -148,6 +154,7 @@ def campaign_new(
             raise typer.BadParameter(f"template {template!r} not found")
         campaign = service.create_campaign(session, name, found.id)
         campaign.dry_run = dry_run
+        campaign.ab_test = ab_test
 
         if source:
             service.add_selection(
@@ -184,7 +191,9 @@ def campaign_pick(
                 continue
             service.add_selection(session, campaign, mode, {"email": address})
             applied += 1
-        _, summary = resolve_selection(session, campaign)
+        _, summary = resolve_selection(
+            session, campaign, per_domain_cap=get_settings().max_per_domain_per_campaign
+        )
         echo(
             f"{'Excluded' if exclude else 'Included'} {applied} of {len(email)} address(es); "
             f"selection now {summary.selected} recipients"
@@ -256,10 +265,13 @@ def campaign_preview(campaign_id: int, samples: int = 3) -> None:
         template = session.get(Template, campaign.template_id) if campaign.template_id else None
         if template is None:
             raise typer.BadParameter("campaign has no template")
-        chosen, _ = resolve_selection(session, campaign)
+        cap = campaign.schedule.per_domain_cap if campaign.schedule else (
+            settings.max_per_domain_per_campaign
+        )
+        chosen, _ = resolve_selection(session, campaign, per_domain_cap=cap)
         if not chosen:
             raise typer.BadParameter("selection is empty")
-        attachment = settings.resume_path if settings.resume_path.exists() else None
+        attachment = settings.resume_path if settings.resume_path.is_file() else None
         if attachment is None:
             echo(f"! No CV at {settings.resume_path} - previews will have no attachment")
         for index, recipient in enumerate(chosen[:samples], start=1):
@@ -313,13 +325,77 @@ def campaign_clone(campaign_id: int, name: str = "") -> None:
         echo(f"Created campaign #{clone.id} '{clone.name}' from #{campaign_id}")
 
 
+@campaign_app.command("pause")
+def campaign_pause(campaign_id: int, reason: str = "") -> None:
+    """Pause a campaign.  Unlike stop, this is reversible."""
+    _bootstrap()
+    with session_scope() as session:
+        service.pause(session, service.get_campaign(session, campaign_id), reason)
+    echo(f"Campaign #{campaign_id} paused")
+
+
+@campaign_app.command("resume")
+def campaign_resume(campaign_id: int) -> None:
+    """Resume a paused campaign."""
+    _bootstrap()
+    with session_scope() as session:
+        service.resume(session, service.get_campaign(session, campaign_id))
+    echo(f"Campaign #{campaign_id} resumed")
+
+
 @campaign_app.command("stop")
 def campaign_stop(campaign_id: int) -> None:
-    """Stop a campaign."""
+    """Stop a campaign for good.  Use pause if you might resume it."""
     _bootstrap()
     with session_scope() as session:
         service.stop(session, service.get_campaign(session, campaign_id))
     echo(f"Campaign #{campaign_id} stopped")
+
+
+# --- blacklist -------------------------------------------------------------
+
+
+block_app = typer.Typer(help="Addresses and domains that must never be contacted.")
+app.add_typer(block_app, name="block")
+
+
+@block_app.command("add")
+def block_add(
+    pattern: Annotated[list[str], typer.Argument(help="Address, or bare domain")],
+    reason: str = "",
+) -> None:
+    """Blacklist addresses or whole domains."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        for entry in pattern:
+            _, blocked = blocklist.add(session, entry, reason=reason)
+            echo(f"{entry}: blocked {blocked} recipient(s)")
+        blocklist.export_file(session, settings.suppression_file)
+
+
+@block_app.command("remove")
+def block_remove(pattern: Annotated[list[str], typer.Argument(help="Pattern to lift")]) -> None:
+    """Remove entries from the blacklist."""
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        for entry in pattern:
+            released = blocklist.remove(session, entry)
+            echo(f"{entry}: released {released} recipient(s)")
+        blocklist.export_file(session, settings.suppression_file)
+
+
+@block_app.command("list")
+def block_list() -> None:
+    """Show the blacklist."""
+    _bootstrap()
+    with session_scope() as session:
+        rows = blocklist.entries(session)
+        for entry in rows:
+            note = f"  ({entry.reason})" if entry.reason else ""
+            echo(f"{entry.pattern:<45} {entry.kind:<7} {entry.source}{note}")
+        echo(f"\n{len(rows)} entries, {blocklist.blocked_count(session)} recipients blocked")
 
 
 @app.command()
@@ -405,19 +481,36 @@ def export(out: Annotated[Path, typer.Option(help="CSV path")] = Path("data/expo
 
     from sqlalchemy import select
 
-    from app.db.models import Recipient, Send
+    from app.db.models import Campaign, Recipient, Send, Template
 
     with session_scope() as session:
         rows = session.execute(
-            select(Recipient.email, Recipient.domain, Recipient.status, Send.sent_at, Send.status)
+            select(
+                Recipient.email,
+                Recipient.domain,
+                Recipient.status,
+                Send.step,
+                Send.status,
+                Send.sent_at,
+                Template.name,
+                Template.variant,
+                Campaign.name,
+            )
             .join(Send, Send.recipient_id == Recipient.id)
+            .join(Template, Send.template_id == Template.id, isouter=True)
+            .join(Campaign, Send.campaign_id == Campaign.id, isouter=True)
             .order_by(Send.sent_at)
         ).all()
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["email", "domain", "recipient_status", "sent_at", "send_status"])
-        writer.writerows(rows)
+        # Step, template and variant included so the file can answer "which pitch
+        # did this company get, and did they reply?"
+        writer.writerow(
+            ["email", "domain", "outcome", "step", "send_status", "sent_at",
+             "template", "variant", "campaign"]
+        )
+        writer.writerows(["" if v is None else v for v in row] for row in rows)
     echo(f"{len(rows)} rows written to {out}")
 
 

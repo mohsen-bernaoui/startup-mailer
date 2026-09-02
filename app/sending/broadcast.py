@@ -36,7 +36,6 @@ class Broadcaster:
         finally:
             self._subscribers.discard(queue)
 
-    @property
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 

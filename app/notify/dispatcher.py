@@ -89,12 +89,6 @@ class NotificationDispatcher:
         notification = Notification(kind=kind, text=text, severity=severity)
         return await asyncio.to_thread(self._safe_send, notification)
 
-    def release_held(self) -> None:
-        """Move anything held for quiet hours back into the queue."""
-        self._pending.extend(self._held)
-        self._held.clear()
-        self._wake.set()
-
     # --- internals ---------------------------------------------------------
 
     async def _run(self) -> None:

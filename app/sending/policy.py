@@ -38,10 +38,6 @@ BLOCKED_LOCAL_PARTS = frozenset(
 )
 
 
-class Decision(str):
-    """A send decision; truthy means go."""
-
-
 @dataclass(frozen=True, slots=True)
 class Verdict:
     allowed: bool

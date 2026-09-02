@@ -160,16 +160,6 @@ def seed_defaults(session: Session) -> int:
     return added
 
 
-def initial_templates(session: Session) -> list[Template]:
-    return list(
-        session.execute(
-            select(Template).where(Template.step == 0, Template.active.is_(True)).order_by(
-                Template.variant
-            )
-        ).scalars()
-    )
-
-
 def followup_template(session: Session, step: int) -> Template | None:
     return (
         session.execute(

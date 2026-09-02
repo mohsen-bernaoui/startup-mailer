@@ -23,8 +23,6 @@ from app.db.models import (
     CampaignSchedule,
     CampaignSelection,
     CampaignState,
-    QueueEntry,
-    QueueState,
     SelectionMode,
     Template,
 )
@@ -440,11 +438,3 @@ def _request_from(schedule: CampaignSchedule) -> ScheduleRequest:
     )
 
 
-def queue_states(session: Session, campaign_id: int) -> dict[str, int]:
-    rows = session.execute(
-        select(QueueEntry.state).where(QueueEntry.campaign_id == campaign_id)
-    ).scalars()
-    counts: dict[str, int] = {state.value: 0 for state in QueueState}
-    for state in rows:
-        counts[state] = counts.get(state, 0) + 1
-    return counts
