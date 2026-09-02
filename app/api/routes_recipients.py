@@ -6,10 +6,11 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from app import blocklist
 from app.api.deps import SessionDep
-from app.db.models import Recipient, RecipientStatus, Source
+from app.db.models import Followup, Recipient, RecipientSource, RecipientStatus, Send, Source
 from app.db.repositories import (
     UNREACHABLE,
     RecipientFilter,
@@ -37,6 +38,9 @@ def _serialise(recipient: Recipient, source_names: dict[int, str]) -> dict[str, 
         "repair_rule": recipient.repair_rule,
         "suspect_reason": recipient.suspect_reason,
         "triage_note": recipient.triage_note,
+        # Why this address is blocked.  Written since the opt-out fix and read
+        # by nothing until now, so a wrongly blocked company stayed invisible.
+        "optout_phrase": recipient.optout_phrase,
         # The UI greys these out and refuses to select them.
         "selectable": recipient.status not in UNREACHABLE,
     }
@@ -80,6 +84,7 @@ def search(
 class BulkAction(BaseModel):
     emails: list[str] = Field(min_length=1, max_length=5000)
     action: Literal["block", "unblock", "recontact"]
+    reason: str = ""
     confirm: str = ""
 
 
@@ -111,12 +116,21 @@ def bulk(session: SessionDep, payload: BulkAction) -> dict[str, Any]:
     changed = 0
     for recipient in recipients:
         if payload.action == "block":
-            recipient.status = RecipientStatus.BLOCKED.value
+            # Goes on the blacklist, not just this row, so it survives
+            # re-extraction and shows up with a reason.
+            blocklist.block_recipient(
+                session, recipient, reason=payload.reason or "blocked manually"
+            )
             followups.cancel_for(session, recipient.id, "manually blocked")
         elif payload.action == "unblock":
+            blocklist.remove(session, recipient.email)
             if recipient.status == RecipientStatus.BLOCKED.value:
                 recipient.status = RecipientStatus.NEW.value
+                recipient.optout_phrase = ""
         else:
+            # Re-contact: the next send is recorded under its own step, so the
+            # duplicate guard stays absolute for accidents while a deliberate
+            # second message is logged as one.
             recipient.status = RecipientStatus.NEW.value
         changed += 1
 
@@ -135,26 +149,140 @@ class TriageDecision(BaseModel):
     note: str = ""
 
 
+#: Addresses whose domain was truncated inside the source PDF. Nothing can
+#: recover them, and 2,767 of the corpus's 3,505 flagged rows are these - so
+#: listing them alongside the 738 that a person can actually resolve made the
+#: screen useless. Hidden unless asked for.
+UNRECOVERABLE_REASONS = ("no-dot-in-domain", "at-count", "empty-domain")
+
+
 @router.get("/suspects")
 def suspects(
     session: SessionDep,
+    reason: str | None = None,
+    include_unrecoverable: bool = False,
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=100, ge=1, le=MAX_PAGE_SIZE),
 ) -> dict[str, Any]:
-    """Everything the extractor could not confidently resolve.
+    """Addresses the extractor could not confidently resolve.
 
     Shown with the original damaged string next to our reading of it, so a
     decision takes a glance rather than an investigation.
     """
-    filters = RecipientFilter(quality=["suspect", "repaired"], exclude_contacted=True)
-    total = count_recipients(session, filters)
-    rows = list_recipients(session, filters, limit=per_page, offset=(page - 1) * per_page)
+    base = select(Recipient).where(
+        Recipient.quality.in_(("suspect", "repaired")),
+        Recipient.status.notin_(UNREACHABLE),
+        Recipient.triage_note == "",
+    )
+    if reason:
+        base = base.where(Recipient.suspect_reason == reason)
+    elif not include_unrecoverable:
+        base = base.where(Recipient.suspect_reason.notin_(UNRECOVERABLE_REASONS))
+
+    total = int(
+        session.execute(
+            base.order_by(None).with_only_columns(func.count(Recipient.id))
+        ).scalar_one()
+    )
+    rows = list(
+        session.execute(
+            base.order_by(Recipient.email).limit(per_page).offset((page - 1) * per_page)
+        ).scalars()
+    )
     source_names = dict(session.execute(select(Source.id, Source.filename)).tuples().all())
+
+    # Counts per reason, so the filter can show what is behind each option and
+    # how much of the pile is beyond help.
+    breakdown = dict(
+        session.execute(
+            select(Recipient.suspect_reason, func.count(Recipient.id))
+            .where(
+                Recipient.quality.in_(("suspect", "repaired")),
+                Recipient.status.notin_(UNREACHABLE),
+                Recipient.triage_note == "",
+            )
+            .group_by(Recipient.suspect_reason)
+        )
+        .tuples()
+        .all()
+    )
+    unrecoverable = sum(breakdown.get(r, 0) for r in UNRECOVERABLE_REASONS)
+
     return {
         "total": total,
         "page": page,
         "per_page": per_page,
+        "pages": max(1, -(-total // per_page)),
+        "actionable": sum(breakdown.values()) - unrecoverable,
+        "unrecoverable": unrecoverable,
+        "breakdown": [
+            {
+                "reason": key or "repaired",
+                "count": value,
+                "recoverable": key not in UNRECOVERABLE_REASONS,
+            }
+            for key, value in sorted(breakdown.items(), key=lambda kv: -kv[1])
+        ],
         "recipients": [_serialise(r, source_names) for r in rows],
+    }
+
+
+@router.get("/{recipient_id}")
+def detail(session: SessionDep, recipient_id: int) -> dict[str, Any]:
+    """One address, with everything that has happened to it.
+
+    Nothing previously answered "when did I write to this company and what came
+    back?", although the sends and follow-up tables held it all along.
+    """
+    recipient = session.get(Recipient, recipient_id)
+    if recipient is None:
+        raise HTTPException(status_code=404, detail="recipient not found")
+
+    source_names = dict(session.execute(select(Source.id, Source.filename)).tuples().all())
+    sends = list(
+        session.execute(
+            select(Send).where(Send.recipient_id == recipient_id).order_by(Send.sent_at)
+        ).scalars()
+    )
+    followup_rows = list(
+        session.execute(
+            select(Followup).where(Followup.recipient_id == recipient_id).order_by(Followup.step)
+        ).scalars()
+    )
+    appears_in = list(
+        session.execute(
+            select(Source.filename)
+            .join(RecipientSource, RecipientSource.source_id == Source.id)
+            .where(RecipientSource.recipient_id == recipient_id)
+            .order_by(Source.filename)
+        ).scalars()
+    )
+    block = blocklist.find(session, recipient.email)
+
+    return {
+        **_serialise(recipient, source_names),
+        "appears_in": appears_in,
+        "blocked_by": block.describe() if block else None,
+        "sends": [
+            {
+                "step": s.step,
+                "status": s.status,
+                "sent_at": s.sent_at.isoformat() if s.sent_at else None,
+                "campaign_id": s.campaign_id,
+                "response": s.smtp_response[:200],
+            }
+            for s in sends
+        ],
+        "followups": [
+            {
+                "step": f.step,
+                "due_at": f.due_at.isoformat() if f.due_at else None,
+                "sent_at": f.sent_at.isoformat() if f.sent_at else None,
+                "cancelled_at": f.cancelled_at.isoformat() if f.cancelled_at else None,
+                "cancel_reason": f.cancel_reason,
+            }
+            for f in followup_rows
+        ],
     }
 
 

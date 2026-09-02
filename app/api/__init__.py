@@ -5,8 +5,10 @@ identically."""
 from fastapi import APIRouter
 
 from app.api import (
+    routes_blocklist,
     routes_campaigns,
     routes_health,
+    routes_inbox,
     routes_recipients,
     routes_sources,
     routes_stats,
@@ -19,6 +21,8 @@ api_router.include_router(routes_sources.router)
 api_router.include_router(routes_recipients.router)
 api_router.include_router(routes_campaigns.router)
 api_router.include_router(routes_templates.router)
+api_router.include_router(routes_blocklist.router)
+api_router.include_router(routes_inbox.router)
 api_router.include_router(routes_stats.router)
 
 __all__ = ["api_router"]

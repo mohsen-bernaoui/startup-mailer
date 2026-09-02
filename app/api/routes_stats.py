@@ -2,30 +2,108 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from pydantic import BaseModel
+from sqlalchemy import select
 
+from app import blocklist
 from app.api.deps import SessionDep, SettingsDep, runtime
 from app.campaigns import service
+from app.campaigns.schedule import WARMUP_LADDER, warmup_quota
+from app.db.models import Campaign, Recipient, Send, Template
 from app.db.repositories import (
     campaign_progress,
+    followup_counts,
+    last_event,
+    overall_progress,
+    queued_campaigns,
     recent_events,
+    recent_replies,
     running_campaign,
     send_stats,
     sending_days_before,
     sends_today,
+    variant_performance,
 )
 from app.sending import policy
 
 router = APIRouter(tags=["stats"])
 
 
+def _rate(part: int, whole: int) -> float:
+    return round(part / whole, 4) if whole else 0.0
+
+
 @router.get("/stats")
 def stats(session: SessionDep, days: int = 30) -> dict[str, Any]:
     return send_stats(session, days=days)
+
+
+@router.get("/defaults")
+def defaults(settings: SettingsDep) -> dict[str, Any]:
+    """Configured pacing defaults, so the schedule form proposes what ``.env``
+    actually says rather than values hardcoded in the HTML."""
+    start, end = settings.default_send_window.split("-")
+    return {
+        "daily_quota": settings.default_daily_quota,
+        "window_start": start.strip(),
+        "window_end": end.strip(),
+        "weekdays": settings.default_weekdays,
+        "delay_seconds": settings.default_delay_seconds,
+        "batch_size": settings.default_batch_size,
+        "batch_pause_minutes": settings.default_batch_pause_minutes,
+        "per_domain_cap": settings.max_per_domain_per_campaign,
+        "daily_cap": settings.daily_cap,
+        "confirm_threshold": settings.confirm_threshold,
+        "timezone": settings.tz,
+    }
+
+
+@router.get("/export.csv")
+def export_csv(session: SessionDep) -> Response:
+    """Everything contacted, as CSV, for tracking applications elsewhere.
+
+    Carries the step, template and variant so it can answer "which pitch did
+    this company get, and did they reply?" - which the CLI export could not.
+    """
+    rows = session.execute(
+        select(
+            Recipient.email,
+            Recipient.domain,
+            Recipient.status,
+            Send.step,
+            Send.status,
+            Send.sent_at,
+            Template.name,
+            Template.variant,
+            Campaign.name,
+        )
+        .join(Send, Send.recipient_id == Recipient.id)
+        .join(Template, Send.template_id == Template.id, isouter=True)
+        .join(Campaign, Send.campaign_id == Campaign.id, isouter=True)
+        .order_by(Send.sent_at)
+    ).all()
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        ["email", "domain", "outcome", "step", "send_status", "sent_at",
+         "template", "variant", "campaign"]
+    )
+    for row in rows:
+        writer.writerow(["" if value is None else value for value in row])
+
+    stamp = datetime.now().strftime("%Y%m%d")
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="applications-{stamp}.csv"'},
+    )
 
 
 @router.get("/events")
@@ -46,15 +124,22 @@ def events(session: SessionDep, limit: int = 50) -> dict[str, Any]:
 
 @router.get("/dashboard")
 def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
-    """One call for the front page: what is running, today's budget, recent news."""
+    """Everything the front page needs, in one call.
+
+    Built around outcomes rather than machinery: replies first, then list
+    health, then how far through you are, then what the worker is doing and
+    about to do.  The previous version never mentioned replies at all.
+    """
     now = datetime.now(settings.timezone)
     campaign = running_campaign(session)
+    schedule = campaign.schedule if campaign else None
     sent_today = sends_today(session, now.date())
     day_index = policy.sending_day_index(sending_days_before(session, now.date()))
 
-    quota = campaign.schedule.daily_quota if campaign and campaign.schedule else (
-        settings.default_daily_quota
-    )
+    quota = schedule.daily_quota if schedule else settings.default_daily_quota
+    ceiling = min(quota, settings.daily_cap)
+    if settings.warmup_enabled:
+        ceiling = warmup_quota(day_index, ceiling)
     allowance = policy.daily_allowance(
         campaign_quota=quota,
         settings_cap=settings.daily_cap,
@@ -63,21 +148,63 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         warmup_enabled=settings.warmup_enabled,
     )
 
-    window_open = (
-        policy.in_send_window(
-            now,
-            campaign.schedule.window_start if campaign and campaign.schedule
-            else settings.default_send_window.split("-")[0],
-            campaign.schedule.window_end if campaign and campaign.schedule
-            else settings.default_send_window.split("-")[1],
-            campaign.schedule.weekdays if campaign and campaign.schedule
-            else settings.default_weekdays,
-        )
-    )
+    window_start = schedule.window_start if schedule else settings.default_send_window.split("-")[0]
+    window_end = schedule.window_end if schedule else settings.default_send_window.split("-")[1]
+    weekdays = schedule.weekdays if schedule else settings.default_weekdays
+    window_open = policy.in_send_window(now, window_start, window_end, weekdays)
+
+    progress = overall_progress(session)
+    worker = runtime.worker
+    problems = settings.check_ready_to_send()
 
     return {
         "now": now.isoformat(timespec="seconds"),
         "timezone": settings.tz,
+        # --- outcomes -------------------------------------------------------
+        # Both rates are measured against people contacted, not against send
+        # rows, so the headline number and its percentage always describe the
+        # same thing.  Mixing the two made a dashboard that showed "2 bounced,
+        # 0.0% bounce rate".
+        "replies": {
+            "total": progress["replied"],
+            "rate": _rate(progress["replied"], progress["contacted"]),
+            "recent": recent_replies(session, limit=6),
+        },
+        "bounces": {
+            "total": progress["bounced"],
+            "rate": _rate(progress["bounced"], progress["contacted"]),
+        },
+        "progress": {
+            **progress,
+            "percent": round(progress["contacted"] / progress["total"] * 100, 1)
+            if progress["total"]
+            else 0.0,
+            "days_left_at_current_pace": (
+                -(-progress["remaining"] // ceiling) if ceiling else None
+            ),
+        },
+        # --- right now ------------------------------------------------------
+        "today": {
+            "sent": sent_today,
+            "ceiling": ceiling,
+            "allowed": allowance.allowed,
+            "reason": allowance.reason,
+            "warmup_day": day_index if settings.warmup_enabled else None,
+            "warmup_rungs": len(WARMUP_LADDER),
+        },
+        "window": {
+            "open": window_open.allowed,
+            "reason": window_open.reason,
+            "start": window_start,
+            "end": window_end,
+            "weekdays": weekdays,
+        },
+        "next_send_at": (
+            worker.next_send_at.isoformat(timespec="seconds")
+            if worker and worker.next_send_at
+            else None
+        ),
+        # --- campaigns ------------------------------------------------------
         "active_campaign": None
         if campaign is None
         else {
@@ -85,21 +212,37 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "name": campaign.name,
             "state": campaign.state,
             "dry_run": campaign.dry_run,
+            "ab_test": campaign.ab_test,
+            "last_error": campaign.last_error,
+            "starts": schedule.start_date.isoformat()
+            if schedule and schedule.start_date
+            else None,
             "progress": campaign_progress(session, campaign.id),
+            "variants": variant_performance(session, campaign.id),
         },
-        "today": {
-            "sent": sent_today,
-            "allowed": allowance.allowed,
-            "reason": allowance.reason,
-            "warmup_day": day_index if settings.warmup_enabled else None,
-        },
-        "window": {"open": window_open.allowed, "reason": window_open.reason},
-        "worker": {
-            "running": bool(runtime.worker and runtime.worker.running),
-            "last_error": runtime.worker.last_error if runtime.worker else "",
+        "queued": queued_campaigns(session),
+        # --- follow-ups and health ------------------------------------------
+        "followups": followup_counts(session, datetime.now()),
+        "health": {
+            "ready": not problems,
+            "problems": problems,
+            "worker_running": bool(worker and worker.running),
+            "worker_error": worker.last_error if worker else "",
+            "notify_backend": settings.notify_backend,
+            "imap_enabled": settings.imap_enabled,
+            "last_inbox_scan": (
+                scan.isoformat(timespec="seconds")
+                if (scan := last_event(session, "reply.received")) is not None
+                else None
+            ),
         },
         "events": [
-            {"ts": e.ts.isoformat() if e.ts else None, "level": e.level, "message": e.message}
+            {
+                "ts": e.ts.isoformat() if e.ts else None,
+                "level": e.level,
+                "kind": e.kind,
+                "message": e.message,
+            }
             for e in recent_events(session, limit=15)
         ],
     }
@@ -136,20 +279,24 @@ class SuppressionBody(BaseModel):
 
 
 @router.put("/suppression")
-def put_suppression(settings: SettingsDep, payload: SuppressionBody) -> dict[str, Any]:
-    """Replace the suppression list.
+def put_suppression(
+    session: SessionDep, settings: SettingsDep, payload: SuppressionBody
+) -> dict[str, Any]:
+    """Replace the blacklist file and import it.
 
-    Picked up without a restart - the worker re-reads the file whenever its
-    modification time changes.
+    The file is a bulk-editing convenience; the ``blocklist`` table is the
+    source of truth, so saving here imports every line and blocks matching
+    recipients immediately rather than waiting until the moment of sending.
     """
     path = settings.suppression_file
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(payload.content, encoding="utf-8")
-    if runtime.worker is not None:
-        runtime.worker.suppression.reload()
-    entries = [
-        line
-        for line in payload.content.splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    return {"path": str(path), "entries": len(entries)}
+
+    imported = blocklist.import_file(session, path)
+    applied = blocklist.apply_all(session)
+    return {
+        "path": str(path),
+        "entries": len(blocklist.entries(session)),
+        "imported": imported,
+        "recipients_blocked": applied,
+    }

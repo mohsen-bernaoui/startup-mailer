@@ -1,0 +1,49 @@
+"""Scanning the mailbox on demand.
+
+The hourly job and the CLI could already do this; the UI could not, so after a
+send there was no way to ask "has anyone replied yet?" without waiting.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+
+from app.api.deps import SessionDep, SettingsDep
+from app.inbox import scan_bounces, scan_replies
+
+router = APIRouter(prefix="/inbox", tags=["inbox"])
+
+#: One scan at a time.  Two concurrent IMAP passes over the same week of history
+#: would fight over the same recipient rows.
+_scan_lock = threading.Lock()
+
+
+@router.post("/scan")
+def scan(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
+    """Scan for bounces and replies now.
+
+    Runs inline rather than in the background: it takes a few seconds and the
+    whole point is to see the answer.
+    """
+    if not settings.imap_enabled:
+        raise HTTPException(status_code=409, detail="IMAP is disabled in .env")
+    if not _scan_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="a scan is already running")
+    try:
+        bounces = scan_bounces(session, settings)
+        replies = scan_replies(session, settings)
+    finally:
+        _scan_lock.release()
+
+    return {
+        "bounces": bounces.as_dict(),
+        "replies": replies.as_dict(),
+        "summary": (
+            f"{len(replies.replies)} new repl{'y' if len(replies.replies) == 1 else 'ies'}, "
+            f"{len(bounces.permanent)} newly bounced, "
+            f"{len(replies.opt_outs)} opted out"
+        ),
+    }
