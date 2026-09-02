@@ -1,0 +1,63 @@
+name: startup-mailer
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mailer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mailer}
+      POSTGRES_DB: ${POSTGRES_DB:-mailer}
+      TZ: ${TZ:-Africa/Tunis}
+    volumes:
+      # Named volume, so `docker compose down` keeps the sent-log.
+      # Only `down -v` destroys it - see the README warning.
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mailer} -d ${POSTGRES_DB:-mailer}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      INPUT_DIR: /app/inputs
+      DATA_DIR: /app/data
+    # Bound to the loopback interface only.  There is no authentication on the
+    # API, and published on 0.0.0.0 anyone on the network could start a campaign
+    # as you or read all 11,000 addresses.
+    ports:
+      - "127.0.0.1:8000:8000"
+    # Run as the host user so the ./data bind mount is writable.  Without this
+    # the container's uid 10001 cannot write to a host-owned directory and the
+    # application dies on its first write.  Set UID/GID in .env to override.
+    user: "${UID:-10001}:${GID:-10001}"
+    volumes:
+      # The corpus and the CV are read-only: the container never writes to them.
+      - "./Start Up mails:/app/inputs:ro"
+      - "./resume.pdf:/app/data/resume.pdf:ro"
+      - "./emails.json:/app/emails.json:ro"
+      - "./emails1.json:/app/emails1.json:ro"
+      # Previews, backups and the extraction report land here and survive restarts.
+      - "./data:/app/data"
+    # 30 seconds is enough for the worker to finish the message in flight,
+    # commit, and close the SMTP connection cleanly.
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  pgdata:
