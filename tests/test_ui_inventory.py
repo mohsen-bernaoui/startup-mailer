@@ -1,0 +1,197 @@
+"""The frontend feature inventory, pinned.
+
+A redesign is the easiest way to lose a feature: a control that is not carried
+across leaves no error behind, and the endpoint it called keeps answering
+forever with nobody calling it. Nothing in the previous test suite would have
+noticed.
+
+So this file is the inventory itself, as assertions. Every destination, every
+control, and every endpoint the browser depends on is named here. Removing one
+on purpose means editing this file, which is a deliberate act with a diff;
+removing one by accident fails.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+STATIC = Path(__file__).resolve().parent.parent / "app" / "web" / "static"
+HTML = (STATIC / "index.html").read_text(encoding="utf-8")
+JS = (STATIC / "app.js").read_text(encoding="utf-8")
+CSS = (STATIC / "app.css").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def client(app_db):  # type: ignore[no-untyped-def]
+    with TestClient(create_app()) as test_client:
+        yield test_client
+
+
+#: Every screen the product has. Eight before the revamp, eight after: the
+#: sidebar regrouped them, it did not merge or drop any.
+VIEWS = (
+    "dashboard", "recipients", "suspects", "blocklist",
+    "templates", "campaign", "stats", "settings",
+)
+
+#: Every control that performs work. Grouped by the screen that owns it, which
+#: is also the checklist a human would walk to verify the app by hand.
+CONTROLS = {
+    "dashboard": ["dash-scan"],
+    "recipients": [
+        "f-source", "f-quality", "f-status", "f-domain", "f-local", "f-q", "f-apply",
+        "sel-all-page", "sel-clear", "add-picks", "add-filter", "add-source",
+        "rec-prev", "rec-next",
+    ],
+    "campaign": [
+        "c-select", "c-name", "c-dry", "c-ab", "c-create",
+        "c-clear-selection", "c-build-queue", "c-template", "c-preview",
+        "s-quota", "s-start", "s-end", "s-days", "s-delay", "s-batch", "s-pause",
+        "s-domain", "s-date", "s-apply",
+        "q-show", "a-check", "a-confirm", "a-approve",
+        "c-pause", "c-resume", "c-clone", "c-stop",
+    ],
+    "templates": [
+        "t-select", "t-sample", "t-render", "t-save",
+        "t-test", "t-approve", "t-revoke", "t-subject", "t-body",
+    ],
+    "suspects": ["sus-reason", "sus-prev", "sus-next"],
+    "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
+    "settings": ["set-smtp", "set-notify", "set-extract", "set-export", "set-suppression",
+                 "set-save-suppression"],
+    "global": ["kill", "health", "palette-open"],
+}
+
+
+class TestNothingWasLost:
+    @pytest.mark.parametrize("view", VIEWS)
+    def test_every_screen_still_exists(self, view: str) -> None:
+        assert f'<section id="{view}"' in HTML, f"the {view} screen is gone"
+        assert f'data-view="{view}"' in HTML, f"the {view} screen is unreachable from the nav"
+
+    @pytest.mark.parametrize(
+        ("screen", "control"),
+        [(screen, c) for screen, controls in CONTROLS.items() for c in controls],
+    )
+    def test_every_control_survived_the_redesign(self, screen: str, control: str) -> None:
+        assert f'id="{control}"' in HTML, f"{screen}: control '{control}' was dropped"
+
+    def test_every_control_is_wired_to_something(self) -> None:
+        """Present in the markup is not the same as connected. A button that
+        renders and does nothing is worse than one that is missing."""
+        buttons = re.findall(r'<button id="([a-z0-9-]+)"', HTML)
+        # These are anchors, form fields or handled by a loop over ids.
+        handled_elsewhere = {"set-export"}
+        dead = [
+            b for b in buttons
+            if b not in handled_elsewhere
+            and f"onClick('{b}'" not in JS
+            and f"$('{b}')" not in JS
+            and f"'{b}'" not in JS
+        ]
+        assert not dead, f"buttons that render but do nothing: {dead}"
+
+
+class TestBackendStillReachable:
+    """Endpoints the browser depends on. A redesign that stops calling one leaves
+    it answering forever with no caller."""
+
+    def _ui_paths(self) -> set[str]:
+        paths = set()
+        for raw in re.findall(r"api\(\s*[`'\"]([^`'\"]+)", JS):
+            path = re.sub(r"\$\{[^}]+\}", "{}", raw.split("?")[0])
+            if path.startswith("/"):
+                paths.add(path)
+        return paths
+
+    def test_the_ui_never_calls_an_endpoint_that_does_not_exist(self, client) -> None:  # type: ignore[no-untyped-def]
+        schema = client.get("/openapi.json").json()
+        routes = {
+            re.sub(r"\{[^}]+\}", "{}", p).removeprefix("/api")
+            for p in schema["paths"] if p.startswith("/api")
+        }
+        missing = {p for p in self._ui_paths() if p not in routes and not p.endswith("/{}")}
+        assert not missing, f"the UI calls endpoints that do not exist: {sorted(missing)}"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/dashboard", "/recipients", "/recipients/suspects", "/campaigns",
+            "/templates", "/blocklist", "/suppression", "/sources", "/sources/status",
+            "/stats", "/health", "/events", "/defaults", "/export.csv",
+        ],
+    )
+    def test_each_screen_can_load_on_an_empty_install(self, client, path: str) -> None:  # type: ignore[no-untyped-def]
+        assert client.get(f"/api{path}").status_code == 200
+
+
+class TestDesignSystemHolds:
+    def test_colour_is_only_ever_a_token(self) -> None:
+        """One hard-coded hex is how a theme starts to drift.
+
+        Two exemptions, both deliberate. Pure white as text on a filled button is
+        not theme-dependent. The ``@media print`` block is outside the theme
+        system entirely: paper is white in both themes, so a screen token would
+        be the wrong value there rather than the right one.
+        """
+        body = CSS.split("@media (prefers-color-scheme: light)")[1] \
+            if "@media (prefers-color-scheme: light)" in CSS else CSS
+        body = body.split("@media print")[0]
+        stray = [
+            line.strip() for line in body.splitlines()
+            if re.search(r":\s*#[0-9a-fA-F]{3,8}", line)
+            and "--" not in line.split(":")[0]
+            and "#fff" not in line.lower()
+        ]
+        assert not stray, f"hard-coded colours outside the token block: {stray}"
+
+    def test_both_themes_define_the_same_tokens(self) -> None:
+        """A token defined in one theme and not the other renders as whatever the
+        other theme happened to inherit."""
+        dark = set(re.findall(r"(--[a-z0-9-]+):", CSS.split("@media")[0]))
+        light_block = CSS.split("@media (prefers-color-scheme: light)")[1].split("}")[0:20]
+        light = set(re.findall(r"(--[a-z0-9-]+):", "".join(light_block)))
+        # The light theme overrides a subset; every override must name a real token.
+        assert light <= dark, f"light theme defines tokens dark mode never declares: {light - dark}"
+
+    def test_motion_is_disabled_under_reduced_motion(self) -> None:
+        assert "prefers-reduced-motion: reduce" in CSS
+
+    def test_hover_effects_are_gated_for_touch(self) -> None:
+        """A touch device fires :hover on tap, so an ungated hover state sticks
+        to whatever was last pressed."""
+        assert "(hover: hover) and (pointer: fine)" in CSS
+
+    def test_the_layout_is_responsive(self) -> None:
+        assert "max-width: 860px" in CSS, "no mobile breakpoint"
+        assert "100dvh" in CSS, "uses a viewport unit that jumps on mobile Safari"
+
+
+class TestNewCapabilities:
+    def test_the_setup_checklist_is_present_and_data_driven(self) -> None:
+        assert 'id="setup-check"' in HTML
+        # Driven by real endpoints rather than a hardcoded list of steps.
+        for endpoint in ("'/sources'", "'/templates'", "'/campaigns'"):
+            assert endpoint in JS, f"the checklist does not read {endpoint}"
+
+    def test_the_command_palette_reaches_every_view(self) -> None:
+        for view in VIEWS:
+            assert f"show('{view}')" in JS or "Object.entries(VIEWS)" in JS
+
+    def test_commands_click_real_controls_rather_than_duplicating_logic(self) -> None:
+        """A command that reimplements what a button does is a second copy of the
+        behaviour that can drift from it."""
+        assert JS.count(".click()") >= 8
+
+    def test_nav_items_are_real_links(self) -> None:
+        """Focusable, Enter-activatable and openable in a new tab without any
+        JavaScript standing in for it."""
+        assert 'role="button"' not in HTML
+        for view in VIEWS:
+            assert f'href="#{view}"' in HTML
