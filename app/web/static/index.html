@@ -3,32 +3,162 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
   <title>Startup Mailer</title>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%235b8def'/><path d='M3.4 5.6h9.2v5.2H3.4z' fill='none' stroke='white' stroke-width='1.2'/><path d='M3.4 5.9 8 9.2l4.6-3.3' fill='none' stroke='white' stroke-width='1.2'/></svg>">
 </head>
 <body>
-  <header>
+
+<!-- Icon sprite. Hand-drawn geometry is normally the wrong call, but this image
+     is pure Python with no Node build stage and no CDN reachable at runtime, so
+     an icon package cannot be installed or bundled. Eighteen 16px glyphs on a
+     single 24-unit grid, one stroke weight, drawn once and referenced. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <g id="i-gauge" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M14.1 9.9 17 7"/>
+      <path d="M3 12a9 9 0 0 1 18 0"/><path d="M3 12v3"/><path d="M21 12v3"/>
+    </g>
+    <g id="i-users" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+      <path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+    </g>
+    <g id="i-triage" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 9v4"/><path d="M12 17h.01"/>
+      <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>
+    </g>
+    <g id="i-ban" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>
+    </g>
+    <g id="i-mail" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 6 10 7 10-7"/>
+    </g>
+    <g id="i-send" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4Z"/>
+    </g>
+    <g id="i-chart" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-6"/>
+    </g>
+    <g id="i-settings" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/>
+      <circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>
+    </g>
+    <g id="i-check" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m4 12 5.5 5.5L20 7"/>
+    </g>
+    <g id="i-search" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="11" cy="11" r="7"/><path d="m20 20-3.9-3.9"/>
+    </g>
+    <g id="i-inbox" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M22 12h-6l-2 3h-4l-2-3H2"/>
+      <path d="M5.4 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.4-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.8 1.1Z"/>
+    </g>
+    <g id="i-file" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>
+    </g>
+    <g id="i-play" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m6 3 14 9-14 9Z"/>
+    </g>
+    <g id="i-stop" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="5" y="5" width="14" height="14" rx="2"/>
+    </g>
+    <g id="i-download" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>
+    </g>
+    <g id="i-refresh" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 12a9 9 0 0 1 15.3-6.4L21 8"/><path d="M21 3v5h-5"/>
+      <path d="M21 12a9 9 0 0 1-15.3 6.4L3 16"/><path d="M3 21v-5h5"/>
+    </g>
+    <g id="i-arrow" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>
+    </g>
+    <g id="i-shield" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.7 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1 1 0 0 1 1.6 0C14.6 3.8 17 5 19 5a1 1 0 0 1 1 1Z"/>
+    </g>
+  </defs>
+</svg>
+
+<div class="app">
+
+  <div class="brand">
+    <span class="brand-mark">
+      <svg viewBox="0 0 24 24" style="color:#fff"><use href="#i-send"/></svg>
+    </span>
     <h1>Startup Mailer</h1>
-    <nav>
-      <button data-view="dashboard" class="active">Dashboard</button>
-      <button data-view="recipients">Recipients</button>
-      <button data-view="campaign">Campaign</button>
-      <button data-view="templates">Message</button>
-      <button data-view="suspects">Triage</button>
-      <button data-view="blocklist">Blacklist</button>
-      <button data-view="stats">Stats</button>
-      <button data-view="settings">Settings</button>
-    </nav>
+  </div>
+
+  <header class="topbar">
+    <div>
+      <div class="crumb" id="crumb">Overview</div>
+      <div class="crumb-sub" id="crumb-sub">Everything at a glance</div>
+    </div>
     <div class="spacer"></div>
-    <span id="health" class="note">…</span>
+    <button id="palette-open" class="ghost" aria-label="Search and commands">
+      <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-search"/></svg>
+      Search <span class="kbd">Ctrl K</span>
+    </button>
+    <span id="health" class="livedot" title="Send worker"><i></i><span>checking</span></span>
     <button id="kill" class="danger">Stop everything</button>
   </header>
 
-  <main>
+  <!-- Grouped by the order the work actually happens in. Flat lists of eight
+       tabs hide the fact that this product is a pipeline. -->
+  <nav class="side" aria-label="Sections">
+    <div class="side-group">
+      <h2>Overview</h2>
+      <a data-view="dashboard" href="#dashboard" class="active" aria-current="page">
+        <svg viewBox="0 0 24 24"><use href="#i-gauge"/></svg>Dashboard</a>
+    </div>
+    <div class="side-group">
+      <h2>Your list</h2>
+      <a data-view="recipients" href="#recipients">
+        <svg viewBox="0 0 24 24"><use href="#i-users"/></svg>Recipients
+        <span class="count" id="nav-recipients" hidden></span></a>
+      <a data-view="suspects" href="#suspects">
+        <svg viewBox="0 0 24 24"><use href="#i-triage"/></svg>Triage
+        <span class="count" id="nav-triage" hidden></span></a>
+      <a data-view="blocklist" href="#blocklist">
+        <svg viewBox="0 0 24 24"><use href="#i-ban"/></svg>Blacklist
+        <span class="count" id="nav-blocklist" hidden></span></a>
+    </div>
+    <div class="side-group">
+      <h2>Outreach</h2>
+      <a data-view="templates" href="#templates">
+        <svg viewBox="0 0 24 24"><use href="#i-mail"/></svg>Message
+        <span class="count" id="nav-templates" hidden></span></a>
+      <a data-view="campaign" href="#campaign">
+        <svg viewBox="0 0 24 24"><use href="#i-send"/></svg>Campaigns
+        <span class="count" id="nav-campaign" hidden></span></a>
+    </div>
+    <div class="side-group">
+      <h2>Analysis</h2>
+      <a data-view="stats" href="#stats">
+        <svg viewBox="0 0 24 24"><use href="#i-chart"/></svg>Stats</a>
+    </div>
+    <div class="side-group">
+      <h2>System</h2>
+      <a data-view="settings" href="#settings">
+        <svg viewBox="0 0 24 24"><use href="#i-settings"/></svg>Settings</a>
+    </div>
+  </nav>
+
+  <main class="main">
+
     <!-- ================= DASHBOARD ================= -->
     <section id="dashboard" class="active">
-      <!-- Outcomes first: replies are the only thing this exists to produce. -->
-      <div class="dash-row">
+
+      <!-- Shown only until the first campaign is running. The product could be
+           fully built, loaded with 9,222 addresses, and still have sent nothing,
+           with no screen anywhere saying what was left to do. -->
+      <div class="panel feature" id="setup-panel" hidden>
+        <h2>Before your first send
+          <span class="note" id="setup-progress"></span>
+        </h2>
+        <div class="check" id="setup-check"></div>
+      </div>
+
+      <div class="dash-lead">
         <div class="panel">
           <h2>Replies</h2>
           <div id="dash-replies"></div>
@@ -49,11 +179,7 @@
       </div>
 
       <div class="panel">
-        <h2>Activity — last 30 days</h2>
-        <p class="note">
-          Sent, and how it turned out. Every day is drawn, including the empty
-          ones, so a quiet week looks quiet instead of vanishing.
-        </p>
+        <h2>Activity <span class="note">last 30 days</span></h2>
         <div id="chart-daily"></div>
       </div>
 
@@ -71,7 +197,7 @@
       <div class="panel">
         <h2>Active campaign</h2>
         <div id="dash-campaign" class="note">Nothing running.</div>
-        <div id="dash-queued" style="margin-top:12px"></div>
+        <div id="dash-queued" class="mt-3"></div>
       </div>
 
       <div class="dash-row">
@@ -82,32 +208,36 @@
         <div class="panel">
           <h2>Health</h2>
           <div id="dash-health"></div>
-          <div class="row" style="margin-top:10px">
-            <button id="dash-scan">Scan inbox now</button>
+          <div class="row mt-3">
+            <button id="dash-scan">
+              <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-inbox"/></svg>
+              Scan inbox now</button>
           </div>
         </div>
       </div>
 
-      <div class="panel">
-        <h2>Live activity</h2>
-        <div class="log" id="live-log"><div class="note">Waiting for events…</div></div>
-      </div>
-      <div class="panel">
-        <h2>Recent events</h2>
-        <div class="log" id="event-log"></div>
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Live activity</h2>
+          <div class="log" id="live-log"><div class="note">Waiting for events.</div></div>
+        </div>
+        <div class="panel">
+          <h2>Recent events</h2>
+          <div class="log" id="event-log"></div>
+        </div>
       </div>
     </section>
 
-    <!-- ================= MESSAGE / TEMPLATES ================= -->
+    <!-- ================= MESSAGE ================= -->
     <section id="templates">
       <div class="panel">
         <h2>Templates</h2>
         <p class="note">
           What actually gets sent. The company name is used only when the domain
-          identifies one — an address at Gmail or an ISP gets wording with no
+          identifies one. An address at Gmail or an ISP gets wording with no
           name rather than a wrong one.
         </p>
-        <div class="row">
+        <div class="row mt-3">
           <div style="min-width:320px">
             <label for="t-select">Editing</label>
             <select id="t-select" style="width:100%"></select>
@@ -117,48 +247,47 @@
           <button id="t-render">Preview</button>
           <button id="t-save" class="primary">Save</button>
         </div>
-        <p class="note" style="margin-top:8px">
+        <p class="note mt-2">
           Variables: <span class="mono">{{ sender_name }} {{ role }} {{ company }}
-          {{ domain }} {{ email }} {{ reply_to }}</span> —
-          wrap company-specific wording in
-          <span class="mono">{% if company %}…{% endif %}</span>.
+          {{ domain }} {{ email }} {{ reply_to }}</span>.
+          Wrap company-specific wording in
+          <span class="mono">{% if company %}...{% endif %}</span>.
         </p>
       </div>
 
-      <!-- Approval. Rendering proves a template *can* render; only reading it
-           on a real device proves it is worth sending. -->
       <div class="panel">
         <h2>Approval</h2>
         <div id="t-approval"></div>
-        <div class="row" style="margin-top:10px">
+        <div class="row mt-3">
           <button id="t-test">Send this to me</button>
-          <button id="t-approve" class="primary">I've read it — approve</button>
+          <button id="t-approve" class="primary">I've read it, approve</button>
           <button id="t-revoke">Withdraw approval</button>
         </div>
-        <p class="note" style="margin-top:8px">
+        <p class="note mt-2">
           The test is the real message: same renderer, same CV, addressed to mock
-          data. A live campaign is blocked until every template it can use — the
-          initial message <em>and</em> each follow-up — has been read and approved
+          data. A live campaign is blocked until every template it can use, the
+          initial message <em>and</em> each follow-up, has been read and approved
           here. Editing the wording withdraws approval.
         </p>
       </div>
 
-      <div class="panel">
-        <h2>All templates</h2>
-        <div id="t-status"></div>
-      </div>
       <div class="dash-row">
         <div class="panel">
           <h2>Edit</h2>
           <label for="t-subject">Subject</label>
           <input id="t-subject" style="width:100%">
-          <label for="t-body" style="margin-top:10px">Body</label>
+          <label for="t-body" class="mt-4">Body</label>
           <textarea id="t-body" rows="18"></textarea>
         </div>
         <div class="panel">
           <h2>Preview</h2>
           <div id="t-preview" class="note">Press Preview to render.</div>
         </div>
+      </div>
+
+      <div class="panel">
+        <h2>All templates</h2>
+        <div class="wide-scroll" id="t-status"></div>
       </div>
     </section>
 
@@ -167,12 +296,11 @@
       <div class="panel">
         <h2>Never contact</h2>
         <p class="note">
-          An entry takes effect immediately and everywhere: matching addresses are
-          marked blocked, disappear from the recipients table, and are subtracted
-          from every campaign selection <em>before</em> you approve it — not
-          skipped silently at the moment of sending.
+          Enforced when a selection is resolved, when addresses are imported, and
+          again at the moment of sending. A blocked address is subtracted from the
+          count <em>before</em> you approve it, and survives re-extraction.
         </p>
-        <div class="row">
+        <div class="row mt-3">
           <div style="min-width:300px">
             <label for="b-pattern">Address or domain</label>
             <input id="b-pattern" placeholder="rh@company.tn  or  @competitor.com" style="width:100%">
@@ -184,7 +312,7 @@
           <button id="b-add" class="primary">Block</button>
           <button id="b-import">Re-read suppression.txt</button>
         </div>
-        <p class="note" id="b-summary" style="margin-top:10px"></p>
+        <p class="note mt-3" id="b-summary"></p>
       </div>
       <div class="panel">
         <h2>Entries</h2>
@@ -202,7 +330,7 @@
       <div class="panel">
         <h2>Filter</h2>
         <div class="row">
-          <div style="min-width:280px">
+          <div style="min-width:260px">
             <label for="f-source">Source file</label>
             <select id="f-source" style="width:100%"><option value="">All files</option></select>
           </div>
@@ -236,15 +364,15 @@
       <div class="panel">
         <h2>Selection</h2>
         <div class="row">
-          <div class="note" id="sel-count" style="min-width:320px">Nothing selected.</div>
+          <div class="note" id="sel-count" style="min-width:300px">Nothing selected.</div>
           <button id="sel-all-page">Select page</button>
           <button id="sel-clear" class="ghost">Clear picks</button>
           <button id="add-picks" class="primary">Add picks to campaign</button>
           <button id="add-filter">Add whole filter to campaign</button>
           <button id="add-source">Add whole file to campaign</button>
         </div>
-        <p class="note" id="active-campaign-hint" style="margin:10px 0 0">
-          No campaign selected — create one in the Campaign tab first.
+        <p class="note mt-3" id="active-campaign-hint" style="margin-bottom:0">
+          No campaign selected. Create one in Campaigns first.
         </p>
       </div>
 
@@ -260,7 +388,7 @@
             <tbody id="rec-body"></tbody>
           </table>
         </div>
-        <div class="row" style="margin-top:10px">
+        <div class="row mt-3">
           <button id="rec-prev">Previous</button>
           <span class="note" id="rec-page"></span>
           <button id="rec-next">Next</button>
@@ -273,7 +401,7 @@
       <div class="panel">
         <h2>Campaigns</h2>
         <div class="row">
-          <div style="min-width:320px">
+          <div style="min-width:300px">
             <label for="c-select">Working on</label>
             <select id="c-select" style="width:100%"></select>
           </div>
@@ -288,20 +416,20 @@
           </div>
           <button id="c-create" class="primary">Create</button>
         </div>
-        <div class="steps" id="c-steps" style="margin-top:14px"></div>
+        <div class="steps mt-4" id="c-steps"></div>
       </div>
 
       <div class="panel">
-        <h2>1 · Selection</h2>
-        <div id="c-selection" class="note">No selection yet — pick addresses in the Recipients tab.</div>
-        <div class="row" style="margin-top:10px">
+        <h2>1 &middot; Selection</h2>
+        <div id="c-selection" class="note">No selection yet. Pick addresses in Recipients.</div>
+        <div class="row mt-3">
           <button id="c-clear-selection" class="ghost">Clear selection</button>
           <button id="c-build-queue">Build send list</button>
         </div>
       </div>
 
       <div class="panel">
-        <h2>2 · Message</h2>
+        <h2>2 &middot; Message</h2>
         <div class="row">
           <div style="min-width:260px">
             <label for="c-template">Template</label>
@@ -309,11 +437,11 @@
           </div>
           <button id="c-preview" class="primary">Generate preview</button>
         </div>
-        <div id="c-preview-out" style="margin-top:12px"></div>
+        <div id="c-preview-out" class="mt-3"></div>
       </div>
 
       <div class="panel">
-        <h2>3 · Schedule</h2>
+        <h2>3 &middot; Schedule</h2>
         <div class="row">
           <div><label for="s-quota">Emails per day</label><input id="s-quota" type="number" value="50" min="1" max="400"></div>
           <div><label for="s-start">Window start</label><input id="s-start" type="time" value="09:00"></div>
@@ -326,11 +454,11 @@
           <div><label for="s-date">Start date</label><input id="s-date" type="date"></div>
           <button id="s-apply" class="primary">Check plan</button>
         </div>
-        <div id="s-plan" style="margin-top:12px"></div>
+        <div id="s-plan" class="mt-3"></div>
       </div>
 
       <div class="panel">
-        <h2>4 · Review and approve</h2>
+        <h2>4 &middot; Review and approve</h2>
         <div class="row">
           <button id="q-show">Show send list</button>
           <button id="a-check">Check readiness</button>
@@ -341,8 +469,8 @@
           <button id="c-clone">Clone</button>
           <button id="c-stop" class="danger">Stop</button>
         </div>
-        <div id="a-out" style="margin-top:12px"></div>
-        <div class="scroll wide-scroll" id="q-out" style="margin-top:12px; display:none"></div>
+        <div id="a-out" class="mt-3"></div>
+        <div class="scroll wide-scroll mt-3" id="q-out" style="display:none"></div>
       </div>
     </section>
 
@@ -351,10 +479,11 @@
       <div class="panel">
         <h2>Triage</h2>
         <p class="note">
-          Addresses the extractor could not resolve with confidence, shown next to the raw text
-          that was actually in the file. Decisions stick — re-running extraction will not ask again.
+          Addresses the extractor could not resolve with confidence, shown next to
+          the raw text that was actually in the file. Decisions stick. Re-running
+          extraction will not ask again.
         </p>
-        <div class="row">
+        <div class="row mt-3">
           <div style="min-width:280px">
             <label for="sus-reason">Show</label>
             <select id="sus-reason" style="width:100%"></select>
@@ -371,7 +500,7 @@
             <tbody id="sus-body"></tbody>
           </table>
         </div>
-        <div class="row" style="margin-top:10px">
+        <div class="row mt-3">
           <button id="sus-prev">Previous</button>
           <span class="note" id="sus-page"></span>
           <button id="sus-next">Next</button>
@@ -397,26 +526,52 @@
       <div class="panel">
         <h2>Readiness</h2>
         <div id="set-ready"></div>
-        <div class="row" style="margin-top:10px">
-          <button id="set-smtp">Verify Gmail login</button>
-          <button id="set-notify">Send test alert</button>
-          <button id="set-extract">Re-scan source files</button>
+        <div class="row mt-3">
+          <button id="set-smtp">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-shield"/></svg>
+            Verify Gmail login</button>
+          <button id="set-notify">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-mail"/></svg>
+            Send test alert</button>
+          <button id="set-extract">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-refresh"/></svg>
+            Re-scan source files</button>
           <a id="set-export" href="/api/export.csv" download>
-            <button type="button">Export CSV</button>
+            <button type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-download"/></svg>
+              Export CSV</button>
           </a>
         </div>
       </div>
       <div class="panel">
+        <h2>Source files</h2>
+        <p class="note">What extraction read, and what it found in each. Re-scanning is
+           safe: decisions you have made in Triage are kept.</p>
+        <div class="scroll wide-scroll mt-3" id="set-sources"></div>
+      </div>
+      <div class="panel">
         <h2>Suppression list</h2>
         <p class="note">One entry per line. A line starting with <span class="mono">@</span>
-           blocks a whole domain. Applied without a restart.</p>
+           blocks a whole domain. Applied without a restart, and imported into the
+           blacklist on save.</p>
         <textarea id="set-suppression" rows="10"></textarea>
-        <div class="row" style="margin-top:10px"><button id="set-save-suppression" class="primary">Save</button></div>
+        <div class="row mt-3"><button id="set-save-suppression" class="primary">Save</button></div>
       </div>
     </section>
-  </main>
 
-  <div id="toast"></div>
-  <script src="/static/app.js"></script>
+  </main>
+</div>
+
+<!-- Command palette -->
+<div class="overlay" id="palette" hidden role="dialog" aria-modal="true" aria-label="Commands">
+  <div class="palette">
+    <input id="palette-input" placeholder="Go to a section, or run a command" autocomplete="off"
+           role="combobox" aria-expanded="true" aria-controls="palette-list">
+    <div class="palette-list" id="palette-list" role="listbox"></div>
+  </div>
+</div>
+
+<div id="toast" aria-live="polite"></div>
+<script src="/static/app.js"></script>
 </body>
 </html>

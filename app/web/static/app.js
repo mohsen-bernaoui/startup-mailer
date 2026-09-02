@@ -31,7 +31,25 @@ const el = (tag, props = {}, ...kids) => {
 function toast(message, kind = 'ok', ms = 5000) {
   const node = el('div', { className: kind }, message);
   $('toast').append(node);
-  setTimeout(() => node.remove(), ms);
+  // Animated out rather than deleted mid-frame: an element vanishing with no
+  // transition reads as a glitch, and the exit direction matches the entrance
+  // so it is obvious the message left rather than was replaced.
+  setTimeout(() => {
+    node.classList.add('leaving');
+    setTimeout(() => node.remove(), 160);
+  }, ms);
+}
+
+/* Placeholders shaped like the content that replaces them, so the panel does
+   not resize when real data lands. */
+function skeleton(rows = 3, tall = false) {
+  return el('div', {},
+    ...Array.from({ length: rows }, (_, i) =>
+      el('div', { className: `skel ${tall && i === 0 ? 'tall' : i % 2 ? 'half' : 'wide'}` })));
+}
+
+function showSkeletons(...ids) {
+  ids.forEach((id) => $(id)?.replaceChildren(skeleton(id.startsWith('dash-') ? 3 : 4, true)));
 }
 
 async function api(path, options = {}) {
@@ -48,27 +66,75 @@ async function api(path, options = {}) {
 
 /* ---------------------------------------------------------------- routing */
 
-document.querySelectorAll('nav button').forEach((button) => {
-  button.onclick = () => show(button.dataset.view);
+/* Each view names itself once, here. The sidebar, the title bar, the command
+   palette and the deep links all read from this, so a view cannot be called one
+   thing in the nav and another at the top of the screen. */
+const VIEWS = {
+  dashboard: { title: 'Overview', sub: 'Everything at a glance', icon: 'i-gauge' },
+  recipients: { title: 'Recipients', sub: 'Every address, and what happened to it', icon: 'i-users' },
+  suspects: { title: 'Triage', sub: 'Addresses that need a human decision', icon: 'i-triage' },
+  blocklist: { title: 'Blacklist', sub: 'Never contact these', icon: 'i-ban' },
+  templates: { title: 'Message', sub: 'Write it, test it, approve it', icon: 'i-mail' },
+  campaign: { title: 'Campaigns', sub: 'Build, schedule and approve a send', icon: 'i-send' },
+  stats: { title: 'Stats', sub: 'What the sending produced', icon: 'i-chart' },
+  settings: { title: 'Settings', sub: 'Credentials, sources and readiness', icon: 'i-settings' },
+};
+
+const LOADERS = {
+  dashboard: () => loadDashboard(),
+  recipients: () => loadRecipients(),
+  campaign: () => loadCampaigns(),
+  templates: () => loadTemplates(),
+  suspects: () => loadSuspects(),
+  blocklist: () => loadBlocklist(),
+  stats: () => loadStats(),
+  settings: () => loadSettings(),
+};
+
+/* The nav items are real links with real hrefs, so focus, Enter, middle-click
+   and browser back all work without any of this. The handler exists only to
+   skip the hashchange round trip; preventDefault keeps the URL update in one
+   place (`show`). */
+document.querySelectorAll('.side a[data-view]').forEach((link) => {
+  link.onclick = (event) => {
+    event.preventDefault();
+    show(link.dataset.view);
+  };
 });
 
 function show(view) {
+  if (!VIEWS[view]) return;
   state.view = view;
-  document.querySelectorAll('nav button').forEach((b) =>
-    b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.side a[data-view]').forEach((a) => {
+    const here = a.dataset.view === view;
+    a.classList.toggle('active', here);
+    // Announced by screen readers as the current location, which the class
+    // alone does not convey.
+    here ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+  });
   document.querySelectorAll('main section').forEach((s) =>
     s.classList.toggle('active', s.id === view));
-  const loaders = {
-    dashboard: loadDashboard,
-    recipients: loadRecipients,
-    campaign: loadCampaigns,
-    templates: loadTemplates,
-    suspects: loadSuspects,
-    blocklist: loadBlocklist,
-    stats: loadStats,
-    settings: loadSettings,
-  };
-  guard(loaders[view])();
+
+  $('crumb').textContent = VIEWS[view].title;
+  $('crumb-sub').textContent = VIEWS[view].sub;
+  // The hash makes a view linkable and survives a refresh, which matters for a
+  // tool you leave open for weeks and come back to.
+  if (location.hash.slice(1) !== view) history.replaceState(null, '', `#${view}`);
+  document.querySelector('.main').scrollTo?.({ top: 0 });
+
+  guard(LOADERS[view])();
+}
+
+/* Jump to a view and do something once it is there - used by the setup
+   checklist and by the readiness report, which both name work that lives on a
+   different screen. Without this they could only describe the destination. */
+async function goto(view, after) {
+  show(view);
+  if (!after) return;
+  // Let the view's own loader settle first, or the thing being focused does not
+  // exist yet.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await guard(after)();
 }
 
 /* Every handler goes through this. Most of them used to call the API bare, so a
@@ -91,10 +157,141 @@ function onClick(id, fn) {
   if (node) node.onclick = guard(fn);
 }
 
+/* -------------------------------------------------------- setup checklist */
+
+/* This product can be completely built, loaded with 9,222 real addresses, and
+ * still have sent nothing - which is exactly the state it was found in. Every
+ * screen reported healthy, because every screen answered a narrower question
+ * than "what is left to do before the first message goes out?".
+ *
+ * Nothing here is new capability. It reads the same endpoints the rest of the
+ * page already reads and puts the answer in one ordered list, where the order
+ * is the real dependency order enforced by the backend.
+ */
+
+const icon = (name, size = 15) => {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', size);
+  svg.setAttribute('height', size);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${name}`);
+  svg.append(use);
+  return svg;
+};
+
+async function setupSteps(dashboard) {
+  const [sources, templates, campaigns] = await Promise.all([
+    api('/sources'), api('/templates'), api('/campaigns'),
+  ]);
+
+  const extracted = sources.sources.reduce((sum, s) => sum + (s.available || 0), 0);
+  const unapproved = templates.templates.filter((t) => !t.approval.usable);
+  const triage = dashboard.progress.awaiting_triage;
+  const drafts = campaigns.campaigns.filter((c) => c.state === 'draft');
+  const live = campaigns.campaigns.filter((c) => c.state !== 'draft');
+  const health = dashboard.health;
+
+  return [
+    {
+      done: extracted > 0,
+      title: extracted > 0
+        ? `${extracted.toLocaleString()} addresses loaded from ${sources.sources.length} files`
+        : 'Read the source files',
+      why: 'Extraction reads every file in your inputs folder and collects the addresses.',
+      go: 'Settings', view: 'settings',
+    },
+    {
+      done: !health.problems.length,
+      title: health.problems.length
+        ? health.problems[0]
+        : 'Gmail credentials and CV are ready',
+      why: 'A live campaign cannot be approved until Gmail accepts the App Password and the CV is readable.',
+      go: 'Fix in Settings', view: 'settings',
+    },
+    {
+      // Not a blocker, so it never reports as incomplete once you have made a
+      // dent in it. Reporting 3,245 unread rows as a failure forever would train
+      // you to ignore the whole list.
+      done: triage < 500,
+      optional: true,
+      title: triage
+        ? `${triage.toLocaleString()} addresses need a decision`
+        : 'Triage is clear',
+      why: 'Suspect addresses are excluded from campaigns by default. Resolving them is how the list grows.',
+      go: 'Triage', view: 'suspects',
+    },
+    {
+      done: unapproved.length === 0,
+      title: unapproved.length
+        ? `${unapproved.length} of ${templates.templates.length} messages still need your approval`
+        : 'Every message has been read and approved',
+      why: 'Each template, follow-ups included, is mailed to you first. Nothing goes to a stranger unread.',
+      go: 'Message', view: 'templates',
+    },
+    {
+      done: campaigns.campaigns.length > 0,
+      title: campaigns.campaigns.length
+        ? `${campaigns.campaigns.length} campaign${campaigns.campaigns.length > 1 ? 's' : ''} created`
+        : 'Create your first campaign',
+      why: 'A campaign is a chosen slice of the list plus a schedule. Start with a dry run.',
+      go: 'Campaigns', view: 'campaign',
+    },
+    {
+      done: live.length > 0,
+      title: live.length ? 'A campaign has been approved' : 'Approve a campaign to start sending',
+      why: 'Nothing is ever sent until you approve a list of exactly who gets mailed.',
+      go: drafts.length ? 'Review the draft' : 'Campaigns', view: 'campaign',
+    },
+  ];
+}
+
+async function renderSetup(dashboard) {
+  const steps = await setupSteps(dashboard);
+  const required = steps.filter((s) => !s.optional);
+  const doneCount = required.filter((s) => s.done).length;
+
+  // Retired once the thing it exists to produce has happened. A permanent
+  // checklist on a working product is nagging, not guidance.
+  const finished = doneCount === required.length;
+  $('setup-panel').hidden = finished;
+  if (finished) return;
+
+  $('setup-progress').textContent = `${doneCount} of ${required.length} done`;
+
+  // The first unfinished required step is "now" - the one thing to do next.
+  const nowIndex = steps.findIndex((s) => !s.done && !s.optional);
+
+  $('setup-check').replaceChildren(...steps.map((step, index) => {
+    const isNow = index === nowIndex;
+    const node = el('button', {
+      className: `check-item${step.done ? ' done' : ''}${isNow ? ' now' : ''}`,
+      type: 'button',
+    },
+      el('span', { className: 'check-mark' }, icon('i-check', 10)),
+      el('span', {},
+        el('div', { className: 'check-title' }, step.title),
+        el('div', { className: 'check-why' }, step.why)),
+      step.done ? '' : el('span', { className: 'check-go' }, step.go));
+    node.onclick = () => show(step.view);
+    return node;
+  }));
+}
+
 /* -------------------------------------------------------------- dashboard */
 
+let dashboardPainted = false;
+
 async function loadDashboard() {
+  // Only on the very first paint. The dashboard refreshes itself every 15
+  // seconds, and replacing live numbers with shimmer on every tick would make a
+  // working screen look permanently unresolved.
+  if (!dashboardPainted) {
+    showSkeletons('dash-replies', 'dash-bounces', 'dash-progress', 'chart-daily');
+  }
   const data = await api('/dashboard');
+  dashboardPainted = true;
   const { today, progress, replies, bounces, health, followups } = data;
 
   // --- outcomes -----------------------------------------------------------
@@ -211,11 +408,41 @@ async function loadDashboard() {
     health.worker_error ? el('div', { className: 'bad note' }, health.worker_error) : '',
   );
 
-  $('event-log').replaceChildren(...data.events.map((e) =>
-    el('div', { className: e.level === 'critical' ? 'bad' : e.level === 'high' ? 'warn' : '' },
-       `${(e.ts || '').replace('T', ' ').slice(0, 19)}  ${e.message}`)));
+  $('event-log').replaceChildren(...(data.events.length
+    ? data.events.map((e) =>
+        el('div', { className: e.level === 'critical' ? 'bad' : e.level === 'high' ? 'warn' : '' },
+           `${(e.ts || '').replace('T', ' ').slice(0, 19)}  ${e.message}`))
+    : [emptyState('i-file', 'Nothing has happened yet',
+        'Events appear here as extraction runs and campaigns send.')]));
 
+  // Not awaited: the checklist makes three extra calls and the dashboard above
+  // is already useful without it.
+  guard(renderSetup)(data);
+  updateNavCounts(data);
   connectStream();
+}
+
+/* Counts in the sidebar, so work that needs attention is visible from any
+   screen. Only non-zero counts render - a row of zeroes is noise. */
+function updateNavCounts(data) {
+  const set = (id, value, attention = false) => {
+    const node = $(id);
+    if (!node) return;
+    node.hidden = !value;
+    node.textContent = value > 999 ? `${Math.round(value / 1000)}k` : String(value);
+    node.classList.toggle('attn', attention);
+  };
+  set('nav-triage', data.progress.awaiting_triage, data.progress.awaiting_triage > 0);
+  set('nav-blocklist', data.progress.blocked);
+  set('nav-recipients', data.progress.remaining);
+}
+
+function emptyState(iconName, title, body, action) {
+  return el('div', { className: 'empty' },
+    icon(iconName, 26),
+    el('h3', {}, title),
+    el('p', {}, body),
+    action || '');
 }
 
 const pct = (rate) => `${((rate || 0) * 100).toFixed(1)}%`;
@@ -400,6 +627,131 @@ onClick('dash-scan', async () => {
   await loadDashboard();
 });
 
+/* ------------------------------------------------------------ command palette */
+
+/* Eight destinations and roughly forty actions. Pointing at all of them works,
+ * but this is a console someone operates daily for weeks, and the fastest route
+ * to "pause the campaign" should not be three clicks through a sidebar.
+ *
+ * Every entry here maps to a control that already exists on a screen; the
+ * palette clicks it rather than duplicating its logic, so a command can never
+ * drift away from the button it stands for.
+ */
+
+const COMMANDS = [
+  ...Object.entries(VIEWS).map(([view, meta]) => ({
+    label: `Go to ${meta.title}`, hint: meta.sub, icon: meta.icon, run: () => show(view),
+  })),
+  { label: 'Scan inbox for replies', where: 'Dashboard', icon: 'i-inbox',
+    run: () => goto('dashboard', () => $('dash-scan').click()) },
+  { label: 'Re-scan source files', where: 'Settings', icon: 'i-refresh',
+    run: () => goto('settings', () => $('set-extract').click()) },
+  { label: 'Verify Gmail login', where: 'Settings', icon: 'i-shield',
+    run: () => goto('settings', () => $('set-smtp').click()) },
+  { label: 'Send a test alert', where: 'Settings', icon: 'i-mail',
+    run: () => goto('settings', () => $('set-notify').click()) },
+  { label: 'Export everything contacted as CSV', where: 'Settings', icon: 'i-download',
+    run: () => { window.location.href = '/api/export.csv'; } },
+  { label: 'Send the current message to myself', where: 'Message', icon: 'i-mail',
+    run: () => goto('templates', () => $('t-test').click()) },
+  { label: 'Approve the current message', where: 'Message', icon: 'i-check',
+    run: () => goto('templates', () => $('t-approve').click()) },
+  { label: 'Check campaign readiness', where: 'Campaigns', icon: 'i-check',
+    run: () => goto('campaign', () => $('a-check').click()) },
+  { label: 'Build the send list', where: 'Campaigns', icon: 'i-send',
+    run: () => goto('campaign', () => $('c-build-queue').click()) },
+  { label: 'Generate a preview', where: 'Campaigns', icon: 'i-file',
+    run: () => goto('campaign', () => $('c-preview').click()) },
+  { label: 'Show the send list', where: 'Campaigns', icon: 'i-file',
+    run: () => goto('campaign', () => $('q-show').click()) },
+  { label: 'Pause the campaign', where: 'Campaigns', icon: 'i-stop',
+    run: () => goto('campaign', () => $('c-pause').click()) },
+  { label: 'Resume the campaign', where: 'Campaigns', icon: 'i-play',
+    run: () => goto('campaign', () => $('c-resume').click()) },
+  { label: 'Stop everything now', where: 'Emergency', icon: 'i-stop',
+    run: () => $('kill').click() },
+];
+
+let paletteMatches = [];
+let paletteIndex = 0;
+
+function openPalette() {
+  $('palette').hidden = false;
+  $('palette-input').value = '';
+  $('palette-input').focus();
+  filterPalette('');
+}
+
+function closePalette() {
+  $('palette').hidden = true;
+  $('palette-input').blur();
+}
+
+function filterPalette(query) {
+  const q = query.trim().toLowerCase();
+  paletteMatches = q
+    ? COMMANDS.filter((c) => `${c.label} ${c.where || ''} ${c.hint || ''}`.toLowerCase().includes(q))
+    : COMMANDS;
+  paletteIndex = 0;
+  renderPalette();
+}
+
+function renderPalette() {
+  const list = $('palette-list');
+  if (!paletteMatches.length) {
+    list.replaceChildren(el('div', { className: 'palette-empty' }, 'No matching command.'));
+    return;
+  }
+  list.replaceChildren(...paletteMatches.map((command, index) => {
+    const node = el('button', {
+      className: 'palette-item', type: 'button', role: 'option',
+    },
+      icon(command.icon || 'i-arrow'),
+      el('span', {}, command.label),
+      command.where || command.hint
+        ? el('span', { className: 'where' }, command.where || command.hint)
+        : '');
+    node.setAttribute('aria-selected', String(index === paletteIndex));
+    node.onclick = () => { closePalette(); guard(command.run)(); };
+    return node;
+  }));
+  list.children[paletteIndex]?.scrollIntoView({ block: 'nearest' });
+}
+
+$('palette-input').oninput = (event) => filterPalette(event.target.value);
+
+$('palette-input').onkeydown = (event) => {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    paletteIndex = (paletteIndex + step + paletteMatches.length) % paletteMatches.length;
+    renderPalette();
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    const command = paletteMatches[paletteIndex];
+    if (command) { closePalette(); guard(command.run)(); }
+  } else if (event.key === 'Escape') {
+    closePalette();
+  }
+};
+
+$('palette').onclick = (event) => { if (event.target === $('palette')) closePalette(); };
+onClick('palette-open', openPalette);
+
+document.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    $('palette').hidden ? openPalette() : closePalette();
+    return;
+  }
+  if (event.key === 'Escape') {
+    if (!$('palette').hidden) return closePalette();
+    // Escape also closes the recipient drawer, which previously had no keyboard
+    // exit at all.
+    $('drawer')?.remove();
+  }
+});
+
 function connectStream() {
   if (state.stream) return;
   // Campaign 0 means "every campaign".  The server used to compare this against
@@ -409,7 +761,10 @@ function connectStream() {
   const log = $('live-log');
   const append = (text, cls = '') => {
     if (log.firstChild?.classList?.contains('note')) log.replaceChildren();
-    log.prepend(el('div', { className: cls }, `${new Date().toLocaleTimeString()}  ${text}`));
+    // `fresh` tints the line once and fades out. In a log where every row looks
+    // identical, it is the only thing that says which one just arrived.
+    log.prepend(el('div', { className: `${cls} fresh`.trim() },
+      `${new Date().toLocaleTimeString()}  ${text}`));
     while (log.childElementCount > 200) log.lastChild.remove();
   };
   ['sent', 'failed', 'skipped', 'retry', 'preview', 'followup', 'campaign.finished']
@@ -1111,6 +1466,44 @@ async function loadSettings() {
        `Alerts: ${health.notifications.active || 'none'} · timezone ${health.timezone}`),
   );
   $('set-suppression').value = suppression.content;
+  await loadSourceTable();
+}
+
+/* What extraction actually read. GET /sources has always carried this - the
+   per-file counts, the errors, the SHA-256 duplicate detection - and the only
+   place it surfaced was one line of text inside a dropdown. A file that failed
+   to parse was invisible. */
+async function loadSourceTable() {
+  const data = await api('/sources');
+  const node = $('set-sources');
+  if (!node) return;
+  if (!data.sources.length) {
+    node.replaceChildren(emptyState('i-file', 'No files read yet',
+      'Put your files in the inputs folder, then press Re-scan source files.'));
+    return;
+  }
+  // A file that could not be parsed produces no rows, so it has no entry in
+  // `sources` and used to be invisible. Listed first, because an unread file is
+  // the most actionable thing on this screen.
+  const unreadable = (data.unreadable || []).map((u) => el('tr', {},
+    el('td', { className: 'mono' }, u.filename),
+    el('td', {}, el('span', { className: 'tag suspect' }, 'unread')),
+    el('td', { className: 'note' }, '-'),
+    el('td', { className: 'note' }, '-'),
+    el('td', { className: 'bad note' }, u.error)));
+
+  node.replaceChildren(el('table', {},
+    el('thead', {}, el('tr', {},
+      el('th', {}, 'File'), el('th', {}, 'Kind'), el('th', {}, 'Available'),
+      el('th', {}, 'Suspect'), el('th', {}, 'Note'))),
+    el('tbody', {}, ...unreadable, ...data.sources.map((s) => el('tr', {},
+      el('td', { className: 'mono' }, s.filename),
+      el('td', {}, el('span', { className: 'tag' }, s.kind || '?')),
+      el('td', {}, (s.available ?? 0).toLocaleString()),
+      el('td', { className: s.suspect ? 'warn' : 'note' }, (s.suspect ?? 0).toLocaleString()),
+      el('td', { className: 'note' },
+        s.error ? el('span', { className: 'bad' }, s.error)
+          : s.duplicate_of ? `identical to ${s.duplicate_of}` : ''))))));
 }
 
 onClick('set-smtp', async () => {
@@ -1130,8 +1523,43 @@ onClick('set-notify', async () => {
 
 onClick('set-extract', async () => {
   await api('/sources/extract', { method: 'POST' });
-  toast('Extraction started — this takes about a minute', 'warn', 8000);
+  toast('Reading the source files.', 'warn', 4000);
+  await watchExtraction();
 });
+
+/* Poll until it finishes. The button used to be fire-and-forget with a toast
+   guessing at the duration: no way to tell running from finished from crashed,
+   and a file that failed to parse never surfaced anywhere. */
+async function watchExtraction() {
+  const button = $('set-extract');
+  // innerHTML, not textContent: the button contains an icon, and swapping the
+  // text alone would delete it and never bring it back.
+  const label = button.innerHTML;
+  button.disabled = true;
+  button.textContent = 'Reading files...';
+  try {
+    for (let tick = 0; tick < 300; tick += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const status = await api('/sources/status');
+      if (status.running) continue;
+      if (status.error) {
+        toast(`Extraction failed: ${status.error}`, 'bad', 20000);
+      } else {
+        const s = status.stats || {};
+        toast(`Read ${s.sources ?? 0} files. ${(s.unique_sendable ?? 0).toLocaleString()} `
+              + `usable addresses, ${s.suspect ?? 0} need triage.`, 'ok', 12000);
+      }
+      const bad = Object.keys(status.errors || {}).length;
+      if (bad) toast(`${bad} file(s) could not be read. See Source files below.`, 'warn', 15000);
+      await loadSettings();
+      return;
+    }
+    toast('Extraction is taking unusually long. Check the container log.', 'warn', 15000);
+  } finally {
+    button.disabled = false;
+    button.innerHTML = label;
+  }
+}
 
 onClick('set-save-suppression', async () => {
   const result = await api('/suppression', {
@@ -1142,19 +1570,61 @@ onClick('set-save-suppression', async () => {
 
 /* ------------------------------------------------------------------- boot */
 
+/* The header indicator reports the sender, not the web server. "healthy" while
+   the worker is stopped was true and useless: the page was up, the thing that
+   sends email was not. */
+function setHealth(cls, label, title) {
+  const node = $('health');
+  node.className = `livedot ${cls}`;
+  node.title = title;
+  node.replaceChildren(el('i', {}), el('span', {}, label));
+}
+
 async function pollHealth() {
   try {
     const health = await api('/health');
-    const ok = health.status === 'ok';
-    $('health').textContent = ok ? 'healthy' : 'degraded';
-    $('health').className = ok ? 'ok note' : 'bad note';
+    const worker = health.worker.running;
+    const ready = health.send_readiness.ready;
+    if (!worker) {
+      setHealth('down', 'worker stopped', 'The send worker is not running.');
+    } else if (!health.database.ok) {
+      setHealth('down', 'database', health.database.error || 'Database unreachable.');
+    } else if (!ready) {
+      setHealth('', 'not ready', health.send_readiness.problems.join('; '));
+    } else {
+      setHealth('up', 'sending', 'Worker running, credentials verified.');
+    }
   } catch {
-    $('health').textContent = 'unreachable';
-    $('health').className = 'bad note';
+    setHealth('down', 'unreachable', 'The API did not respond.');
   }
 }
 
-pollHealth();
-setInterval(pollHealth, 20000);
-setInterval(() => { if (state.view === 'dashboard') loadDashboard(); }, 15000);
-show('dashboard');
+/* Polling pauses while the tab is hidden. This runs for weeks in a background
+   tab; four requests a minute for nobody is waste, and it made the container
+   log unreadable. */
+let pollTimer = null;
+function startPolling() {
+  stopPolling();
+  pollHealth();
+  pollTimer = setInterval(() => {
+    pollHealth();
+    if (state.view === 'dashboard') guard(loadDashboard)();
+  }, 15000);
+}
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
+document.addEventListener('visibilitychange', () => {
+  document.hidden ? stopPolling() : startPolling();
+});
+
+startPolling();
+
+// A refresh returns to the view you were on, and a link can point at one.
+const initial = location.hash.slice(1);
+show(VIEWS[initial] ? initial : 'dashboard');
+window.addEventListener('hashchange', () => {
+  const view = location.hash.slice(1);
+  if (VIEWS[view] && view !== state.view) show(view);
+});

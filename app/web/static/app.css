@@ -1,27 +1,156 @@
+/* Startup Mailer - operator console.
+ *
+ * Design read: a single-operator console for a slow, high-stakes background
+ * process. The job it has to support is judgement, not browsing: 9,222 real
+ * companies, one personal Gmail account that gets suspended if this goes wrong,
+ * and a campaign that runs for weeks. So the surface is an instrument panel,
+ * not a marketing page.
+ *
+ * Dials (design-taste-frontend):
+ *   DESIGN_VARIANCE 4  - legibility of data beats compositional novelty, but the
+ *                        dashboard needs one clear focal point rather than a
+ *                        grid of equal cards, so not 1.
+ *   MOTION_INTENSITY 3 - motion only where it reports a state change. This runs
+ *                        for weeks; anything decorative becomes an irritant by
+ *                        day three.
+ *   VISUAL_DENSITY 7   - tables of thousands of rows. Hairlines, tabular
+ *                        numerals, tight rhythm. Cockpit, not gallery.
+ *
+ * Shape rule (one system, followed everywhere):
+ *   3px  hairline chips and tags
+ *   6px  controls - inputs, buttons, selects
+ *   10px surfaces - panels, wells, overlays
+ *   999px pills and bars only
+ *
+ * Elevation rule: in dark mode depth comes from surface steps and 1px borders,
+ * never drop shadows. Shadows appear only on things that float above the page
+ * (command palette, drawer, toasts), because there the shadow is the signal
+ * that the layer is temporary.
+ */
+
+/* ============================================================== tokens */
+
 :root {
-  color-scheme: light dark;
-  --bg: #0f1115;
-  --panel: #171a21;
-  --panel-2: #1e222b;
-  --line: #2a2f3a;
-  --text: #e6e8ec;
-  --muted: #9aa3b2;
-  --accent: #4c8dff;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --bad: #f85149;
-  --radius: 8px;
+  color-scheme: dark light;
+
+  /* Neutral ramp. Off-black, never #000: pure black kills the surface steps
+     that carry hierarchy here. */
+  --bg: #0b0d11;
+  --surface: #12151b;
+  --surface-2: #181c24;
+  --surface-3: #1f242e;
+  --line: #262c37;
+  --line-strong: #333b48;
+
+  --text: #e7eaef;              /* 15.2:1 on --surface */
+  --text-2: #a8b1c0;            /*  8.5:1 */
+  /* 4.9:1. It was #6f7889 (4.1:1), which fails AA at the 12.5px this carries -
+     and it carries the note text, the checklist reasons and every axis label,
+     so the failure was on most of the words in the product. */
+  --text-3: #7b8496;
+
+  /* Two accents, because one cannot do both jobs accessibly. --accent is read
+     *as* text and as marks against a dark surface, so it has to be light
+     (5.7:1). --accent-solid is a fill that carries white text on top of it, so
+     it has to be dark (4.7:1 with white). Using the light one as a button fill
+     put white on it at 3.2:1, which is the primary CTA failing AA. */
+  --accent: #5b8def;
+  --accent-solid: #3f6fd6;
+  --accent-weak: #1b2740;
+  --accent-text: #ffffff;
+
+  --ok: #3fb27f;
+  --ok-weak: #12291f;
+  --warn: #d8a13a;
+  --warn-weak: #2a2113;
+  --bad: #e5544b;
+  --bad-solid: #cf4239;         /* same reason: white on --bad is 3.7:1 */
+  --bad-weak: #2d1817;
+
+  --r-chip: 3px;
+  --r-control: 6px;
+  --r-surface: 10px;
+
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+
+  /* Type scale, 1.2 ratio from a 15px base. Named by role, not by size, so a
+     heading cannot drift into being "the big one that looked right". */
+  --t-micro: 11px;
+  --t-small: 12.5px;
+  --t-body: 14px;
+  --t-lead: 16px;
+  --t-title: 19px;
+  --t-display: 30px;
+  --t-hero: 40px;
+
+  /* One spacing rhythm. */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+
+  --sidebar: 216px;
+  --header: 56px;
+
+  /* Motion. Two curves only: `exit` for things leaving or settling, `enter` for
+     things arriving. A third curve is how a UI starts to feel arbitrary. */
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --fast: 120ms;
+  --base: 180ms;
+  --slow: 260ms;
+
+  /* Occlusion, not glow. A 1px border paired with a 48px diffuse shadow is a
+     recurring generated-UI signature, and it says two contradictory things
+     about the same edge. The border defines the edge; the shadow only says the
+     layer is above the page, so it is short and dark rather than wide and soft. */
+  --shadow-float: 0 6px 12px rgb(0 0 0 / 0.5), 0 1px 2px rgb(0 0 0 / 0.45);
 }
 
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --panel-2: #f0f2f5;
-    --line: #d9dde4;
-    --text: #1a1d23;
-    --muted: #5b6472;
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #f7f8fa;
+    --surface-3: #eef0f4;
+    --line: #dfe3ea;
+    --line-strong: #c6ccd8;
+
+    --text: #12151b;
+    --text-2: #525b6b;
+    --text-3: #5f6874;          /* 5.7:1 on white; was #7d8697 at 3.7:1 */
+
+    /* 5.6:1 on white and 4.8:1 on --accent-weak. At #2f6fe0 it cleared white
+       but only reached 4.1:1 on its own weak ground, which is where it is
+       actually read: the selected palette row and the "tested" pill. */
+    --accent: #2a63cc;
+    --accent-solid: #2a63cc;    /* dark enough to carry white at 5.6:1 */
+    --accent-weak: #e7effc;
+    --ok: #17784f;
+    --ok-weak: #e4f4ec;
+    --warn: #8a6112;
+    --warn-weak: #fbf1dc;
+    --bad: #c0362d;
+    --bad-solid: #c0362d;
+    --bad-weak: #fbeae9;
+
+    --shadow-float: 0 6px 12px rgb(15 20 30 / 0.16), 0 1px 2px rgb(15 20 30 / 0.12);
+  }
+}
+
+/* Motion is a reporting device here, so under reduced-motion it collapses to
+   instant rather than being softened. Nothing in this UI depends on animation
+   to be understood. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -31,255 +160,845 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font: var(--t-body)/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
 }
 
-header {
+/* Numbers are read in columns and compared. Proportional digits make that
+   impossible, so every numeral in the product is tabular. */
+.n, .big, td, th, .mono, input[type="number"], .stat, .kv span:last-child {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-control);
+}
+:focus:not(:focus-visible) { outline: none; }
+
+/* ============================================================== app shell */
+
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar) 1fr;
+  grid-template-rows: var(--header) 1fr;
+  grid-template-areas: "brand top" "side main";
+  min-height: 100dvh;
+}
+
+.brand {
+  grid-area: brand;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 12px 20px;
-  background: var(--panel);
+  gap: var(--s2);
+  padding: 0 var(--s4);
   border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.brand-mark {
+  width: 22px; height: 22px;
+  border-radius: var(--r-chip);
+  background: var(--accent);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.brand-mark svg { width: 13px; height: 13px; display: block; }
+
+.brand h1 {
+  font-size: var(--t-body);
+  font-weight: 600;
+  margin: 0;
+  letter-spacing: -0.011em;
+  white-space: nowrap;
+}
+
+/* --- top bar --- */
+
+.topbar {
+  grid-area: top;
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
   position: sticky;
   top: 0;
-  z-index: 10;
-  flex-wrap: wrap;
+  z-index: 20;
 }
 
-header h1 { font-size: 16px; margin: 0; letter-spacing: -0.01em; }
-
-nav { display: flex; gap: 4px; flex-wrap: wrap; }
-
-nav button {
-  background: transparent;
-  border: 1px solid transparent;
-  color: var(--muted);
-  padding: 6px 12px;
-  border-radius: var(--radius);
-  cursor: pointer;
-  font-size: 14px;
+.crumb {
+  font-size: var(--t-body);
+  font-weight: 600;
+  letter-spacing: -0.008em;
 }
-nav button:hover { color: var(--text); background: var(--panel-2); }
-nav button.active { color: var(--text); background: var(--panel-2); border-color: var(--line); }
+.crumb-sub { color: var(--text-3); font-size: var(--t-small); font-weight: 400; }
 
 .spacer { flex: 1; }
 
-main { padding: 20px; max-width: 1400px; margin: 0 auto; }
-section { display: none; }
-section.active { display: block; }
-
-.panel {
-  background: var(--panel);
+/* Worker state. The dot is semantic - it reports whether the sender is alive -
+   which is the one case the anti-decoration rule allows. */
+.livedot {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  font-size: var(--t-small);
+  color: var(--text-2);
+  padding: 4px 10px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 16px;
-  margin-bottom: 16px;
-}
-
-.panel h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase;
-  letter-spacing: 0.06em; color: var(--muted); }
-
-.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
-
-.stat { background: var(--panel-2); border-radius: var(--radius); padding: 12px 14px; }
-.stat .n { font-size: 26px; font-weight: 600; line-height: 1.1; }
-.stat .k { color: var(--muted); font-size: 12px; text-transform: uppercase;
-  letter-spacing: 0.05em; margin-top: 4px; }
-
-label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
-
-input, select, textarea, button {
-  font: inherit;
-  color: var(--text);
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 7px 10px;
-}
-input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-textarea { width: 100%; font-family: var(--mono); font-size: 13px; }
-
-button { cursor: pointer; }
-button:hover:not(:disabled) { border-color: var(--accent); }
-button:disabled { opacity: 0.45; cursor: not-allowed; }
-
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
-button.ghost { background: transparent; }
-
-.row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
-.row > div { min-width: 130px; }
-
-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); }
-th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase;
-  letter-spacing: 0.05em; position: sticky; top: 0; background: var(--panel); }
-tbody tr:hover { background: var(--panel-2); }
-tr.unselectable { opacity: 0.42; }
-td.mono, .mono { font-family: var(--mono); font-size: 13px; }
-
-.scroll { max-height: 60vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
-.wide-scroll { overflow-x: auto; }
-
-.tag {
-  display: inline-block; padding: 1px 7px; border-radius: 999px;
-  font-size: 11px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
-}
-.tag.clean { color: var(--ok); border-color: var(--ok); }
-.tag.repaired { color: var(--warn); border-color: var(--warn); }
-.tag.suspect { color: var(--bad); border-color: var(--bad); }
-.tag.sent, .tag.replied { color: var(--ok); border-color: var(--ok); }
-.tag.bounced, .tag.blocked { color: var(--bad); border-color: var(--bad); }
-
-.note { color: var(--muted); font-size: 13px; }
-.warn { color: var(--warn); }
-.bad { color: var(--bad); }
-.ok { color: var(--ok); }
-
-.log { font-family: var(--mono); font-size: 12.5px; max-height: 320px; overflow: auto; }
-.log div { padding: 2px 0; border-bottom: 1px solid var(--line); }
-
-.steps { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
-.steps span {
-  padding: 4px 10px; border-radius: 999px; background: var(--panel-2);
-  border: 1px solid var(--line); font-size: 12.5px; color: var(--muted);
-}
-.steps span.done { color: var(--ok); border-color: var(--ok); }
-
-pre {
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
-  padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 13px;
-  white-space: pre-wrap; word-break: break-word;
-}
-
-/* Dashboard: three panels across on a wide screen, stacked when narrow. */
-.dash-row {
-  display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-}
-.dash-row > .panel { margin-bottom: 0; }
-.dash-row + .panel, .dash-row + .dash-row { margin-top: 16px; }
-
-.big { font-size: 34px; font-weight: 600; line-height: 1.05; letter-spacing: -0.02em; }
-.mini { margin-top: 10px; font-size: 13px; }
-.mini > div { padding: 2px 0; }
-
-.bar {
-  height: 8px;
   border-radius: 999px;
-  background: var(--panel-2);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+.livedot i {
+  width: 6px; height: 6px;
+  border-radius: 999px;
+  background: var(--text-3);
+  flex: none;
+}
+.livedot.up i { background: var(--ok); }
+.livedot.down i { background: var(--bad); }
+
+/* Breathes only while the worker is genuinely running: the animation *is* the
+   status. When it stops, the page stops. */
+@media (prefers-reduced-motion: no-preference) {
+  .livedot.up i { animation: pulse 2.4s var(--ease) infinite; }
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.kbd {
+  font: 500 var(--t-micro)/1 var(--mono);
+  color: var(--text-3);
   border: 1px solid var(--line);
-  overflow: hidden;
-  margin: 10px 0;
+  border-bottom-width: 2px;
+  border-radius: var(--r-chip);
+  padding: 4px 5px;
+  background: var(--surface-2);
 }
-.bar > span { display: block; height: 100%; background: var(--accent); }
 
-.kv { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 14px; }
+/* --- sidebar --- */
 
-h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
-     color: var(--muted); margin: 16px 0 6px; }
-
-#drawer {
-  position: fixed;
-  top: 0; right: 0; bottom: 0;
-  width: min(460px, 100%);
+.side {
+  grid-area: side;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  padding: var(--s4) var(--s2) var(--s5);
   overflow-y: auto;
-  background: var(--panel);
-  border-left: 1px solid var(--line);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.3);
-  padding: 20px;
-  z-index: 50;
+  position: sticky;
+  top: var(--header);
+  height: calc(100dvh - var(--header));
 }
-#drawer ul { padding-left: 18px; margin: 4px 0; }
 
-#toast {
-  position: fixed; right: 18px; bottom: 18px; z-index: 100;
-  display: flex; flex-direction: column; gap: 8px; max-width: 420px;
+.side-group + .side-group { margin-top: var(--s5); }
+
+.side-group > h2 {
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin: 0 0 var(--s2);
+  padding: 0 var(--s3);
 }
-#toast div {
-  background: var(--panel); border: 1px solid var(--line); border-left-width: 3px;
-  border-radius: var(--radius); padding: 10px 14px; font-size: 14px;
-  box-shadow: 0 6px 24px rgba(0,0,0,0.28);
-}
-#toast div.ok { border-left-color: var(--ok); }
-#toast div.bad { border-left-color: var(--bad); }
-#toast div.warn { border-left-color: var(--warn); }
 
-/* ------------------------------------------------------------------ charts */
-/* Hand-drawn SVG, no library. Colours are theme variables so the charts follow
-   light and dark mode instead of pinning one of them. */
-
-.chart {
-  width: 100%;
-  height: auto;
-  display: block;
-  margin-top: 6px;
-  overflow: visible;
-}
-.chart-thin { max-height: 34px; }
-
-.c-grid { stroke: var(--line); stroke-width: 1; }
-.c-label { fill: var(--muted); font-size: 10px; font-family: var(--mono); }
-
-/* One definition per status, shared by both charts, so a status is the same
-   colour wherever it appears. Sent-but-unanswered is deliberately quiet:
-   replies are the outcome worth looking at, and a chart where every bar shouts
-   hides that. */
-.c-status { stroke: var(--panel); stroke-width: 1; }
-.c-new { fill: var(--panel-2); }
-.c-queued { fill: var(--accent); opacity: 0.45; }
-.c-sent { fill: var(--accent); opacity: 0.55; }
-.c-replied { fill: var(--ok); }
-.c-bounced { fill: var(--bad); opacity: 0.8; }
-.c-blocked { fill: var(--muted); opacity: 0.5; }
-.c-failed { fill: var(--warn); }
-
-.legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 10px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.legend-item { display: inline-flex; align-items: center; gap: 6px; }
-.swatch {
-  width: 10px; height: 10px;
-  border-radius: 2px;
-  display: inline-block;
-  background: var(--panel-2);
-}
-/* The swatches reuse the chart classes, which set `fill` for SVG; give them a
-   background too so they show up as HTML boxes. */
-.swatch.c-sent { background: var(--accent); opacity: 0.6; }
-.swatch.c-replied { background: var(--ok); opacity: 1; }
-.swatch.c-bounced { background: var(--bad); opacity: 0.8; }
-.swatch.c-new { background: var(--panel-2); border: 1px solid var(--line); }
-.swatch.c-queued { background: var(--accent); opacity: 0.45; }
-.swatch.c-blocked { background: var(--muted); opacity: 0.5; }
-.swatch.c-failed { background: var(--warn); }
-
-.vbars > div + div { margin-top: 14px; }
-
-/* --------------------------------------------------- template approval */
-
-.approval {
+.side a {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
+  padding: 7px var(--s3);
+  border-radius: var(--r-control);
+  color: var(--text-2);
+  text-decoration: none;
+  font-size: var(--t-body);
+  cursor: pointer;
+  position: relative;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
+.side a svg { width: 15px; height: 15px; flex: none; opacity: 0.75; }
+.side a:hover { background: var(--surface-2); color: var(--text); }
+.side a.active { background: var(--surface-3); color: var(--text); font-weight: 500; }
+.side a.active svg { opacity: 1; color: var(--accent); }
+
+/* Deliberately not animated. Navigation is clicked dozens of times a day, and
+   animation on a high-frequency action reads as lag rather than polish. The
+   marker appears instantly with the view. */
+.side a.active::before {
+  content: "";
+  position: absolute;
+  left: -8px; top: 50%;
+  translate: 0 -50%;
+  width: 3px; height: 17px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+/* A count that means "you have work here". Zero is never rendered. */
+.side .count {
+  margin-left: auto;
+  font: 500 var(--t-micro)/1 var(--mono);
+  color: var(--text-3);
+  background: var(--surface-3);
+  border-radius: 999px;
+  padding: 3px 6px;
+  font-variant-numeric: tabular-nums;
+}
+.side a.active .count { background: var(--surface); }
+.side .count.attn { color: var(--warn); background: var(--warn-weak); }
+
+.main {
+  grid-area: main;
+  padding: var(--s5);
+  max-width: 1360px;
+  width: 100%;
+  overflow-x: hidden;
+}
+
+section { display: none; }
+section.active { display: block; }
+
+/* Switching view is not animated, on purpose. It happens tens of times a day
+   and the destination is already named in the sidebar and the title bar, so a
+   transition adds latency to a move the user has already understood. This was
+   an entrance fade until the motion pass removed it. */
+
+/* ============================================================== panels */
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-surface);
+  padding: var(--s4) var(--s5) var(--s5);
+  margin-bottom: var(--s4);
+}
+
+.panel > h2 {
+  font-size: var(--t-small);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-2);
+  margin: 0 0 var(--s3);
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.panel > h2 .note { font-weight: 400; margin-left: auto; }
+
+/* Hero panel: one per screen, and only where a single number is the answer to
+   the screen's question. */
+.panel.feature {
+  background: linear-gradient(180deg, var(--surface-2), var(--surface));
+  border-color: var(--line-strong);
+}
+
+.dash-row {
+  display: grid;
+  gap: var(--s4);
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+}
+.dash-row > .panel { margin-bottom: 0; }
+.dash-row + .panel, .dash-row + .dash-row, .panel + .dash-row { margin-top: var(--s4); }
+
+/* Deliberately asymmetric: replies are the outcome, list health and progress
+   are context. Three equal cards would say they matter equally. */
+.dash-lead {
+  display: grid;
+  gap: var(--s4);
+  grid-template-columns: 1.35fr 1fr 1fr;
+}
+.dash-lead > .panel { margin-bottom: 0; }
+@media (max-width: 1080px) { .dash-lead { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 720px) { .dash-lead { grid-template-columns: 1fr; } }
+
+.grid { display: grid; gap: var(--s3); grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+
+.stat {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  padding: var(--s3);
+}
+.stat .n { font-size: 22px; font-weight: 600; line-height: 1.1; letter-spacing: -0.02em; }
+.stat .k {
+  color: var(--text-3);
+  font-size: var(--t-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-top: 3px;
+}
+
+.big {
+  font-size: var(--t-hero);
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.03em;
+}
+.k { color: var(--text-3); font-size: var(--t-small); margin-top: 6px; }
+.mini { margin-top: var(--s3); font-size: var(--t-small); }
+.mini > div { padding: 3px 0; }
+
+/* ============================================================== controls */
+
+label {
+  display: block;
+  font-size: var(--t-small);
+  color: var(--text-2);
+  margin-bottom: 5px;
+  font-weight: 500;
+}
+
+input, select, textarea, button {
+  font: inherit;
+  font-size: var(--t-body);
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  padding: 7px 10px;
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+input::placeholder, textarea::placeholder { color: var(--text-3); }
+input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
+textarea { width: 100%; font-family: var(--mono); font-size: var(--t-small); line-height: 1.6; }
+
+button {
+  cursor: pointer;
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+  /* Named properties, never `all`: `all` would also animate the border-colour
+     swap on :focus-visible, which must be instant to be useful. */
+  transition: transform 140ms var(--ease-out),
+              background var(--fast) var(--ease),
+              border-color var(--fast) var(--ease);
+}
+/* Gated: a touch device fires :hover on tap, so an ungated hover state sticks
+   to whatever was last pressed. */
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--line-strong); }
+}
+/* Physical push. The press is instant and the release eases back, which is what
+   makes it read as a button rather than a delayed effect. */
+button:active:not(:disabled) { transform: scale(0.98); transition-duration: 0ms; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+button.primary {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: var(--accent-text);
+}
+@media (hover: hover) and (pointer: fine) {
+  /* Filled buttons darken on hover rather than brighten. Brightening a fill
+     that already carries white text walks it back toward failing contrast, so
+     the usual `brightness(1.1)` makes the label harder to read exactly when the
+     user is about to click it. */
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    filter: brightness(0.9);
+  }
+  button.danger:hover:not(:disabled) {
+    background: var(--bad-solid);
+    border-color: var(--bad-solid);
+    color: #fff;
+  }
+}
+
+button.danger { background: transparent; border-color: var(--bad); color: var(--bad); }
+
+button.ghost { background: transparent; }
+
+button.icon {
+  padding: 6px;
+  display: inline-grid;
+  place-items: center;
+  line-height: 0;
+}
+button.icon svg { width: 15px; height: 15px; }
+
+.row { display: flex; gap: var(--s3); align-items: flex-end; flex-wrap: wrap; }
+.row > div { min-width: 128px; }
+.row.tight { gap: var(--s2); }
+
+/* Vertical rhythm inside a panel, from the same scale as everything else.
+   These replaced twenty-one inline `margin-top:12px` declarations: a single
+   hardcoded value on almost every block, which is not rhythm, it is the absence
+   of one. Related things sit closer than separated things. */
+.mt-2 { margin-top: var(--s2); }   /* a control under its own label */
+.mt-3 { margin-top: var(--s3); }   /* a row under the text that introduces it */
+.mt-4 { margin-top: var(--s4); }   /* a new group inside the same panel */
+.mt-5 { margin-top: var(--s5); }   /* a distinct concern sharing a panel */
+
+/* ============================================================== tables */
+
+table { width: 100%; border-collapse: collapse; font-size: var(--t-body); }
+
+th {
+  text-align: left;
+  padding: var(--s2) var(--s3);
+  color: var(--text-3);
+  font-weight: 500;
+  font-size: var(--t-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  z-index: 1;
+  white-space: nowrap;
+}
+
+/* Rows carry a bottom hairline only - never top and bottom both. */
+td { padding: 7px var(--s3); border-bottom: 1px solid var(--line); }
+tbody tr { transition: background var(--fast) var(--ease); }
+tbody tr:hover { background: var(--surface-2); }
+tbody tr:last-child td { border-bottom: none; }
+tr.unselectable { opacity: 0.45; }
+td.mono, .mono { font-family: var(--mono); font-size: var(--t-small); }
+
+.scroll {
+  max-height: 62vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--surface);
+}
+.wide-scroll { overflow-x: auto; }
+
+/* ============================================================== status */
+
+.tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: var(--r-chip);
+  font-size: var(--t-micro);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.tag.clean, .tag.sent, .tag.replied, .tag.running { color: var(--ok); border-color: transparent; background: var(--ok-weak); }
+.tag.repaired, .tag.queued, .tag.paused { color: var(--warn); border-color: transparent; background: var(--warn-weak); }
+.tag.suspect, .tag.bounced, .tag.blocked, .tag.failed { color: var(--bad); border-color: transparent; background: var(--bad-weak); }
+
 .pill {
   display: inline-block;
   padding: 2px 9px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: var(--t-micro);
   font-weight: 600;
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
 }
-.pill-approved { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
-.pill-stale { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
-.pill-tested { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
-.pill-untested { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
+.pill-approved { background: var(--ok-weak); color: var(--ok); }
+.pill-stale { background: var(--warn-weak); color: var(--warn); }
+.pill-tested { background: var(--accent-weak); color: var(--accent); }
+.pill-untested { background: var(--bad-weak); color: var(--bad); }
+
+.note { color: var(--text-3); font-size: var(--t-small); }
+.warn { color: var(--warn); }
+.bad { color: var(--bad); }
+.ok { color: var(--ok); }
+
+.kv {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: 5px 0;
+  font-size: var(--t-body);
+  border-bottom: 1px solid var(--line);
+}
+.kv:last-child { border-bottom: none; }
+
+.bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  margin: var(--s3) 0;
+}
+/* No transition. Width is a layout property, and animating it here bought
+   nothing: a campaign moves this bar by roughly 50 addresses out of 6,170 a
+   day, so on any single refresh there is no visible change to animate. */
+.bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.steps { display: flex; gap: var(--s2); margin-bottom: var(--s4); flex-wrap: wrap; }
+.steps span {
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: var(--t-small);
+  color: var(--text-3);
+  transition: color var(--base) var(--ease), background var(--base) var(--ease);
+}
+.steps span.done { color: var(--ok); background: var(--ok-weak); border-color: transparent; }
+
+.log {
+  font-family: var(--mono);
+  font-size: var(--t-small);
+  max-height: 300px;
+  overflow: auto;
+}
+.log div { padding: 3px 0; border-bottom: 1px solid var(--line); }
+.log div:last-child { border-bottom: none; }
+
+/* A newly streamed line tints once and decays. Longer than a UI transition on
+   purpose: this is not a state change to acknowledge, it is a marker that has
+   to survive long enough to be noticed by someone not watching the screen. */
+@media (prefers-reduced-motion: no-preference) {
+  .log div.fresh { animation: fresh 1s var(--ease-out); }
+}
+@keyframes fresh {
+  from { background: var(--accent-weak); }
+  to { background: transparent; }
+}
+
+pre {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  padding: var(--s3);
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: var(--t-small);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+/* ============================================================== checklist */
+
+/* The setup checklist. It exists because the product could be fully built,
+   loaded with 9,222 addresses, and still have sent nothing - with no screen
+   anywhere saying what was left to do. */
+
+.check { display: grid; gap: 2px; }
+
+.check-item {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  align-items: start;
+  gap: var(--s3);
+  padding: var(--s3);
+  border-radius: var(--r-control);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+}
+.check-item:hover:not(:disabled) { background: var(--surface-2); border-color: var(--line); }
+.check-item:disabled { opacity: 1; cursor: default; }
+
+.check-mark {
+  width: 18px; height: 18px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+  flex: none;
+  transition: background var(--base) var(--ease), border-color var(--base) var(--ease);
+}
+.check-mark svg { width: 10px; height: 10px; opacity: 0; transform: scale(0.6); }
+
+.check-item.done .check-mark { background: var(--ok); border-color: var(--ok); }
+.check-item.done .check-mark svg {
+  opacity: 1;
+  transform: none;
+  color: #fff;
+  transition: opacity var(--base) var(--ease-out), transform var(--base) var(--ease-out);
+}
+.check-item.now .check-mark { border-color: var(--accent); border-width: 2px; }
+
+.check-title { font-size: var(--t-body); font-weight: 500; }
+.check-item.done .check-title { color: var(--text-3); font-weight: 400; }
+.check-why { font-size: var(--t-small); color: var(--text-3); margin-top: 2px; }
+.check-go {
+  font-size: var(--t-small);
+  color: var(--accent);
+  font-weight: 500;
+  white-space: nowrap;
+  align-self: center;
+}
+
+/* ============================================================== charts */
+
+.chart { width: 100%; height: auto; display: block; margin-top: var(--s2); overflow: visible; }
+.chart-thin { max-height: 34px; }
+
+.c-grid { stroke: var(--line); stroke-width: 1; }
+.c-label { fill: var(--text-3); font-size: 10px; font-family: var(--mono); }
+
+/* One definition per status, shared by every chart, so a status is the same
+   colour wherever it appears. Sent-but-unanswered is deliberately quiet:
+   replies are the outcome worth looking at. */
+.c-status { stroke: var(--surface); stroke-width: 1; }
+.c-new { fill: var(--surface-3); }
+.c-queued { fill: var(--accent); opacity: 0.4; }
+.c-sent { fill: var(--accent); opacity: 0.55; }
+.c-replied { fill: var(--ok); }
+.c-bounced { fill: var(--bad); opacity: 0.8; }
+.c-blocked { fill: var(--text-3); opacity: 0.5; }
+.c-failed { fill: var(--warn); }
+
+/* Pointing at the chart dims every bar except the one under the cursor. This is
+   the only motion the charts have: they re-render every 15 seconds on the
+   dashboard's own refresh, so an entrance animation would replay for ever, and
+   scaleY on an SVG rect grows from the SVG origin rather than the bar's base
+   anyway - it looked wrong as well as being wrong. */
+@media (hover: hover) and (pointer: fine) {
+  .chart rect { transition: opacity var(--fast) var(--ease); }
+  .chart:hover rect { opacity: 0.5; }
+  .chart rect:hover { opacity: 1; }
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s4);
+  margin-top: var(--s3);
+  font-size: var(--t-small);
+  color: var(--text-3);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; background: var(--surface-3); }
+.swatch.c-sent { background: var(--accent); opacity: 0.6; }
+.swatch.c-replied { background: var(--ok); opacity: 1; }
+.swatch.c-bounced { background: var(--bad); opacity: 0.8; }
+.swatch.c-new { background: var(--surface-3); border: 1px solid var(--line); }
+.swatch.c-queued { background: var(--accent); opacity: 0.4; }
+.swatch.c-blocked { background: var(--text-3); opacity: 0.5; }
+.swatch.c-failed { background: var(--warn); }
+
+.vbars > div + div { margin-top: var(--s4); }
+
+.approval { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+
+/* ============================================================== overlays */
+
+/* Command palette. 46 endpoints and eight destinations behind a sidebar is
+   still a lot of pointing; this is the keyboard route to all of it. */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgb(4 6 10 / 0.55);
+  display: grid;
+  place-items: start center;
+  padding: 12vh var(--s4) var(--s4);
+}
+.overlay[hidden] { display: none; }
+
+/* The palette opens instantly. It is bound to Ctrl+K and will be opened
+   hundreds of times; an entrance animation on a keyboard action is felt as
+   delay every single time, because the user is already typing before it has
+   finished arriving. Raycast opens with no animation for the same reason. */
+
+.palette {
+  width: min(560px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-surface);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+.palette input {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: var(--s4);
+  font-size: var(--t-lead);
+}
+.palette input:focus { outline: none; }
+
+.palette-list { max-height: 46vh; overflow-y: auto; padding: var(--s2); }
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  font-size: var(--t-body);
+}
+.palette-item svg { width: 15px; height: 15px; opacity: 0.7; flex: none; }
+.palette-item .where { margin-left: auto; font-size: var(--t-micro); color: var(--text-3); }
+.palette-item[aria-selected="true"] { background: var(--accent-weak); color: var(--text); }
+.palette-item[aria-selected="true"] svg { color: var(--accent); opacity: 1; }
+.palette-empty { padding: var(--s5); text-align: center; color: var(--text-3); font-size: var(--t-small); }
+
+/* Drawer: the per-recipient history. Slides from the right because that is
+   where it comes back from - it is a detail of the row you clicked. */
+#drawer {
+  position: fixed;
+  top: 0; right: 0; bottom: 0;
+  width: min(480px, 100%);
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+  box-shadow: var(--shadow-float);
+  z-index: 90;
+  overflow-y: auto;
+  padding: var(--s5);
+}
+#drawer[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #drawer { animation: slide-in var(--slow) var(--ease); }
+}
+@keyframes slide-in { from { transform: translateX(100%); } to { transform: none; } }
+
+/* Toasts. Transient feedback, bottom-right, never blocking. */
+#toast {
+  position: fixed;
+  right: var(--s4);
+  bottom: var(--s4);
+  z-index: 110;
+  display: grid;
+  gap: var(--s2);
+  justify-items: end;
+  max-width: min(420px, calc(100vw - 32px));
+}
+/* Severity is carried by the whole surface - border and a tinted ground - not
+   by a thick coloured strip down one edge. The strip is a well-worn generated-UI
+   signature, and it also puts the only colour cue at the extreme left of a
+   message read from a corner of the screen. */
+#toast > div {
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-control);
+  box-shadow: var(--shadow-float);
+  padding: 10px var(--s3);
+  font-size: var(--t-small);
+  color: var(--text);
+}
+#toast > div.ok { border-color: var(--ok); background: var(--ok-weak); }
+#toast > div.warn { border-color: var(--warn); background: var(--warn-weak); }
+#toast > div.bad { border-color: var(--bad); background: var(--bad-weak); }
+/* Enters from below, leaves downward the same way, so the direction says where
+   it went. Never from scale(0): nothing in the world appears out of nothing. */
+@media (prefers-reduced-motion: no-preference) {
+  #toast > div { animation: toast-in var(--base) var(--ease-out); }
+  /* Exit is faster than entry. Arriving is information; leaving is bookkeeping,
+     and slow bookkeeping is just waiting. */
+  #toast > div.leaving { animation: toast-out var(--fast) var(--ease) forwards; }
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes toast-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.97); }
+}
+
+/* ============================================================== skeletons */
+
+/* Shaped like the content that replaces them, so the page does not jump. */
+.skel {
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 37%, var(--surface-2) 63%);
+  background-size: 400% 100%;
+  border-radius: var(--r-chip);
+  height: 12px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .skel { animation: shimmer 1.4s linear infinite; }
+}
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+.skel + .skel { margin-top: var(--s2); }
+.skel.wide { width: 100%; }
+.skel.half { width: 52%; }
+.skel.tall { height: 30px; }
+
+/* ============================================================== empty */
+
+.empty {
+  text-align: center;
+  padding: var(--s6) var(--s4);
+  color: var(--text-3);
+}
+.empty svg { width: 26px; height: 26px; opacity: 0.4; margin-bottom: var(--s3); }
+.empty h3 { font-size: var(--t-body); font-weight: 500; color: var(--text-2); margin: 0 0 4px; }
+.empty p { font-size: var(--t-small); margin: 0 auto; max-width: 42ch; }
+.empty .row { justify-content: center; margin-top: var(--s4); }
+
+/* ============================================================== responsive */
+
+/* The sidebar becomes a horizontal scroller above the content. It stays a
+   single row of real destinations rather than collapsing into a hamburger:
+   on a phone this is checked at a glance, and one tap should reach any view. */
+@media (max-width: 860px) {
+  .app {
+    grid-template-columns: 1fr;
+    grid-template-rows: var(--header) auto 1fr;
+    grid-template-areas: "top" "side" "main";
+  }
+  .brand { display: none; }
+  .topbar { padding: 0 var(--s3); }
+  .side {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: var(--s2) var(--s3);
+    display: flex;
+    gap: var(--s1);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .side::-webkit-scrollbar { display: none; }
+  .side-group { display: contents; }
+  .side-group > h2 { display: none; }
+  .side a { white-space: nowrap; padding: 7px 10px; }
+  .side a.active::before { display: none; }
+  .side a.active { background: var(--accent-weak); color: var(--accent); }
+  .side .count { display: none; }
+  .main { padding: var(--s4) var(--s3) var(--s6); }
+  .panel { padding: var(--s3) var(--s4) var(--s4); }
+  .dash-lead, .dash-row { grid-template-columns: 1fr; }
+  .big { font-size: var(--t-display); }
+  .row > div { min-width: 100%; }
+  .row > button, .row > .row { width: 100%; }
+  #toast { left: var(--s3); right: var(--s3); max-width: none; justify-items: stretch; }
+  .overlay { padding: var(--s4); align-items: start; }
+}
+
+@media (max-width: 520px) {
+  .crumb-sub { display: none; }
+  .livedot span { display: none; }
+  .kbd { display: none; }
+}
+
+/* Print: the send list and the readiness report are the two things worth
+   putting on paper before approving a live campaign. */
+@media print {
+  .side, .topbar, .brand, #toast, .overlay, button { display: none !important; }
+  .app { display: block; }
+  .panel { break-inside: avoid; border-color: #999; }
+  body { background: #fff; color: #000; }
+}
