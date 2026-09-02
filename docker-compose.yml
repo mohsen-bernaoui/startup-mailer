@@ -47,7 +47,11 @@ services:
     volumes:
       # The corpus and the CV are read-only: the container never writes to them.
       - "./Start Up mails:/app/inputs:ro"
-      - "./resume.pdf:/app/data/resume.pdf:ro"
+      # Deliberately NOT under /app/data: a single-file bind mount nested inside
+      # another bind mount is fragile on Docker Desktop, and putting the CV in
+      # the writable data directory made people look for it on the host, where
+      # it has never existed.
+      - "./resume.pdf:/app/resume.pdf:ro"
       - "./emails.json:/app/emails.json:ro"
       - "./emails1.json:/app/emails1.json:ro"
       # Previews, backups and the extraction report land here and survive restarts.
