@@ -30,13 +30,50 @@ First run, in order:
 
 1. **Settings → Re-scan source files.** Reads all 34 files in `Start Up mails/`
    and loads the addresses. Takes about a minute.
-2. **Settings → Send test WhatsApp.** Prove alerts work before anything depends
-   on them.
+2. **Settings → Send test alert.** Proves alerts work before anything depends on
+   them. It names the channels it reached, so you know where to look.
 3. **Settings → Verify Gmail login.** Catches a wrong App Password now rather
    than at 2am.
 4. **Campaign → Create**, tick **dry run**, and walk the four steps. Open the
    `.eml` files it writes to `data/preview/` and check the CV is attached.
 5. Only then create a real campaign.
+
+---
+
+## Configuration
+
+Three things in `.env` are worth understanding before you edit them, because
+each has a form that looks right and is not.
+
+**`DATABASE_URL`.** The part before `://` names the *driver*, not the host:
+
+```ini
+DATABASE_URL=postgresql+psycopg://mailer:password@db:5432/mailer
+#            ^^^^^^^^^^^^^^^^^^^ driver          ^^ host
+```
+
+The host is `db` — the compose service name — because Postgres runs in its own
+container. Writing `localhost` there means the app container itself, which runs
+no database. Both mistakes are refused at boot with a message naming the fix.
+`POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` create that database, so they
+must agree with the URL; a disagreement is reported as a warning.
+
+**`RESUME_PATH`** is a path *inside the container*. Compose bind-mounts your CV
+from the repo root to `/app/resume.pdf`, so there is no such file on the host and
+there never will be. To use a different CV, change the left-hand side of that
+mount in `docker-compose.yml`.
+
+**`INPUT_DIR` and `DATA_DIR`** are filesystem paths and have nothing to do with
+the database. Postgres stores the rows — recipients, campaigns, the send log, the
+blacklist. These two hold what is not rows:
+
+| | |
+|---|---|
+| `INPUT_DIR` | your `Start Up mails/` folder, mounted read-only and never written to |
+| `DATA_DIR` | `.eml` previews, backups, `emails_db.json`, `suppression.txt` |
+
+Compose sets both in its `environment:` block, which overrides `.env` — so
+editing them there has no effect. They matter only when running outside Docker.
 
 ---
 
@@ -63,19 +100,34 @@ first week.
 
 ---
 
-## WhatsApp alerts
+## Alerts
 
-Three backends; pick one with `NOTIFY_BACKEND`.
+`NOTIFY_BACKEND` takes a comma-separated list, so you can run more than one:
 
-**CallMeBot** (default — free, no account). One-time pairing you must do by hand:
+```ini
+NOTIFY_BACKEND=email,callmebot
+```
+
+A channel whose credentials are missing is skipped at startup with a line in the
+log. It never blocks a send, and it never stops the other channels — which is the
+reason for listing two.
+
+**Email** (recommended, and the one to start with). Sends to `REPLY_TO` using the
+Gmail account you already configured. No account, no pairing, no third party: if
+the mailer can send at all, this works. Messages carry an `X-Mailer-Notification`
+header so the inbox scanner ignores them.
+
+**CallMeBot** — free WhatsApp, but a best-effort third party. One-time pairing you
+must do by hand, and nothing here can do it for you:
 
 1. Save **+34 621 331 709** to your phone contacts.
 2. WhatsApp that number exactly: `I allow callmebot to send me messages`
 3. It replies with an API key → `CALLMEBOT_APIKEY`, and your number →
    `WHATSAPP_TO`.
 
+Their bot sometimes never answers. If that happens, leave `CALLMEBOT_APIKEY`
+empty — email carries on regardless — and paste the key in whenever it arrives.
 Rate-limited to roughly one message a minute, so alerts are batched and merged.
-Third-party and best-effort.
 
 **Twilio** — reliable, paid. The sandbox session expires every 72 hours, so a
 long-running deployment needs a paid number.
