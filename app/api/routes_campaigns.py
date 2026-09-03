@@ -49,6 +49,9 @@ def _serialise(session: Any, campaign: Campaign) -> dict[str, Any]:
         "dry_run": campaign.dry_run,
         "ab_test": campaign.ab_test,
         "template_id": campaign.template_id,
+        # The frontend used to re-derive this rule for itself, which is how it
+        # ended up disagreeing with the backend about paused campaigns.
+        "editable": campaign.state in service.EDITABLE_STATES,
         "previewed": campaign.previewed_at is not None,
         "queue_fresh": campaign.queue_built_at is not None,
         "approved_at": campaign.approved_at.isoformat() if campaign.approved_at else None,
@@ -533,6 +536,25 @@ def show_queue(session: SessionDep, campaign_id: int, limit: int = 200) -> dict[
     return {"queue": queue_preview(session, campaign_id, limit=limit)}
 
 
+@router.get("/{campaign_id}/resume-check")
+def resume_check(
+    session: SessionDep, settings: SettingsDep, campaign_id: int
+) -> dict[str, Any]:
+    """What stands between a paused campaign and sending again.
+
+    The same gates approval uses, so the screen can show them *before* you press
+    Resume rather than as a refusal afterwards.
+    """
+    campaign = _get(session, campaign_id)
+    check = service.check_resume(session, campaign, settings)
+    return {
+        "ok": check.ok,
+        "problems": check.problems,
+        "warnings": check.warnings,
+        "total": check.total,
+    }
+
+
 @router.get("/{campaign_id}/approval")
 def approval_check(
     session: SessionDep, settings: SettingsDep, campaign_id: int
@@ -585,15 +607,21 @@ def pause(session: SessionDep, campaign_id: int) -> dict[str, str]:
 
 
 @router.post("/{campaign_id}/resume")
-def resume(session: SessionDep, campaign_id: int) -> dict[str, str]:
+def resume(session: SessionDep, settings: SettingsDep, campaign_id: int) -> dict[str, Any]:
+    """Start a paused campaign again.
+
+    A paused campaign is editable, so resuming is a second approval rather than
+    a state flip: the same gates run, and a refusal comes back as a 409 whose
+    detail lists every reason so the screen can show them at the button.
+    """
     campaign = _get(session, campaign_id)
     try:
-        service.resume(session, campaign)
+        check = service.resume(session, campaign, settings)
     except service.CampaignError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if runtime.worker is not None:
         runtime.worker.wake()
-    return {"state": campaign.state}
+    return {"state": campaign.state, "total": check.total, "warnings": check.warnings}
 
 
 @router.post("/{campaign_id}/stop")

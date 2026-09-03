@@ -197,3 +197,96 @@ class TestTheLoopSurvivesAFailingJob:
         await maintenance.start()
         await maintenance.stop()
         assert maintenance._task is None
+
+
+class TestAPauseReachesYou:
+    """You asked to be told when a campaign pauses. Whether that happens is
+    decided entirely by the level `service.pause` records at, because the bridge
+    only claims `high` and `critical`.
+
+    A campaign that stops *itself* - bounce spike, SMTP auth failure, a template
+    that will not render - passes a reason and lands at `high`. One you paused by
+    hand records `info` and stays quiet, because a message telling you what you
+    just did is the noise that trains you to ignore the channel.
+    """
+
+    def _campaign(self, session):  # type: ignore[no-untyped-def]
+        from app.campaigns import service
+        from app.db.models import CampaignState
+
+        campaign = service.create_campaign(session, "alerting")
+        campaign.state = CampaignState.RUNNING.value
+        session.flush()
+        return campaign
+
+    def test_a_campaign_that_pauses_itself_is_announced(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.campaigns import service
+
+        with app_db.session_scope() as session:
+            service.pause(session, self._campaign(session), "bounce rate 8.2% over 50 sends")
+
+        claimed = maintenance._claim_event_alerts()
+        paused = [c for c in claimed if c[0] == "campaign.paused"]
+        assert paused, "a campaign stopped itself and nothing would tell you"
+        assert paused[0][2] == "high"
+        assert "8.2%" in paused[0][1], "the reason is what makes the alert worth reading"
+
+    def test_pausing_it_yourself_stays_quiet(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.campaigns import service
+
+        with app_db.session_scope() as session:
+            service.pause(session, self._campaign(session))
+
+        claimed = maintenance._claim_event_alerts()
+        assert not [c for c in claimed if c[0] == "campaign.paused"]
+
+    def test_an_alert_is_claimed_exactly_once(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Otherwise a pause would be re-announced every 60 seconds for ever."""
+        from app.campaigns import service
+
+        with app_db.session_scope() as session:
+            service.pause(session, self._campaign(session), "template error")
+
+        first = [c for c in maintenance._claim_event_alerts() if c[0] == "campaign.paused"]
+        second = [c for c in maintenance._claim_event_alerts() if c[0] == "campaign.paused"]
+        assert len(first) == 1
+        assert second == []
+
+
+class TestTheOpenConsoleIsToldToo:
+    """The live stream published sent, failed, skipped, retry, preview and
+    campaign.finished - and no pause at all. So a campaign could stop itself
+    while the console was open in another tab and the screen showed nothing
+    until a reload."""
+
+    def test_pausing_publishes_to_the_live_stream(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        from app.campaigns import service
+        from app.db.models import CampaignState
+        from app.sending import broadcast
+
+        published: list[dict] = []
+        monkeypatch.setattr(
+            broadcast.broadcaster, "publish_threadsafe", published.append
+        )
+
+        with app_db.session_scope() as session:
+            campaign = service.create_campaign(session, "watched")
+            campaign.state = CampaignState.RUNNING.value
+            session.flush()
+            service.pause(session, campaign, "bounce spike")
+
+        assert published, "the open console is never told"
+        assert published[0]["type"] == "campaign.paused"
+        assert published[0]["automatic"] is True
+        assert published[0]["reason"] == "bounce spike"
+
+    def test_publishing_from_a_worker_thread_is_marshalled(self) -> None:
+        """`asyncio.Queue.put_nowait` is not thread-safe, and every caller of
+        `service.pause` is off-loop: the worker runs its tick in a thread, and
+        FastAPI runs sync handlers in a threadpool. Publishing directly from
+        there corrupts the queue instead of failing loudly."""
+        from app.sending.broadcast import Broadcaster
+
+        caster = Broadcaster()
+        # No loop learned yet and nothing subscribed: a no-op, not a crash.
+        caster.publish_threadsafe({"type": "campaign.paused"})

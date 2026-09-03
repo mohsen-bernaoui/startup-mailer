@@ -340,11 +340,20 @@ def campaign_pause(campaign_id: int, reason: str = "") -> None:
 
 @campaign_app.command("resume")
 def campaign_resume(campaign_id: int) -> None:
-    """Resume a paused campaign."""
+    """Resume a paused campaign, re-checking every gate first."""
     _bootstrap()
+    settings = get_settings()
     with session_scope() as session:
-        service.resume(session, service.get_campaign(session, campaign_id))
-    echo(f"Campaign #{campaign_id} resumed")
+        try:
+            check = service.resume(
+                session, service.get_campaign(session, campaign_id), settings
+            )
+        except service.CampaignError as exc:
+            echo(f"Cannot resume campaign #{campaign_id}:")
+            for problem in str(exc).split("; "):
+                echo(f"  x {problem}")
+            raise typer.Exit(code=1) from exc
+    echo(f"Campaign #{campaign_id} resumed - {check.total} still to send")
 
 
 @campaign_app.command("stop")

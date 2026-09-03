@@ -155,12 +155,32 @@ def get_campaign(session: Session, campaign_id: int) -> Campaign:
     return campaign
 
 
+#: States in which a campaign's recipients, message and schedule may be changed.
+#:
+#: ``paused`` belongs here and used to be excluded, which made the answer to "it
+#: is sending in the wrong hours" *stop it and clone it* - abandoning the
+#: campaign that holds the send progress.  A paused campaign is genuinely inert:
+#: the worker's ``_current_campaign`` looks only at ``running`` then ``queued``,
+#: so nothing can go out while it is edited.  ``queued`` is deliberately not
+#: here, because the worker can claim it on any tick.
+EDITABLE_STATES = (CampaignState.DRAFT.value, CampaignState.PAUSED.value)
+
+
 def _assert_editable(campaign: Campaign) -> None:
-    if campaign.state != CampaignState.DRAFT.value:
+    if campaign.state in EDITABLE_STATES:
+        return
+    # Running and queued can both be paused, and pausing is now the way to edit
+    # them - so say that rather than sending you to clone, which loses the send
+    # progress.  Only a campaign that has ended has nothing but cloning left.
+    if campaign.state in (CampaignState.RUNNING.value, CampaignState.QUEUED.value):
         raise CampaignError(
-            f"campaign #{campaign.id} is {campaign.state}; only drafts can be edited. "
-            "Stop it first, or clone it into a new draft."
+            f"campaign #{campaign.id} is {campaign.state}. Pause it first - a paused "
+            "campaign can be edited in full and then resumed."
         )
+    raise CampaignError(
+        f"campaign #{campaign.id} is {campaign.state} and cannot be edited. "
+        "Clone it into a new draft."
+    )
 
 
 def update_campaign(
@@ -446,18 +466,20 @@ def unapproved_templates(
     return problems
 
 
-def check_approval(
-    session: Session, campaign: Campaign, settings: Settings
-) -> ApprovalCheck:
-    """Every gate, evaluated at once so the UI can show a checklist."""
+def _gate_problems(
+    session: Session, campaign: Campaign, settings: Settings, total: int
+) -> tuple[list[str], list[str]]:
+    """Every safety gate except the state check, as ``(problems, warnings)``.
+
+    Shared by ``check_approval`` and ``resume`` so the two can never disagree
+    about what "safe to send" means. Resuming used to check nothing at all,
+    which was harmless only because a paused campaign could not be edited; once
+    it can be, an unapproved message swapped in while paused would go straight
+    out on resume.
+    """
     problems: list[str] = []
     warnings: list[str] = []
 
-    progress = campaign_progress(session, campaign.id)
-    total = progress["pending"]
-
-    if campaign.state != CampaignState.DRAFT.value:
-        problems.append(f"campaign is {campaign.state}, not a draft")
     if total == 0:
         problems.append("no recipients queued - build the queue first")
     if campaign.template_id is None:
@@ -502,12 +524,53 @@ def check_approval(
             f"campaign #{other.id} is currently running; this one will start when that finishes"
         )
 
+    return problems, warnings
+
+
+def check_approval(
+    session: Session, campaign: Campaign, settings: Settings
+) -> ApprovalCheck:
+    """Every gate, evaluated at once so the UI can show a checklist."""
+    progress = campaign_progress(session, campaign.id)
+    total = progress["pending"]
+
+    problems, warnings = _gate_problems(session, campaign, settings, total)
+    if campaign.state != CampaignState.DRAFT.value:
+        problems.insert(0, f"campaign is {campaign.state}, not a draft")
+
     requires = total >= settings.confirm_threshold
     return ApprovalCheck(
         problems=problems,
         warnings=warnings,
         total=total,
         requires_confirmation=requires,
+        confirmation_token=str(total),
+    )
+
+
+def check_resume(
+    session: Session, campaign: Campaign, settings: Settings
+) -> ApprovalCheck:
+    """The same gates, for a paused campaign about to start again.
+
+    A paused campaign is editable, so between pausing and resuming its message,
+    recipients and schedule may all have changed. Resume is therefore a second
+    approval, and it asks exactly the questions the first one did.
+    """
+    progress = campaign_progress(session, campaign.id)
+    total = progress["pending"]
+
+    problems, warnings = _gate_problems(session, campaign, settings, total)
+    if campaign.state != CampaignState.PAUSED.value:
+        problems.insert(0, f"campaign is {campaign.state}, not paused")
+
+    return ApprovalCheck(
+        problems=problems,
+        warnings=warnings,
+        total=total,
+        # Already confirmed once, at approval. Asking again on every resume
+        # would train you to type the number without reading it.
+        requires_confirmation=False,
         confirmation_token=str(total),
     )
 
@@ -542,6 +605,22 @@ def approve(
 
 
 def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
+    """Hold a campaign without ending it.
+
+    ``reason`` is the whole difference between the two kinds of pause, and the
+    product reads it in three places:
+
+    * empty means **you** paused it, from the screen or the CLI. Recorded at
+      ``info``, so it is not announced - a message telling you what you just did
+      is the noise that trains you to ignore the channel.
+    * set means **the campaign paused itself** - a bounce spike, an SMTP auth
+      failure, a template that will not render, a missing schedule. Recorded at
+      ``high``, which is what ``maintenance.drain_event_alerts`` claims, so it
+      reaches you within a minute.
+
+    It is also stored on ``campaign.last_error`` and serialised, which is how the
+    campaign screen can say *why* rather than only *paused*.
+    """
     if campaign.state not in (CampaignState.RUNNING.value, CampaignState.QUEUED.value):
         raise CampaignError(f"campaign #{campaign.id} is {campaign.state} and cannot be paused")
     campaign.state = CampaignState.PAUSED.value
@@ -555,14 +634,52 @@ def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
     )
     session.flush()
 
+    # Tell any console that happens to be open, so a campaign that stops itself
+    # is visible within a second instead of on the next reload.  Imported here,
+    # not at module scope: `app.sending`'s package __init__ pulls in the worker,
+    # which imports this module - the same cycle documented in
+    # `selection.resolve_selection`.
+    from app.sending.broadcast import broadcaster
 
-def resume(session: Session, campaign: Campaign) -> None:
-    if campaign.state != CampaignState.PAUSED.value:
-        raise CampaignError(f"campaign #{campaign.id} is {campaign.state} and cannot be resumed")
+    broadcaster.publish_threadsafe(
+        {
+            "type": "campaign.paused",
+            "campaign_id": campaign.id,
+            "name": campaign.name,
+            "reason": reason,
+            "automatic": bool(reason),
+        }
+    )
+
+
+def resume(session: Session, campaign: Campaign, settings: Settings) -> ApprovalCheck:
+    """Start a paused campaign again, re-checking every gate first.
+
+    Resume used to check nothing beyond the state, which was safe only while a
+    paused campaign could not be changed. It can be now, so this is a second
+    approval: the message must still be one you have read and approved, the
+    preview must still describe what would go out, and the send list must still
+    be current.
+
+    ``mark_queued`` runs for the same reason it runs in ``approve`` - recipients
+    added while the campaign was paused are still ``new``, and without this they
+    would never be reserved against another campaign picking them up.
+    """
+    check = check_resume(session, campaign, settings)
+    if not check.ok:
+        raise CampaignError("; ".join(check.problems))
+
+    mark_queued(session, campaign.id)
     campaign.state = CampaignState.QUEUED.value
     campaign.last_error = ""
-    record_event(session, "campaign.resumed", f"Campaign #{campaign.id} resumed")
+    record_event(
+        session,
+        "campaign.resumed",
+        f"Campaign #{campaign.id} resumed - {check.total} still to send",
+        payload={"campaign_id": campaign.id, "total": check.total},
+    )
     session.flush()
+    return check
 
 
 def stop(session: Session, campaign: Campaign) -> None:

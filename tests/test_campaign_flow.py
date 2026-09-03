@@ -20,6 +20,7 @@ from app.db.models import (
     Campaign,
     CampaignSchedule,
     CampaignState,
+    QueueEntry,
     QueueState,
     Recipient,
     RecipientSource,
@@ -316,7 +317,9 @@ class TestApprovalGates:
         with seeded.session_scope() as session:
             campaign = _prepare(session, settings)
             service.approve(session, campaign, settings)
-            with pytest.raises(service.CampaignError, match="only drafts"):
+            # Queued, not paused: the worker can claim it on any tick, so an
+            # edit would race with it starting. Pausing first is the way in.
+            with pytest.raises(service.CampaignError, match="Pause it first"):
                 service.add_selection(
                     session, campaign, SelectionMode.INCLUDE_ONE, {"email": "jobs@demoisp.tn"}
                 )
@@ -413,7 +416,7 @@ class TestCampaignEditing:
         with seeded.session_scope() as session:
             campaign = _prepare(session, settings)
             service.approve(session, campaign, settings)
-            with pytest.raises(service.CampaignError, match="only drafts"):
+            with pytest.raises(service.CampaignError, match="Pause it first"):
                 service.update_campaign(session, campaign, name="too late")
 
     def test_a_draft_that_never_sent_can_be_deleted(self, seeded) -> None:  # type: ignore[no-untyped-def]
@@ -596,3 +599,158 @@ class TestTheNumberedStepsCanBeFollowed:
             problems = service.check_approval(session, campaign, settings).problems
             assert any("send list is out of date" in p for p in problems)
             assert not any("selection changed" in p for p in problems)
+
+
+class TestEditingAPausedCampaign:
+    """A paused campaign is a live campaign that is definitionally not sending,
+    which is exactly the state you enter *because* something needs changing.
+
+    It used to be as untouchable as a running one, so the answer to "it is
+    sending in the wrong hours" was stop it and clone it - abandoning the
+    campaign that holds the send progress.
+    """
+
+    def _paused(self, session, settings, reason=""):  # type: ignore[no-untyped-def]
+        campaign = _prepare(session, settings)
+        service.approve(session, campaign, settings)
+        service.pause(session, campaign, reason)
+        return campaign
+
+    def test_nothing_can_send_while_it_is_paused(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """The premise the whole feature rests on: the worker looks only at
+        `running` then `queued`, so a paused campaign cannot be picked up."""
+        from app.db.repositories import next_queued_campaign, running_campaign
+
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            self._paused(session, settings)
+            assert running_campaign(session) is None
+            assert next_queued_campaign(session) is None
+
+    def test_every_aspect_can_be_changed(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._paused(session, settings)
+
+            service.update_campaign(session, campaign, name="renamed while paused")
+            assert campaign.name == "renamed while paused"
+
+            service.set_schedule(
+                session,
+                campaign,
+                ScheduleRequest(daily_quota=25, window_start="08:00", window_end="18:00"),
+                settings,
+                10,
+            )
+            assert campaign.schedule.daily_quota == 25
+
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_ONE, {"email": "jobs@demoisp.tn"}
+            )
+            service.build_queue(session, campaign, settings)
+            assert campaign.queue_built_at is not None
+
+    def test_rebuilding_keeps_what_already_sent(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """`materialize` preserves every non-pending entry and continues the
+        position numbering, which is what makes editing a live campaign safe."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._paused(session, settings)
+            entries = list(
+                session.query(QueueEntry).filter(QueueEntry.campaign_id == campaign.id)
+            )
+            entries[0].state = QueueState.SENT.value
+            settled = entries[0].recipient_id
+            session.flush()
+
+            service.build_queue(session, campaign, settings)
+
+            survivor = (
+                session.query(QueueEntry)
+                .filter(QueueEntry.campaign_id == campaign.id, QueueEntry.recipient_id == settled)
+                .one()
+            )
+            assert survivor.state == QueueState.SENT.value, "a sent entry was rebuilt away"
+            positions = [
+                e.position
+                for e in session.query(QueueEntry).filter(QueueEntry.campaign_id == campaign.id)
+            ]
+            assert len(positions) == len(set(positions)), "two entries share a position"
+
+    def test_a_queued_campaign_says_to_pause_first(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """Not editable - the worker can claim it on any tick - but the refusal
+        names the one-click way in rather than sending you to clone."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            with pytest.raises(service.CampaignError, match="Pause it first"):
+                service.update_campaign(session, campaign, name="nope")
+
+
+class TestResumeIsASecondApproval:
+    """Resume used to check nothing beyond the state. Harmless while a paused
+    campaign was frozen; the moment it became editable, an unapproved message
+    swapped in while paused would go straight out."""
+
+    def _paused(self, session, settings):  # type: ignore[no-untyped-def]
+        campaign = _prepare(session, settings)
+        service.approve(session, campaign, settings)
+        service.pause(session, campaign)
+        return campaign
+
+    def test_an_unapproved_message_blocks_the_resume(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._paused(session, settings)
+            campaign.dry_run = False
+            other = session.query(Template).filter(Template.name == "en_initial_b").one()
+            service.update_campaign(session, campaign, template_id=other.id)
+
+            with pytest.raises(service.CampaignError, match="en_initial_b"):
+                service.resume(session, campaign, settings)
+            assert campaign.state == CampaignState.PAUSED.value, "refused but resumed anyway"
+
+    def test_a_stale_send_list_blocks_the_resume(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._paused(session, settings)
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_ONE, {"email": "jobs@demoisp.tn"}
+            )
+            with pytest.raises(service.CampaignError, match="send list"):
+                service.resume(session, campaign, settings)
+
+    def test_resume_reserves_recipients_added_while_paused(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """`approve` calls mark_queued; resume did not, so anyone added to a
+        paused campaign stayed `new` and another campaign could take them."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._paused(session, settings)
+            check = service.resume(session, campaign, settings)
+            assert campaign.state == CampaignState.QUEUED.value
+            assert check.total > 0
+            stranded = (
+                session.query(Recipient)
+                .join(QueueEntry, QueueEntry.recipient_id == Recipient.id)
+                .filter(
+                    QueueEntry.campaign_id == campaign.id,
+                    QueueEntry.state == QueueState.PENDING.value,
+                    Recipient.status == RecipientStatus.NEW.value,
+                )
+                .count()
+            )
+            assert stranded == 0, f"{stranded} recipient(s) left unreserved by resume"
+
+    def test_resume_and_approve_ask_the_same_questions(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """One shared gate list, so the two can never disagree about what safe
+        means. Only the state line differs."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            approval = service.check_approval(session, campaign, settings)
+            service.approve(session, campaign, settings)
+            service.pause(session, campaign)
+            resume = service.check_resume(session, campaign, settings)
+            assert approval.problems == resume.problems == []
+            assert resume.requires_confirmation is False

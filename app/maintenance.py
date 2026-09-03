@@ -152,8 +152,14 @@ class Maintenance:
 
         ``record_event`` only wrote to the database; the worker separately called
         the dispatcher.  So events raised from the API - the kill switch
-        (critical), a manual pause (high) - reached the events table and nothing
-        else.  ``Event.notified`` existed for this and was never used.
+        (critical), a campaign pausing itself (high) - reached the events table
+        and nothing else.  ``Event.notified`` existed for this and was never used.
+
+        Only ``high`` and ``critical`` are claimed, which is what decides whether
+        a pause reaches you: ``service.pause`` records ``high`` when the campaign
+        stopped *itself* (bounce spike, SMTP auth failure, template error) and
+        ``info`` when you paused it by hand.  A message telling you what you just
+        did is the noise that trains you to ignore the channel.
         """
         pending = await asyncio.to_thread(self._claim_event_alerts)
         for kind, message, level in pending:
