@@ -6,10 +6,13 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy import update as sa_update
+from sqlalchemy.orm import Session
 
 from app.api.deps import SessionDep, SettingsDep
-from app.db.models import Template
+from app.db.models import Campaign, CampaignState, QueueEntry, Send, Template
+from app.db.repositories import record_event
 from app.sending import selftest
 from app.sending.templates import (
     MOCK_EMAIL,
@@ -19,6 +22,7 @@ from app.sending.templates import (
     render,
     validate,
 )
+from app.settings import Settings
 
 router = APIRouter(prefix="/templates", tags=["templates"])
 
@@ -74,22 +78,80 @@ class TemplateBody(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     subject: str = Field(min_length=1)
     body: str = Field(min_length=1)
-    variant: str = "a"
+    variant: str = Field(default="a", min_length=1, max_length=16)
     step: int = Field(default=0, ge=0, le=5)
     active: bool = True
 
 
-@router.post("")
-def create(session: SessionDep, payload: TemplateBody) -> dict[str, Any]:
-    clash = (
-        session.execute(select(Template).where(Template.name == payload.name)).scalars().first()
+class TemplateCreate(TemplateBody):
+    """A new template starts switched off.
+
+    An active step-0 template joins the set every A/B campaign must have
+    approved, so a half-written draft would block approval of every campaign the
+    moment it was saved. Write it, send it to yourself, approve it, then activate
+    - the same order the rest of the product already insists on.
+    """
+
+    active: bool = False
+
+
+def _unreachable_step_warning(step: int, settings: Settings) -> str:
+    """Say so when a follow-up sits past the last configured offset.
+
+    ``step`` may be up to 5, but only ``1..len(FOLLOWUP_DAYS)`` are ever looked
+    up. Not refused - the offsets are configuration, and a step-3 template
+    becomes live the day a third offset is added - but silence would leave you
+    waiting for a message that was never scheduled.
+    """
+    offsets = settings.followup_offsets()
+    if step <= len(offsets):
+        return ""
+    return (
+        f"FOLLOWUP_DAYS is currently {settings.followup_days}, so only follow-up "
+        f"steps 1 to {len(offsets)} are ever sent. Saved, but nothing will use "
+        f"step {step} until another offset is configured."
     )
-    if clash is not None:
+
+
+def _clash(session: Session, name: str, *, exclude_id: int | None = None) -> Template | None:
+    """Another template already holding this name.
+
+    ``templates.name`` is unique. ``create`` always checked; ``update`` did not,
+    so renaming onto an existing name raised IntegrityError during dependency
+    teardown - after the handler had returned - and surfaced as a 500.
+    """
+    query = select(Template).where(Template.name == name)
+    if exclude_id is not None:
+        query = query.where(Template.id != exclude_id)
+    return session.execute(query).scalars().first()
+
+
+@router.post("")
+def create(
+    session: SessionDep, settings: SettingsDep, payload: TemplateCreate
+) -> dict[str, Any]:
+    """Write a new message.
+
+    Validated the same way an edit is: rendering uses ``StrictUndefined``, so a
+    template referring to a variable that does not exist raises at send time.
+    ``update`` has always checked this and ``create`` never did, which let an
+    unrenderable template into the database - where a *follow-up* would fail
+    quietly, cancelled by the worker rather than reported.
+    """
+    if _clash(session, payload.name) is not None:
         raise HTTPException(status_code=409, detail=f"template {payload.name!r} already exists")
+
+    candidate = Template(
+        name=payload.name, subject=payload.subject, body=payload.body, step=payload.step
+    )
+    error = validate(candidate, settings)
+    if error:
+        raise HTTPException(status_code=422, detail=f"template does not render: {error}")
+
     template = Template(**payload.model_dump())
     session.add(template)
     session.flush()
-    return _serialise(template)
+    return {**_serialise(template), "warning": _unreachable_step_warning(payload.step, settings)}
 
 
 @router.put("/{template_id}")
@@ -105,6 +167,9 @@ def update(
     template = session.get(Template, template_id)
     if template is None:
         raise HTTPException(status_code=404, detail="template not found")
+
+    if _clash(session, payload.name, exclude_id=template_id) is not None:
+        raise HTTPException(status_code=409, detail=f"template {payload.name!r} already exists")
 
     candidate = Template(
         name=payload.name, subject=payload.subject, body=payload.body, step=payload.step
@@ -122,7 +187,73 @@ def update(
         setattr(template, field, value)
     if content_hash(template) != was:
         selftest.revoke(session, template, "the wording changed")
-    return _serialise(template)
+    return {**_serialise(template), "warning": _unreachable_step_warning(payload.step, settings)}
+
+
+@router.delete("/{template_id}")
+def delete(session: SessionDep, template_id: int) -> dict[str, Any]:
+    """Remove a template you no longer want.
+
+    Refused in two cases, each for a reason worth keeping:
+
+    * **It has been sent.** The send log answers "which pitch did this company
+      get, and did they reply?", and it cannot be reconstructed. Deleting the
+      template would leave rows pointing at nothing.
+    * **A live campaign uses it.** Deleting it out from under a queued or running
+      campaign leaves the worker with no message to send.
+
+    Deactivating is always available instead, and does what deletion is usually
+    wanted for: an inactive template is never sent and never blocks a campaign.
+    """
+    template = session.get(Template, template_id)
+    if template is None:
+        raise HTTPException(status_code=404, detail="template not found")
+
+    sent = session.execute(
+        select(func.count(Send.id)).where(Send.template_id == template_id)
+    ).scalar_one()
+    if sent:
+        raise HTTPException(
+            status_code=409,
+            detail=f"'{template.name}' has been used for {sent} message(s), so deleting it "
+            "would break the send log. Switch it off instead - an inactive template is "
+            "never sent and never blocks a campaign.",
+        )
+
+    live = session.execute(
+        select(Campaign.id, Campaign.name)
+        .where(
+            Campaign.template_id == template_id,
+            Campaign.state.notin_((CampaignState.DONE.value, CampaignState.STOPPED.value)),
+        )
+        .limit(1)
+    ).first()
+    if live is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"campaign #{live[0]} '{live[1]}' still uses '{template.name}'. "
+            "Point it at another message first, or stop it.",
+        )
+
+    # Queue rows are nullable and only matter for a campaign still to run, which
+    # the check above already covers; clearing them keeps the delete from
+    # tripping the foreign key on a finished campaign's leftovers.
+    session.execute(
+        sa_update(QueueEntry)
+        .where(QueueEntry.template_id == template_id)
+        .values(template_id=None)
+    )
+    session.execute(
+        sa_update(Campaign)
+        .where(Campaign.template_id == template_id)
+        .values(template_id=None)
+    )
+
+    name = template.name
+    session.delete(template)
+    record_event(session, "template.deleted", f"Template '{name}' deleted")
+    session.flush()
+    return {"deleted": name}
 
 
 @router.post("/{template_id}/test")

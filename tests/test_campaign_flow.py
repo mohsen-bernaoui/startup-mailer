@@ -18,12 +18,14 @@ from app.campaigns.schedule import ScheduleRequest
 from app.campaigns.selection import resolve_selection
 from app.db.models import (
     Campaign,
+    CampaignSchedule,
     CampaignState,
     QueueState,
     Recipient,
     RecipientSource,
     RecipientStatus,
     SelectionMode,
+    Send,
     Source,
     Template,
 )
@@ -331,3 +333,121 @@ def _prepare(session, settings):  # type: ignore[no-untyped-def]
     campaign.previewed_at = datetime.now()
     session.flush()
     return campaign
+
+
+class TestCampaignEditing:
+    """A campaign's name, template and flags were write-once.
+
+    Set in the create call and unreachable after it: a campaign named wrongly,
+    or with A/B ticked by mistake, was permanent. The four test campaigns left
+    by earlier sessions had to be removed with raw SQL, because the product
+    offered no way.
+    """
+
+    def test_a_clone_carries_every_schedule_field(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """P8. ``start_date`` was the one field the clone dropped.
+
+        Asserted column by column rather than for the single field that was
+        wrong, so the next one added cannot be forgotten the same way: a
+        campaign held back to start next Monday, cloned, began the moment it was
+        approved - silently.
+        """
+        from datetime import date
+
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session, "original")
+            service.set_schedule(
+                session,
+                campaign,
+                ScheduleRequest(
+                    daily_quota=17,
+                    window_start="10:00",
+                    window_end="16:30",
+                    weekdays="tue,thu",
+                    delay_seconds=45,
+                    jitter=0.5,
+                    batch_size=3,
+                    batch_pause_minutes=12,
+                    per_domain_cap=2,
+                    start_date=date(2026, 9, 10),
+                    timezone="Africa/Tunis",
+                ),
+                settings,
+                10,
+            )
+            clone = service.clone_campaign(session, campaign)
+
+            columns = [
+                c.name for c in CampaignSchedule.__table__.columns if c.name != "campaign_id"
+            ]
+            assert "start_date" in columns  # the field that was dropped
+            for column in columns:
+                assert getattr(clone.schedule, column) == getattr(campaign.schedule, column), (
+                    f"clone lost {column}"
+                )
+
+    def test_a_draft_can_be_renamed_and_retoggled(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session, "typo")
+            service.update_campaign(session, campaign, name="TN startups", ab_test=True)
+            assert campaign.name == "TN startups"
+            assert campaign.ab_test is True
+
+    def test_changing_the_template_reopens_both_gates(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """A preview taken before the change no longer shows what would be sent,
+        and a queue built before it carries the wrong template on every row."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            assert campaign.previewed_at is not None
+            assert campaign.queue_built_at is not None
+
+            other = session.query(Template).filter(Template.name == "en_initial_b").one()
+            service.update_campaign(session, campaign, template_id=other.id)
+            assert campaign.previewed_at is None
+            assert campaign.queue_built_at is None
+
+    def test_a_running_campaign_cannot_be_edited(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            service.approve(session, campaign, settings)
+            with pytest.raises(service.CampaignError, match="only drafts"):
+                service.update_campaign(session, campaign, name="too late")
+
+    def test_a_draft_that_never_sent_can_be_deleted(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            campaign_id = campaign.id
+            queued = {
+                r.email
+                for r in session.query(Recipient).filter(
+                    Recipient.status == RecipientStatus.QUEUED.value
+                )
+            }
+            service.delete_campaign(session, campaign)
+            assert session.get(Campaign, campaign_id) is None
+            # The addresses it had reserved go back to the pool rather than
+            # staying `queued` for ever with no campaign to release them.
+            for email in queued:
+                recipient = session.query(Recipient).filter(Recipient.email == email).one()
+                assert recipient.status == RecipientStatus.NEW.value
+
+    def test_a_campaign_that_sent_is_kept(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _prepare(session, settings)
+            recipient = session.query(Recipient).filter(Recipient.email == "jobs@demoisp.tn").one()
+            session.add(
+                Send(
+                    campaign_id=campaign.id,
+                    recipient_id=recipient.id,
+                    template_id=campaign.template_id,
+                    status="sent",
+                )
+            )
+            session.flush()
+            with pytest.raises(service.CampaignError, match="send log"):
+                service.delete_campaign(session, campaign)

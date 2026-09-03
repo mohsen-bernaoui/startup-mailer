@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.campaigns.materialize import mark_queued, materialize, release_queued
@@ -24,10 +24,11 @@ from app.db.models import (
     CampaignSelection,
     CampaignState,
     SelectionMode,
+    Send,
     Template,
 )
 from app.db.repositories import campaign_progress, record_event, running_campaign
-from app.sending.templates import approval_state
+from app.sending.templates import approval_state, followup_template
 from app.settings import Settings
 
 
@@ -123,6 +124,12 @@ def clone_campaign(session: Session, campaign: Campaign, name: str = "") -> Camp
             batch_size=source.batch_size,
             batch_pause_minutes=source.batch_pause_minutes,
             per_domain_cap=source.per_domain_cap,
+            # Copied like every other schedule field.  Left out, a campaign held
+            # back to start next Monday began the moment its clone was approved -
+            # silently, since the clone reported success and the plan preview
+            # simply showed today.  Cloning is the documented way to re-run a
+            # stopped campaign, so this sat on the normal path.
+            start_date=source.start_date,
             timezone=source.timezone,
         )
 
@@ -149,6 +156,96 @@ def _assert_editable(campaign: Campaign) -> None:
             f"campaign #{campaign.id} is {campaign.state}; only drafts can be edited. "
             "Stop it first, or clone it into a new draft."
         )
+
+
+def update_campaign(
+    session: Session,
+    campaign: Campaign,
+    *,
+    name: str | None = None,
+    template_id: int | None = None,
+    dry_run: bool | None = None,
+    ab_test: bool | None = None,
+) -> Campaign:
+    """Edit a draft's name, template and flags.
+
+    These four were write-once: set in the create call and unreachable after it,
+    so a campaign named wrongly, or with A/B ticked by mistake, was permanent.
+    The one exception had grown in the wrong place - ``POST /preview`` assigned
+    ``template_id`` as a side effect, because changing it had to go *somewhere*.
+
+    Changing the template or the A/B flag clears both gates, exactly as
+    ``add_selection`` does: each changes what would be sent, so a preview taken
+    before it no longer shows the truth, and a queue built before it may carry
+    the wrong template on every row.
+    """
+    _assert_editable(campaign)
+
+    if name is not None:
+        cleaned = name.strip()
+        if not cleaned:
+            raise CampaignError("a campaign needs a name")
+        campaign.name = cleaned
+
+    if template_id is not None and template_id != campaign.template_id:
+        if session.get(Template, template_id) is None:
+            raise CampaignError(f"template {template_id} not found")
+        campaign.template_id = template_id
+        campaign.previewed_at = None
+        campaign.queue_built_at = None
+
+    if dry_run is not None:
+        campaign.dry_run = dry_run
+
+    if ab_test is not None and ab_test != campaign.ab_test:
+        campaign.ab_test = ab_test
+        # Rotation changes which templates the queue stamps onto its rows, and
+        # which ones the approval gate demands.  Both gates reopen.
+        campaign.previewed_at = None
+        campaign.queue_built_at = None
+
+    record_event(session, "campaign.updated", f"Campaign #{campaign.id} '{campaign.name}' edited")
+    session.flush()
+    return campaign
+
+
+def delete_campaign(session: Session, campaign: Campaign) -> str:
+    """Remove a draft that never sent anything.
+
+    Refused once a single message has gone out, for the reason the send log
+    exists: it answers "who has already heard from me", and the de-duplication
+    that keeps a company from being mailed twice reads it.  Deleting a campaign
+    that sent would either orphan those rows or destroy that answer.
+
+    Stopping is the operation for a campaign that has run.  This is for the
+    mistake you made thirty seconds ago.
+    """
+    if campaign.state != CampaignState.DRAFT.value:
+        raise CampaignError(
+            f"campaign #{campaign.id} is {campaign.state}, not a draft. Stop it instead - "
+            "a campaign that has run is part of the record."
+        )
+    sent = session.execute(
+        select(func.count(Send.id)).where(Send.campaign_id == campaign.id)
+    ).scalar_one()
+    if sent:
+        raise CampaignError(
+            f"campaign #{campaign.id} has sent {sent} message(s), so deleting it would break "
+            "the send log that stops anyone being contacted twice."
+        )
+
+    # Before the delete, while the queue rows it reads still exist: otherwise
+    # every address this draft had reserved stays `queued` for ever and no future
+    # campaign can select it.  The queue, selections and schedule themselves go
+    # with the campaign - all three cascade.
+    release_queued(session, campaign.id)
+
+    name = campaign.name
+    campaign_id = campaign.id
+    session.delete(campaign)
+    record_event(session, "campaign.deleted", f"Campaign #{campaign_id} '{name}' deleted")
+    session.flush()
+    return name
 
 
 def add_selection(
@@ -280,9 +377,10 @@ def templates_in_play(
 
     if settings.followup_enabled:
         for step in range(1, len(settings.followup_offsets()) + 1):
-            follow = session.execute(
-                select(Template).where(Template.step == step, Template.active.is_(True))
-            ).scalars().first()
+            # The worker's own lookup, not a second copy of the query. With
+            # several active templates at one step, a duplicated unordered query
+            # could approve one message and send another.
+            follow = followup_template(session, step)
             if follow is not None:
                 templates[follow.id] = follow
 

@@ -101,6 +101,58 @@ def detail(session: SessionDep, campaign_id: int) -> dict[str, Any]:
     return _serialise(session, _get(session, campaign_id))
 
 
+class CampaignPatch(BaseModel):
+    """Every field optional: a PATCH says what changed, not what everything is.
+
+    ``None`` means "leave it alone", which is why each has that default rather
+    than the value it would take on create.
+    """
+
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    template_id: int | None = None
+    dry_run: bool | None = None
+    ab_test: bool | None = None
+
+
+@router.patch("/{campaign_id}")
+def patch(session: SessionDep, campaign_id: int, payload: CampaignPatch) -> dict[str, Any]:
+    """Rename a draft, repoint it at another template, toggle its flags.
+
+    All four were previously write-once. Drafts only - a running campaign's
+    settings are the ones its queue was built from, and editing them under it
+    would make the list you approved a different list.
+    """
+    campaign = _get(session, campaign_id)
+    try:
+        service.update_campaign(
+            session,
+            campaign,
+            name=payload.name,
+            template_id=payload.template_id,
+            dry_run=payload.dry_run,
+            ab_test=payload.ab_test,
+        )
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _serialise(session, campaign)
+
+
+@router.delete("/{campaign_id}")
+def delete(session: SessionDep, campaign_id: int) -> dict[str, Any]:
+    """Throw away a draft that has never sent.
+
+    For the campaign created by mistake. Anything that has actually mailed
+    someone is stopped, not deleted - the send log is what keeps a company from
+    being contacted twice.
+    """
+    campaign = _get(session, campaign_id)
+    try:
+        name = service.delete_campaign(session, campaign)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"deleted": name, "id": campaign_id}
+
+
 class CloneBody(BaseModel):
     name: str = ""
 
@@ -191,7 +243,7 @@ def clear_selection(session: SessionDep, campaign_id: int) -> dict[str, str]:
 
 
 class PreviewRequest(BaseModel):
-    template_id: int | None = None
+    #: No ``template_id`` here on purpose - see the note in ``preview``.
     sample_size: int = Field(default=PREVIEW_SAMPLE_SIZE, ge=1, le=10)
 
 
@@ -205,8 +257,11 @@ def preview(
     files are what prove the CV is actually attached.
     """
     campaign = _get(session, campaign_id)
-    if payload.template_id is not None:
-        campaign.template_id = payload.template_id
+    # Preview renders; it does not decide. This used to assign
+    # ``campaign.template_id`` from the request body, which made "change which
+    # message this campaign sends" a side effect of pressing Preview - undocumented,
+    # and triggered by merely having a different item selected in the dropdown.
+    # PATCH owns that now.
     template = session.get(Template, campaign.template_id) if campaign.template_id else None
     if template is None:
         raise HTTPException(status_code=400, detail="select a template first")

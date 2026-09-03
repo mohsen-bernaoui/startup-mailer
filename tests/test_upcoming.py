@@ -225,8 +225,8 @@ class TestFinishEstimate:
     ) -> None:
         now = at("2026-09-03", "10:00")
         p = pacing(daily_quota=quota)
-        kw = dict(sent_today=sent_today, days_already_sending=days,
-                  warmup_enabled=warm, daily_cap=200)
+        kw = {"sent_today": sent_today, "days_already_sending": days,
+              "warmup_enabled": warm, "daily_cap": 200}
         expected = self._walk(p, pending, now=now, **kw)
         actual = finish_estimate(p, pending, now=now, **kw)
         assert actual == expected, f"{label}, n={pending}"

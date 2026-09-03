@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jinja2 import BaseLoader, Environment, StrictUndefined
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import Template
@@ -183,7 +183,20 @@ def validate(template: Template, settings: Settings) -> str:
 
 
 def seed_defaults(session: Session) -> int:
-    """Insert the bundled templates if they are not already present."""
+    """Install the bundled templates on a fresh database.
+
+    A **bootstrap**, not a repair. This used to seed by name on every boot, which
+    meant a template you deleted came back the next time the container restarted:
+    the delete appeared to work and then silently undid itself.
+
+    The trade-off is deliberate and worth stating. A template added to
+    ``DEFAULT_TEMPLATES`` in a future version will not appear in an existing
+    install, because the table is no longer empty. Write it by hand, or empty the
+    table to re-bootstrap. That is a smaller surprise than a resurrected message.
+    """
+    if session.execute(select(func.count(Template.id))).scalar_one():
+        return 0
+
     added = 0
     for name, variant, step in DEFAULT_TEMPLATES:
         existing = session.execute(
@@ -210,10 +223,24 @@ def seed_defaults(session: Session) -> int:
     return added
 
 
+#: The order that decides which template wins when several sit at the same step.
+#:
+#: Arbitrary would be worse than any particular choice: ``templates_in_play``
+#: uses this to pick the template the *approval gate* checks, and the worker uses
+#: it to pick the one it *sends*. Unordered, those two could disagree, and the
+#: gate would approve one message while a different one went out - precisely the
+#: failure the gate exists to prevent. It never mattered while one template
+#: existed per step; being able to create them is what makes it matter.
+FOLLOWUP_ORDER = (Template.variant, Template.id)
+
+
 def followup_template(session: Session, step: int) -> Template | None:
+    """The template a follow-up at ``step`` will use, chosen deterministically."""
     return (
         session.execute(
-            select(Template).where(Template.step == step, Template.active.is_(True))
+            select(Template)
+            .where(Template.step == step, Template.active.is_(True))
+            .order_by(*FOLLOWUP_ORDER)
         )
         .scalars()
         .first()

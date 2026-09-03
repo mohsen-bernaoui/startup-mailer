@@ -192,6 +192,39 @@ class TestTemplateEditing:
         assert "first_name" in response.json()["detail"]
 
 
+class TestCampaignEdits:
+    """P9/P10. There was no PATCH and no DELETE, and changing a campaign's
+    template was a side effect of pressing Preview."""
+
+    def test_patch_renames_a_draft(self, client: TestClient) -> None:
+        created = client.post("/api/campaigns", json={"name": "typo"}).json()
+        response = client.patch(f"/api/campaigns/{created['id']}", json={"name": "TN startups"})
+        assert response.status_code == 200
+        assert response.json()["name"] == "TN startups"
+
+    def test_patch_rejects_an_unknown_template(self, client: TestClient) -> None:
+        created = client.post("/api/campaigns", json={"name": "c"}).json()
+        response = client.patch(f"/api/campaigns/{created['id']}", json={"template_id": 999})
+        assert response.status_code == 409
+
+    def test_delete_removes_a_draft(self, client: TestClient) -> None:
+        created = client.post("/api/campaigns", json={"name": "mistake"}).json()
+        assert client.delete(f"/api/campaigns/{created['id']}").status_code == 200
+        assert client.get(f"/api/campaigns/{created['id']}").status_code == 404
+
+    def test_preview_no_longer_changes_the_template(self, client: TestClient) -> None:
+        """The only way to repoint a campaign used to be to generate a preview.
+
+        Nothing said so, and it fired whenever Preview was pressed with a
+        different item selected in the dropdown.
+        """
+        created = client.post("/api/campaigns", json={"name": "c", "template_id": 1}).json()
+        client.post(
+            f"/api/campaigns/{created['id']}/preview", json={"template_id": 2, "sample_size": 1}
+        )
+        assert client.get(f"/api/campaigns/{created['id']}").json()["template_id"] == 1
+
+
 class TestInboxScan:
     def test_it_reports_imap_being_off_rather_than_failing(self, client) -> None:  # type: ignore[no-untyped-def]
         response = client.post("/api/inbox/scan")
