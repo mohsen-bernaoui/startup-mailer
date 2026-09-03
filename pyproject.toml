@@ -40,6 +40,11 @@ dev = [
     # Authors the .xls fixture in tests/test_readers.py.  xlrd can only read the
     # legacy format, so a writer is needed to prove the reader works at all.
     "xlwt>=1.3.0",
+    # Checks requirements.lock against the advisory databases.  Run it in the
+    # container, not on the host: the lock pins uvloop, which does not build on
+    # Windows.
+    #     docker compose exec -u 0 app sh -c "pip install -q pip-audit && python -m pip_audit"
+    "pip-audit>=2.7.0",
 ]
 
 [project.scripts]

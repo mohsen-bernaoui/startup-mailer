@@ -16,11 +16,23 @@ WORKDIR /build
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Dependencies only: the application itself is mounted as source in the runtime
-# stage, so there is exactly one copy of it in the image.
+# Dependencies from the lockfile, then the application with --no-deps so pip
+# cannot quietly resolve anything else.
+#
+# pyproject declares `>=` floors with no upper bound. Installing from it
+# directly meant two builds of the same commit could produce different
+# dependency trees, and a bad release of any transitive package would be picked
+# up silently on the next build. requirements.lock is the exact tree the image
+# was tested with.
+#
+# Copied on its own first so the dependency layer is cached until the lock
+# actually changes, rather than being invalidated by every source edit.
+COPY requirements.lock ./
+RUN pip install --upgrade pip setuptools wheel && pip install -r requirements.lock
+
 COPY pyproject.toml README.md ./
 COPY app ./app
-RUN pip install --upgrade pip setuptools wheel && pip install .
+RUN pip install --no-deps .
 
 # Refresh the IANA TLD list.  The repair rule is only as good as this data, and
 # the vendored copy is the fallback so an offline build still works.
