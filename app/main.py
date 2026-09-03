@@ -15,6 +15,7 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
@@ -160,6 +161,22 @@ def _seed_suppression_file(path: Path) -> None:
     )
 
 
+#: Hosts a request may legitimately come from. Any port, because the published
+#: port is configurable, but loopback only.
+LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _is_loopback(url: str) -> bool:
+    """True when a browser-supplied Origin/Referer points at this machine."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return False
+    return host in LOOPBACK
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Startup Mailer",
@@ -170,6 +187,44 @@ def create_app() -> FastAPI:
         ),
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def same_origin_only(request: Any, call_next: Any) -> Any:
+        """Refuse state-changing requests that came from another site.
+
+        There is no authentication here on purpose, and binding to 127.0.0.1
+        keeps other machines out - but a *browser* reaches loopback by design,
+        so a page the operator merely visits could post to this API. Fifteen
+        endpoints take no request body, so `Content-Type` never comes into it
+        and an ordinary cross-origin ``<form>`` reached them with no preflight.
+
+        That was not theoretical. A forged form post to
+        ``/api/templates/{id}/approve`` returned 200 and marked an unread
+        template usable, defeating the one gate that stops a message going to a
+        stranger unread; another opened a real SMTP connection to Gmail.
+
+        Checking the origin - not the identity - is the fix, and it works fine
+        on an anonymous API. A browser always sends ``Origin`` on a cross-site
+        form post; a request with no ``Origin`` and no ``Referer`` is not a
+        browser (curl, the CLI, the Docker healthcheck) and is left alone,
+        because those were never the attacker this defends against.
+        """
+        if request.method not in SAFE_METHODS:
+            origin = request.headers.get("origin")
+            referer = request.headers.get("referer")
+            source = origin or referer
+            if source is not None and not _is_loopback(source):
+                return JSONResponse(
+                    {"detail": "cross-origin request refused"}, status_code=403
+                )
+
+        response = await call_next(request)
+        # Cheap, static, and they cost nothing to keep correct.
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
     app.include_router(api_router)
 
     if STATIC_DIR.exists():
