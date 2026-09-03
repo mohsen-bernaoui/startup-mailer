@@ -23,11 +23,12 @@ from app.campaigns import service, triage
 from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
 from app.db.engine import create_all, session_scope
-from app.db.models import Recipient, SelectionMode, Template
+from app.db.models import Recipient, RecipientSource, SelectionMode, Send, Source, Template
 from app.db.repositories import (
     RecipientFilter,
     campaign_progress,
     list_recipients,
+    record_event,
     send_stats,
     source_summary,
 )
@@ -529,6 +530,70 @@ def template_approve(name: Annotated[str, typer.Argument(help="Template name")])
             echo(f"! {exc}")
             raise typer.Exit(1) from exc
         echo(f"{name} approved")
+
+
+@app.command()
+def purge(
+    never_contacted: Annotated[
+        bool, typer.Option(help="Delete addresses that were never written to")
+    ] = False,
+    source: Annotated[str | None, typer.Option(help="Limit to one source file")] = None,
+    confirm: Annotated[str, typer.Option(help="Type DELETE to proceed")] = "",
+) -> None:
+    """Permanently delete recipient rows.
+
+    This database holds around nine thousand contact addresses scraped from
+    company directories, many of them named individuals. "Delete my data" was
+    previously not executable: blacklisting an address deliberately *keeps* the
+    row, because forgetting someone is how you mail them again by accident.
+
+    Deletes only addresses with no send history, so the record of who was
+    contacted - the one thing here that cannot be reconstructed - is never the
+    thing that goes. Blacklist entries are untouched and keep working, since
+    they match on the address rather than on a row.
+    """
+    _bootstrap()
+    if not never_contacted:
+        raise typer.BadParameter(
+            "pass --never-contacted; there is deliberately no option to delete "
+            "addresses that were written to, because the send log is what stops "
+            "them being contacted again"
+        )
+
+    with session_scope() as session:
+        query = select(Recipient).where(
+            ~select(Send.id).where(Send.recipient_id == Recipient.id).exists()
+        )
+        if source:
+            query = query.join(
+                RecipientSource, RecipientSource.recipient_id == Recipient.id
+            ).join(Source, RecipientSource.source_id == Source.id).where(
+                Source.filename == source
+            )
+        rows = list(session.execute(query).scalars())
+
+        if not rows:
+            echo("Nothing to delete.")
+            return
+        if confirm.strip() != "DELETE":
+            echo(f"{len(rows)} address(es) would be deleted permanently.")
+            for row in rows[:5]:
+                echo(f"  {row.email}")
+            if len(rows) > 5:
+                echo(f"  ... and {len(rows) - 5} more")
+            echo("\nRe-run with --confirm DELETE to proceed.")
+            raise typer.Exit(1)
+
+        for row in rows:
+            session.delete(row)
+        record_event(
+            session,
+            "recipients.purged",
+            f"{len(rows)} never-contacted address(es) deleted"
+            + (f" from {source}" if source else ""),
+            level="high",
+        )
+        echo(f"Deleted {len(rows)} address(es).")
 
 
 @app.command()

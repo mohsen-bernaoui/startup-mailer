@@ -242,3 +242,32 @@ class TestNewCapabilities:
         assert 'role="button"' not in HTML
         for view in VIEWS:
             assert f'href="#{view}"' in HTML
+
+
+class TestReviewFixesHold:
+    """Locks in the review's remaining fixes so they cannot silently regress."""
+
+    def test_the_api_is_reachable_under_a_version(self, client) -> None:  # type: ignore[no-untyped-def]
+        """Versioned while there is one consumer, so a future breaking change
+        has somewhere to go. The unversioned prefix stays for the shipped UI."""
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/health").status_code == 200
+
+    def test_search_treats_like_metacharacters_literally(self, client) -> None:  # type: ignore[no-untyped-def]
+        """`%` used to match every row and `_` any single character."""
+        everything = client.get("/api/recipients").json()["total"]
+        wildcard = client.get("/api/recipients?q=%25").json()["total"]
+        assert wildcard <= everything
+        if everything:
+            assert wildcard == 0, "a literal % matched rows that do not contain one"
+
+    def test_the_stream_has_a_connection_cap(self) -> None:
+        from app.sending.broadcast import MAX_SUBSCRIBERS
+
+        assert MAX_SUBSCRIBERS > 0
+
+    def test_when_a_source_was_last_read_is_exposed(self, client) -> None:  # type: ignore[no-untyped-def]
+        """Recorded since the first migration and shown nowhere until now."""
+        body = client.get("/api/sources").json()
+        assert "extracted_at" in str(body) or body["sources"] == []
+        assert "extracted_at" in JS, "the Settings table does not show it"

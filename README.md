@@ -142,6 +142,33 @@ failure or failure streak (critical, ignores quiet hours), app restart, and a
 
 ---
 
+## The data this holds, and how to get rid of it
+
+The database contains roughly nine thousand contact addresses scraped from
+company directories. Many are named individuals (`firstname.lastname@company.tn`),
+which makes them personal data. Two things follow from that.
+
+**Where it lives.** Postgres in a named Docker volume, plus a nightly `pg_dump`
+under `data/backups/`, unencrypted, kept for `BACKUP_RETENTION_DAYS` (14 by
+default). `data/` is gitignored so none of it reaches the repository. If you ever
+sync that folder to cloud storage, encrypt it first.
+
+**Deleting someone.** Blacklisting deliberately *keeps* the row — forgetting an
+address is how you end up mailing it again by accident. When you genuinely need
+the data gone:
+
+```bash
+docker compose exec app mailer purge --never-contacted            # shows what would go
+docker compose exec app mailer purge --never-contacted --confirm DELETE
+```
+
+It refuses to delete anyone with send history. That record is the only thing here
+that cannot be reconstructed, and losing it means re-contacting people who were
+already written to. Blacklist entries are untouched and keep working, because
+they match on the address rather than on a row.
+
+---
+
 ## Nothing goes out that you have not read
 
 Every template — the initial message **and each follow-up** — has to be mailed to
