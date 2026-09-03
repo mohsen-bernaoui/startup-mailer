@@ -12,6 +12,7 @@ flight rather than abandoning it half-sent.
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -36,11 +37,34 @@ from app.settings import get_settings
 STATIC_DIR = Path(__file__).resolve().parent / "web" / "static"
 
 
+def _refuse_multiple_workers() -> None:
+    """This process owns the sender, and there can only be one of it.
+
+    Every worker process would start its own :class:`Worker` and its own
+    maintenance loop, and both would send mail. The partial unique index
+    ``one_running_campaign`` limits the damage to duplicate *sends* rather than
+    duplicate campaigns, but it is a backstop, not a design.
+
+    The assumption was previously undocumented and unenforced, so a well-meant
+    ``--workers 4`` would have doubled or quadrupled the send rate against a
+    Gmail account whose whole protection is a careful pace.
+    """
+    workers = os.getenv("WEB_CONCURRENCY") or os.getenv("UVICORN_WORKERS")
+    if workers and workers.strip().isdigit() and int(workers) > 1:
+        raise RuntimeError(
+            f"This application must run as a single process (found {workers} workers). "
+            "Each worker starts its own send loop, so several would mail the same "
+            "list in parallel and blow through the daily pacing. Remove "
+            "WEB_CONCURRENCY, or scale by raising the campaign's daily quota."
+        )
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     applog.configure(settings.log_level, settings.log_json)
     log = applog.get_logger("app.main")
+    _refuse_multiple_workers()
 
     for directory in (settings.data_dir, settings.preview_dir, settings.backup_dir):
         directory.mkdir(parents=True, exist_ok=True)
