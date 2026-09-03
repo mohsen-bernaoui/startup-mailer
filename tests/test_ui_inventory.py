@@ -61,6 +61,8 @@ CONTROLS = {
         # Editing a campaign after it exists. All four of these were write-once
         # until now, so there was nothing here to survive.
         "c-rename", "c-delete", "c-clone-top", "c-ab-live",
+        # Operating a campaign, not only building one.
+        "c-pause-edit", "c-status",
         # Whole files, chosen without leaving the campaign.
         "c-sources",
     ],
@@ -506,3 +508,92 @@ class TestJudgingSuspectsPerFile:
         panel = JS.split("async function reviewSuspects(", 1)[1].split("\n}\n", 1)[0]
         assert "blacklisted" in panel and "already contacted" in panel
         assert "disabled: unusable" in panel
+
+
+class TestLifecycleControlsAreGatedPerAction:
+    """One boolean used to gate Pause, Resume and Stop together:
+
+        const running = ['running', 'queued', 'done'].includes(c.state);
+
+    `paused` was not in it, so the moment a campaign paused, Resume went grey -
+    in the one state where it is the only useful action - and Stop with it. And
+    `done` *was* in it, so all three were live on a finished campaign, where all
+    three either 409 or do nothing.
+    """
+
+    def test_the_single_running_boolean_is_gone(self) -> None:
+        assert "const running =" not in JS, "the one-boolean gate is back"
+        assert "function lifecycleControls(" in JS
+
+    def test_each_control_answers_for_itself(self) -> None:
+        gates = JS.split("function lifecycleControls(", 1)[1].split("\n}", 1)[0]
+        for control in ("'c-pause'", "'c-resume'", "'c-stop'", "'c-clone'"):
+            assert control in gates, f"{control} is not gated individually"
+        # Resume is the whole point: it must key on paused and nothing else.
+        assert "c.state === 'paused'" in gates
+
+    def test_a_disabled_control_says_why(self) -> None:
+        """Silently grey is the failure this replaces - there was no way to tell
+        a button that does not apply from one that is broken."""
+        gates = JS.split("function lifecycleControls(", 1)[1].split("\n}", 1)[0]
+        assert "why" in gates and "node.title" in gates
+
+    def test_pausing_to_edit_is_a_button_not_documentation(self) -> None:
+        assert 'id="c-pause-edit"' in HTML
+        assert "onClick('c-pause-edit'" in JS
+
+
+class TestPausedIsEditable:
+    def test_editability_comes_from_the_server(self) -> None:
+        """The frontend re-deriving this rule is how it ended up disagreeing
+        with the backend about paused campaigns in the first place."""
+        assert "c.editable" in JS
+        assert "const draft = c.state === 'draft';" not in JS
+
+    def test_a_locked_step_is_locked_for_the_keyboard_too(self) -> None:
+        """Un-locking a paused campaign has to go back through `inert`, or the
+        steps become visually live and keyboard-unreachable."""
+        gate = JS.split("function gateSteps(", 1)[1].split("\nfunction ", 1)[0]
+        assert "inert = !!locked" in gate
+        assert "const frozen = !c.editable" in gate
+
+    def test_step_four_changes_verb_rather_than_screen(self) -> None:
+        """Resuming is the same four gates with a different endpoint, so it is
+        the same step - not a second one somewhere else."""
+        assert "'Resume sending' : 'Approve and start'" in JS
+        assert "resume-check" in JS, "the pre-flight never runs for a paused campaign"
+        assert "function showReadiness(" in JS
+
+
+class TestAPauseIsImpossibleToMiss:
+    def test_the_reason_is_rendered(self) -> None:
+        """A campaign stops itself on a bounce spike, an SMTP auth failure or a
+        template error. The reason was recorded on `last_error`, returned in the
+        payload, and shown nowhere."""
+        assert "function renderStatus(" in JS
+        assert 'id="c-status"' in HTML
+        assert "Paused automatically" in JS
+        assert "Paused by you" in JS, "the two kinds of pause read the same"
+
+    def test_the_live_stream_carries_it(self) -> None:
+        """It was the only worker event never published, so a bounce spike could
+        halt sending with the console open and the screen showing health."""
+        assert "'campaign.paused'" in JS
+        assert "publish_threadsafe" in (
+            Path(__file__).resolve().parent.parent / "app" / "campaigns" / "service.py"
+        ).read_text(encoding="utf-8")
+
+    def test_permission_is_not_requested_on_load(self) -> None:
+        """That prompt, arriving before the page has done anything, is the one
+        everybody dismisses reflexively."""
+        assert "function askToInterrupt(" in JS
+        boot = JS.split("askToInterrupt()")
+        assert len(boot) > 1
+        assert "Notification.requestPermission" not in JS.split(
+            "async function askToInterrupt(", 1
+        )[0], "permission is requested outside the deliberate moment"
+
+    def test_the_system_notification_only_fires_when_you_are_elsewhere(self) -> None:
+        helper = JS.split("function notifyOutsideTheTab(", 1)[1].split("\n}", 1)[0]
+        assert "document.visibilityState === 'visible'" in helper
+        assert "Notification.permission !== 'granted'" in helper

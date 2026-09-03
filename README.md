@@ -102,6 +102,26 @@ first week.
 
 ## Alerts
 
+**With `NOTIFY_BACKEND=none` nothing tells you anything** — not a campaign that
+stopped itself, not a bounce spike, not a reply. Startup says so in the log, and
+it is the default only because the application cannot guess where to reach you.
+One line turns it on, with no third party involved:
+
+```ini
+NOTIFY_BACKEND=email
+```
+
+What you get told about a pause depends on which kind it is. A campaign that
+stops **itself** — bounce spike, SMTP auth failure, a template that will not
+render — is recorded as important and reaches you within a minute. A campaign
+**you** paused is not announced, because a message telling you what you just did
+is what trains you to ignore the channel.
+
+A console left open is told either way, immediately, without a reload; and if the
+tab is not the one you are looking at, a system notification carries a self-pause
+through. The browser asks permission the first time you approve or resume a
+campaign, never on page load.
+
 `NOTIFY_BACKEND` takes a comma-separated list, so you can run more than one:
 
 ```ini
@@ -298,6 +318,33 @@ Thu 25 Sep"*.
 **4 · Review and approve** — see the numbered send list, run the readiness
 check, then approve. Over 100 recipients you must type the count to confirm.
 
+### Changing a campaign that has already started
+
+**Pause it.** A paused campaign is not sending — the worker only ever picks up a
+`running` or `queued` one — so while it is paused you can change *anything*: its
+name, its message, whether it rotates, its recipients and its whole schedule.
+**Pause to edit** does it in one press and takes you to the top of the four
+steps.
+
+Two things are worth knowing:
+
+- Changing the message or the rotation needs the **send list rebuilt** before it
+  takes effect. Each queued row carries the message it was built with, on
+  purpose — what you approved is what goes out — so a change only reaches rows
+  built afterwards. Rebuilding keeps every address already sent to and continues
+  the numbering.
+- **Resume is a second approval.** It runs exactly the gates approving ran: every
+  message still approved, a preview still generated, the send list still current.
+  If it refuses it lists the reasons at the button. That is the point — between
+  pausing and resuming, the message may have become one you have not read.
+
+A campaign that is `queued` cannot be edited, because the worker can claim it on
+any tick. Pause it first; the refusal says so.
+
+**Why it paused** is on the screen. A campaign stops itself on a bounce spike, an
+SMTP auth failure, a template that will not render, or a missing schedule, and
+the status strip says which. A campaign you paused yourself says so instead.
+
 ### The guard rails
 
 | | |
@@ -309,8 +356,9 @@ check, then approve. Over 100 recipients you must type the count to confirm.
 | **One at a time** | A second partial index allows only one campaign in `running`. |
 | **Dry-run gate** | No preview, no approval. |
 | **Typed confirmation** | Above 100 recipients, type the count. |
-| **Fresh queue** | Changing the selection or schedule invalidates the send list; approval refuses a stale one. |
+| **Fresh queue** | Changing the selection, the message or the per-company cap invalidates the send list; approval refuses a stale one. Changing only the timing does not. |
 | **Auto-pause** | 5 consecutive failures, a bounce rate over 20%, or an auth error pauses the campaign and sends a critical alert. |
+| **Resume re-checks** | A paused campaign is editable, so resuming runs the same gates approving does. An unapproved message swapped in while paused cannot go out. |
 | **Blocklist** | `noreply@`, `postmaster@`, `abuse@` and friends, plus your own address and `data/suppression.txt` — applied to follow-ups too. |
 | **Suspects excluded** | Addresses the extractor could not resolve are opt-in only. |
 | **Kill switch** | One button, always visible, stops everything. |

@@ -985,7 +985,49 @@ function connectStream() {
       }
       if (name === 'campaign.finished') guard(loadUpNext)();
     }));
+
+  /* A campaign that stops itself is the one thing here you would want to be
+     interrupted for, and it was the only worker event never published. So a
+     bounce spike could halt sending while this console sat open in another tab
+     showing a healthy screen until someone reloaded.
+
+     Three levels of insistence, all cheap: the log line, the screen it affects,
+     and - only when the tab is not in front of you and only for a pause the
+     campaign caused itself - a system notification. */
+  source.addEventListener('campaign.paused', (event) => {
+    const d = JSON.parse(event.data);
+    append(`paused: #${d.campaign_id} ${d.reason || 'by you'}`, d.automatic ? 'bad' : 'warn');
+    if (state.view === 'campaign') guard(loadCampaigns)();
+    guard(loadDashboard)();
+    if (!d.automatic) return;
+    toast(`Campaign "${d.name}" paused itself: ${d.reason}`, 'bad', 14000);
+    notifyOutsideTheTab(`Campaign paused: ${d.name}`, d.reason);
+  });
+
   source.onerror = () => { source.close(); state.stream = null; setTimeout(connectStream, 5000); };
+}
+
+/* A system notification, for the case the console cannot cover: the tab is not
+   the one you are looking at.
+
+   Permission is never requested on load - that prompt, arriving before the page
+   has done anything, is the one everybody dismisses reflexively. It is asked
+   for the first time you approve or resume a campaign, which is the moment the
+   answer to "should this thing be allowed to interrupt me?" is obviously yes.
+   Declining costs nothing: everything above still happens. */
+function notifyOutsideTheTab(title, body) {
+  try {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    if (document.visibilityState === 'visible') return;
+    new Notification(title, { body, tag: 'mailer-pause' });
+  } catch { /* unsupported, or blocked by policy */ }
+}
+
+async function askToInterrupt() {
+  try {
+    if (!('Notification' in window) || Notification.permission !== 'default') return;
+    await Notification.requestPermission();
+  } catch { /* the user said no, or the browser does not offer it */ }
 }
 
 /* ------------------------------------------------------------- recipients */
@@ -1520,15 +1562,22 @@ async function loadCampaignDetail() {
 
   if (c.template_id) $('c-template').value = String(c.template_id);
   $('c-ab-live').checked = c.ab_test;
-  // Editing belongs to drafts; a running campaign's settings are the ones its
-  // queue was built from, so the controls that change them go inert rather than
-  // failing with a 409 after the click.
-  const draft = c.state === 'draft';
-  $('c-ab-live').disabled = !draft;
-  $('c-template').disabled = !draft;
-  $('c-rename').disabled = !draft;
-  $('c-delete').disabled = !draft || c.progress.sent > 0;
+  // `editable` comes from the server rather than being re-derived here, which
+  // is how the two ended up disagreeing about paused campaigns in the first
+  // place. A running campaign's settings are the ones its queue was built from,
+  // so its controls go inert rather than failing with a 409 after the click.
+  const editable = c.editable;
+  const why = editable ? '' : `A ${c.state} campaign cannot be edited`;
+  for (const id of ['c-ab-live', 'c-template', 'c-rename']) {
+    $(id).disabled = !editable;
+    $(id).title = why;
+  }
+  $('c-delete').disabled = c.state !== 'draft' || c.progress.sent > 0;
+  $('c-delete').title = c.state !== 'draft'
+    ? 'Only a draft can be deleted. Stop it instead - a campaign that has run is part of the record.'
+    : (c.progress.sent > 0 ? 'This campaign has sent; deleting it would break the send log.' : '');
   renderRotation('c-ab-live-panel', c.ab_test);
+  renderStatus(c);
   if (c.schedule) {
     $('s-quota').value = c.schedule.daily_quota;
     $('s-start').value = c.schedule.window_start;
@@ -1543,6 +1592,59 @@ async function loadCampaignDetail() {
 
 const step = (label, done) => el('span', { className: done ? 'done' : '' }, label);
 
+const STATE_WORD = {
+  draft: 'Draft', queued: 'Waiting to start', running: 'Sending',
+  paused: 'Paused', done: 'Finished', stopped: 'Stopped',
+};
+
+/* Where this campaign stands, and the one action that moves it.
+ *
+ * A campaign pauses *itself* on a bounce spike, an SMTP auth failure, a
+ * template that will not render or a missing schedule. `service.pause` writes
+ * that reason to `last_error` and it has always been in this payload - the
+ * screen simply never rendered it, so a campaign that stopped itself at 3am
+ * said "paused" and nothing more.
+ *
+ * The reason is also what distinguishes the two kinds of pause: the API pauses
+ * with no reason, so empty means you did it and set means the system did.
+ *
+ * No entrance animation. This renders on every poll of an approved campaign,
+ * and a panel that animates itself in several times a minute stops being
+ * information and becomes an irritant.
+ */
+function renderStatus(c) {
+  const node = $('c-status');
+  if (!node) return;
+  if (c.state === 'draft') { node.hidden = true; return; }
+  node.hidden = false;
+
+  const automatic = c.state === 'paused' && !!c.last_error;
+  const p = c.progress;
+  node.className = `mt-3 status-strip status-${c.state}${automatic ? ' status-attn' : ''}`;
+  node.replaceChildren(
+    el('div', { className: 'status-head' },
+      el('span', { className: `tag ${c.state}` }, STATE_WORD[c.state] || c.state),
+      el('span', {}, `${p.sent} sent · ${p.pending} to go`
+        + (p.failed ? ` · ${p.failed} failed` : '')
+        + (p.skipped ? ` · ${p.skipped} skipped` : '')),
+      c.dry_run ? el('span', { className: 'tag' }, 'dry run') : ''),
+    // The line that was missing entirely.
+    c.state === 'paused'
+      ? el('p', { className: automatic ? 'bad' : 'note' },
+          automatic
+            ? `Paused automatically: ${c.last_error}`
+            : 'Paused by you. Nothing is being sent.')
+      : '',
+    c.state === 'paused'
+      ? el('p', { className: 'note' },
+          'You can change anything below while it is paused — recipients, message, '
+          + 'schedule. Resume re-checks every message before sending starts again.')
+      : '',
+    c.last_error && c.state !== 'paused'
+      ? el('p', { className: 'note' }, c.last_error) : '',
+  );
+}
+
 /* The four build steps have a real dependency order that the backend already
  * enforces on approval. The UI used to render them as four always-enabled
  * panels, so the way to discover that order was to click Approve and read the
@@ -1554,7 +1656,6 @@ const step = (label, done) => el('span', { className: done ? 'done' : '' }, labe
  * rules that could drift from it.
  */
 function gateSteps(c) {
-  const running = ['running', 'queued', 'done'].includes(c.state);
   const steps = [
     {
       n: 1,
@@ -1584,36 +1685,98 @@ function gateSteps(c) {
     },
     {
       n: 4,
-      done: running,
+      done: ['running', 'queued', 'done'].includes(c.state),
       lock: !c.schedule ? 'Set a schedule first.' : '',
-      state: running ? `campaign is ${c.state}` : 'not approved',
+      state: c.state === 'draft' ? 'not approved' : `campaign is ${c.state}`,
     },
   ];
+
+  // A campaign that has run is locked wholesale, whatever its individual steps
+  // say - except when paused, which is the state you enter *because* something
+  // needs changing.
+  const frozen = !c.editable
+    ? `This campaign is ${c.state}. ${c.state === 'running' || c.state === 'queued'
+        ? 'Pause it to change anything here.'
+        : 'Clone it into a new draft to change anything here.'}`
+    : '';
 
   for (const s of steps) {
     const panel = $(`step-${s.n}`);
     const lock = $(`step-${s.n}-lock`);
     if (!panel || !lock) continue;
 
+    const locked = frozen || s.lock;
     panel.classList.toggle('done', s.done);
-    panel.classList.toggle('locked', !!s.lock);
+    panel.classList.toggle('locked', !!locked);
     // The first step that is neither done nor locked is where the work is.
-    panel.classList.toggle('current', !s.done && !s.lock);
+    panel.classList.toggle('current', !s.done && !locked);
 
-    lock.hidden = !s.lock;
-    lock.textContent = s.lock;
+    lock.hidden = !locked;
+    lock.textContent = locked;
     // inert removes the whole subtree from tab order and pointer events, so a
     // locked step cannot be reached by keyboard either. Visually dimming it
-    // while leaving it operable is the failure this replaces.
-    panel.querySelector('.step-body').inert = !!s.lock;
+    // while leaving it operable is the failure this replaces - and un-locking a
+    // paused campaign has to go back through the same mechanism, or the steps
+    // become visually live and keyboard-unreachable.
+    panel.querySelector('.step-body').inert = !!locked;
 
     $(`step-${s.n}-state`).textContent = s.state;
   }
 
-  $('c-lifecycle-hint').textContent = running
-    ? `Campaign #${c.id} is ${c.state}. Pause holds it; Stop ends it and releases its addresses.`
-    : 'These act on a campaign once it is running. Clone copies the setup into a fresh draft.';
-  for (const id of ['c-pause', 'c-resume', 'c-stop']) $(id).disabled = !running;
+  // Step 4 approves a draft and resumes a paused campaign: the same gates, a
+  // different verb and a different endpoint.
+  const paused = c.state === 'paused';
+  $('a-approve').textContent = paused ? 'Resume sending' : 'Approve and start';
+  $('a-confirm').closest('div').hidden = paused;
+
+  lifecycleControls(c);
+}
+
+/* One boolean used to gate Pause, Resume and Stop together - a single membership
+   test over running, queued and done.
+
+   `paused` was not in it, so the moment a campaign paused, Resume went grey -
+   in the one state where it is the only useful action - and Stop with it. And
+   `done` *was* in it, so all three were live on a finished campaign, where all
+   three either 409 or do nothing.
+
+   Each control now answers for itself, and a disabled one says why on hover
+   rather than being silently grey. */
+function lifecycleControls(c) {
+  const gates = {
+    'c-pause': {
+      on: ['running', 'queued'].includes(c.state),
+      why: c.state === 'paused' ? 'Already paused' : `A ${c.state} campaign cannot be paused`,
+    },
+    'c-resume': {
+      on: c.state === 'paused',
+      why: `Only a paused campaign can be resumed - this one is ${c.state}`,
+    },
+    'c-stop': {
+      on: !['done', 'stopped', 'draft'].includes(c.state),
+      why: c.state === 'draft'
+        ? 'Nothing to stop yet - this campaign has not been approved'
+        : `Already ${c.state}`,
+    },
+    'c-clone': { on: true, why: '' },
+  };
+  for (const [id, gate] of Object.entries(gates)) {
+    const node = $(id);
+    if (!node) continue;
+    node.disabled = !gate.on;
+    node.title = gate.on ? '' : gate.why;
+  }
+
+  $('c-lifecycle-hint').textContent = {
+    draft: 'These act on a campaign once it has been approved. '
+         + 'Clone copies the setup into a fresh draft.',
+    paused: 'Paused campaigns can be edited in full above. Resume re-checks every '
+          + 'message before sending starts again.',
+    running: 'Pause holds it and lets you edit it. Stop ends it and releases its addresses.',
+    queued: 'Waiting its turn. Pause it to edit it before it starts.',
+    done: 'This campaign has finished. Clone it to run the same setup again.',
+    stopped: 'This campaign was stopped. Clone it to run the same setup again.',
+  }[c.state] || '';
 }
 
 onClick('c-goto-recipients', () => show('recipients'));
@@ -1839,28 +2002,65 @@ onClick('q-show', async () => {
       el('td', { className: 'note' }, q.state))))));
 });
 
-onClick('a-check', async () => {
-  if (!requireCampaign()) return;
-  const check = await api(`/campaigns/${state.campaignId}/approval`);
+/** Whether this campaign is a draft waiting to start or a paused one waiting to
+    continue. The gates are the same either way - `check_resume` and
+    `check_approval` share one list server-side - so only the endpoint and the
+    words change. */
+function pausedCampaign() {
+  return state.campaigns?.find((c) => c.id === state.campaignId)?.state === 'paused';
+}
+
+function showReadiness(check, resuming) {
   $('a-out').replaceChildren(
     el('p', {}, check.ok
-      ? el('span', { className: 'ok' }, `Ready — ${check.total} recipients. ${check.confirmation_hint}`)
-      : el('span', { className: 'bad' }, 'Not ready:')),
+      ? el('span', { className: 'ok' },
+          resuming
+            ? `Ready to resume — ${check.total} still to send.`
+            : `Ready — ${check.total} recipients. ${check.confirmation_hint || ''}`)
+      : el('span', { className: 'bad' },
+          resuming ? 'Cannot resume yet:' : 'Not ready:')),
     ...check.problems.map((p) => el('p', { className: 'bad' }, `x ${p}`)),
     ...check.warnings.map((w) => el('p', { className: 'warn' }, `! ${w}`)),
   );
+}
+
+onClick('a-check', async () => {
+  if (!requireCampaign()) return;
+  const resuming = pausedCampaign();
+  const path = resuming
+    ? `/campaigns/${state.campaignId}/resume-check`
+    : `/campaigns/${state.campaignId}/approval`;
+  showReadiness(await api(path), resuming);
 }, { busy: 'Checking…' });
 
 onClick('a-approve', async () => {
   if (!requireCampaign()) return;
+  // Resuming a paused campaign is a second approval, not a state flip: it runs
+  // the same gates, and a refusal is a list of reasons. Those belong at the
+  // button, not in a toast that leaves after five seconds.
+  const resuming = pausedCampaign();
   try {
-    const result = await api(`/campaigns/${state.campaignId}/approve`, {
-      method: 'POST', body: { confirmation: $('a-confirm').value },
-    });
-    toast(`Approved — ${result.total} recipients queued`);
-    loadCampaignDetail();
-  } catch (error) { toast(error.message, 'bad', 12000); }
-}, { busy: 'Approving…' });
+    if (resuming) {
+      const result = await api(`/campaigns/${state.campaignId}/resume`, { method: 'POST' });
+      $('a-out').replaceChildren(
+        el('p', { className: 'ok' }, `Resumed — ${result.total} still to send.`));
+      toast(`Resumed — ${result.total} still to send`, 'ok', 8000);
+    } else {
+      const result = await api(`/campaigns/${state.campaignId}/approve`, {
+        method: 'POST', body: { confirmation: $('a-confirm').value },
+      });
+      toast(`Approved — ${result.total} recipients queued`);
+    }
+    askToInterrupt();
+    loadCampaigns();
+  } catch (error) {
+    showReadiness(
+      { ok: false, total: 0, problems: String(error.message).split('; '), warnings: [] },
+      resuming);
+    toast(resuming ? 'Cannot resume yet — see the reasons above.' : error.message,
+          'bad', 12000);
+  }
+}, { busy: 'Working…' });
 
 onClick('c-clone', async () => {
   if (!requireCampaign()) return;
@@ -1870,12 +2070,25 @@ onClick('c-clone', async () => {
   await loadCampaigns();
 }, { busy: 'Copying…' });
 
+/* Pause, then unlock the rail and put you at the top of it. The supported way
+   to change a running campaign was documented and nowhere on the screen, so the
+   discoverable answer to "this is sending at the wrong hours" was Stop. */
+onClick('c-pause-edit', async () => {
+  if (!requireCampaign()) return;
+  await api(`/campaigns/${state.campaignId}/pause`, { method: 'POST' });
+  await loadCampaigns();
+  $('step-1')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  toast('Paused. Change anything you like, then Resume — it re-checks every '
+        + 'message before sending starts again.', 'ok', 12000);
+}, { busy: 'Pausing…' });
+
 for (const [id, action] of [['c-pause', 'pause'], ['c-resume', 'resume'], ['c-stop', 'stop']]) {
   onClick(id, async () => {
     if (!requireCampaign()) return;
     const result = await api(`/campaigns/${state.campaignId}/${action}`, { method: 'POST' });
-    toast(`Campaign is now ${result.state}`);
-    await loadCampaignDetail();
+    toast(`Campaign is now ${result.state}`
+          + (action === 'resume' ? ` — ${result.total} still to send` : ''));
+    await loadCampaigns();
   }, { busy: '…' });
 }
 

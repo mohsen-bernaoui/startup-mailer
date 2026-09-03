@@ -907,6 +907,34 @@ details.msg > summary {
 details.msg > summary .pill { margin-left: auto; }
 details.msg[open] { background: var(--surface); }
 
+/* Where a campaign stands, above the steps that build it.
+   Set apart by surface step, the same way `.panel-inset` is - not by a coloured
+   stripe down one edge. The state tag already carries the colour, so a stripe
+   would be saying it twice, and a thick accent border on one side of a card is
+   a saturated pattern this console does not otherwise use. */
+.status-strip {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  padding: var(--s3) var(--s4);
+}
+.status-strip p { margin: 6px 0 0; }
+.status-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  font-size: var(--t-small);
+  color: var(--text-2);
+}
+/* A campaign that stopped *itself* is the one state worth treating as a fault,
+   because it is the one you did not ask for. The ground changes rather than an
+   edge, which is how every other alarm on this screen already reads. */
+.status-attn {
+  background: var(--bad-weak);
+  border-color: var(--bad);
+}
+
 /* A panel opened inside a step, for work that belongs to the thing above it.
    Set apart by surface rather than by a border alone, so it reads as attached
    to the row that opened it rather than as another section of the page. */

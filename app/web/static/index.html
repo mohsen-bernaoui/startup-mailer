@@ -469,6 +469,11 @@
           <button id="c-delete" class="danger">Delete</button>
         </div>
         <div class="steps mt-4" id="c-steps"></div>
+        <!-- What state this campaign is in, why, and the one action that moves
+             it. A campaign can stop itself at 3am for a bounce spike and the
+             screen used to say only "paused" - the reason was recorded on
+             last_error and rendered nowhere. -->
+        <div id="c-status" class="mt-3" hidden></div>
       </div>
 
       <div class="panel">
@@ -599,8 +604,12 @@
         <h2>Campaign controls</h2>
         <div class="row">
           <button id="c-pause">Pause</button>
-          <button id="c-resume">Resume</button>
+          <!-- The supported way to change a running campaign, made a button
+               rather than left as documentation: pause, edit, resume. -->
+          <button id="c-pause-edit">Pause to edit</button>
+          <button id="c-resume" class="primary">Resume</button>
           <button id="c-clone">Clone</button>
+          <div class="spacer"></div>
           <button id="c-stop" class="danger">Stop</button>
         </div>
         <p class="note mt-2" id="c-lifecycle-hint"></p>
