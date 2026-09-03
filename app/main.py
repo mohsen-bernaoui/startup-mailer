@@ -25,7 +25,7 @@ from sqlalchemy.engine import make_url
 
 from app import __version__, blocklist
 from app import logging as applog
-from app.api import api_router
+from app.api import api_router, versioned_router
 from app.api.deps import runtime
 from app.db.engine import create_all, session_scope
 from app.maintenance import Maintenance
@@ -250,6 +250,7 @@ def create_app() -> FastAPI:
         return response
 
     app.include_router(api_router)
+    app.include_router(versioned_router)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
