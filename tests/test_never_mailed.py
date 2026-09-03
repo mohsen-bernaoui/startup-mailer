@@ -164,3 +164,75 @@ class TestTheTestGoesToYouOnly:
         addressed = {m["To"] for m in sent}
         assert addressed == {settings.notification_recipient}
         assert not (addressed & in_the_list), "a test was addressed to a real recipient"
+
+
+class TestAHandPickedSuspectIsSent:
+    """Picking one doubtful address by name is a review, and it was ignored.
+
+    `add_selection` validates that the address exists and refuses one that does
+    not, so the pick reported success - and then `resolve_selection` dropped it
+    with every other suspect. The most deliberate act the product allows sent
+    nothing.
+    """
+
+    @pytest.fixture
+    def doubtful(self, app_db):  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            source = Source(filename="doubt.pdf", sha256="x", kind="pdf")
+            session.add(source)
+            session.flush()
+            for email, quality in [("rh@acmetel.com.tn", "clean"), ("maybe@unsure.tn", "suspect")]:
+                local, domain = email.split("@")
+                recipient = Recipient(
+                    email=email,
+                    source_id=source.id,
+                    domain=domain,
+                    local_part=local,
+                    quality=quality,
+                )
+                session.add(recipient)
+                session.flush()
+                session.add(
+                    RecipientSource(
+                        recipient_id=recipient.id, source_id=source.id, quality=quality
+                    )
+                )
+        return app_db
+
+    def test_picking_it_by_name_overrides_the_blanket_rule(self, doubtful) -> None:  # type: ignore[no-untyped-def]
+        with doubtful.session_scope() as session:
+            campaign = service.create_campaign(session, "c")
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_ONE, {"email": "maybe@unsure.tn"}
+            )
+            kept, summary = resolve_selection(session, campaign)
+            assert [r.email for r in kept] == ["maybe@unsure.tn"]
+            assert summary.suspect_chosen == 1
+            assert summary.suspect_skipped == 0
+
+    def test_the_whole_file_still_leaves_suspects_out(self, doubtful) -> None:  # type: ignore[no-untyped-def]
+        """The default is unchanged: nobody has looked at them yet."""
+        with doubtful.session_scope() as session:
+            campaign = service.create_campaign(session, "c")
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "doubt.pdf"}
+            )
+            kept, summary = resolve_selection(session, campaign)
+            assert [r.email for r in kept] == ["rh@acmetel.com.tn"]
+            assert summary.suspect_skipped == 1
+
+    def test_picking_a_blocked_address_by_name_is_still_refused(self, doubtful) -> None:  # type: ignore[no-untyped-def]
+        """Only the suspect gate yields to a hand-pick. Blocked means never, and
+        no amount of deliberateness on this screen may overrule it."""
+        from app import blocklist
+
+        with doubtful.session_scope() as session:
+            blocklist.add(session, "maybe@unsure.tn", reason="asked me not to")
+            campaign = service.create_campaign(session, "c")
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_ONE, {"email": "maybe@unsure.tn"}
+            )
+            kept, summary = resolve_selection(session, campaign)
+            assert kept == []
+            assert summary.blacklisted == 1
+            assert summary.suspect_chosen == 0

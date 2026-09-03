@@ -17,8 +17,20 @@ from app.campaigns import service
 from app.campaigns.materialize import queue_preview
 from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
-from app.db.models import Campaign, Recipient, SelectionMode
-from app.db.repositories import campaign_progress, record_event, source_summary
+from app.db.models import (
+    Campaign,
+    Recipient,
+    RecipientSource,
+    RecipientStatus,
+    SelectionMode,
+    Source,
+)
+from app.db.repositories import (
+    UNREACHABLE,
+    campaign_progress,
+    record_event,
+    source_summary,
+)
 from app.sending.broadcast import MAX_SUBSCRIBERS, broadcaster
 from app.sending.smtp_client import build_message, write_preview
 from app.sending.templates import approval_state, render
@@ -208,6 +220,62 @@ def campaign_sources(session: SessionDep, campaign_id: int) -> dict[str, Any]:
             "blocked": sum(r["blocked"] for r in rows),
             "contacted": sum(r["contacted"] for r in rows),
         },
+    }
+
+
+@router.get("/{campaign_id}/suspects")
+def campaign_suspects(
+    session: SessionDep, campaign_id: int, source: str, limit: int = 300
+) -> dict[str, Any]:
+    """The doubtful addresses in one file, so they can be judged rather than
+    counted.
+
+    "Everything in this file" leaves the suspects out, which is right by default
+    - nobody has looked at them. But the only ways to change your mind were to
+    flip a global setting or walk the whole Triage queue, and neither answers
+    the question actually being asked, which is "what are the 26 in *this* file,
+    and are any of them worth having?".
+
+    Returned with the raw string the extractor found and what it made of it,
+    because that is what the judgement is made on.
+    """
+    _get(session, campaign_id)
+    rows = list(
+        session.execute(
+            select(Recipient)
+            .join(RecipientSource, RecipientSource.recipient_id == Recipient.id)
+            .join(Source, RecipientSource.source_id == Source.id)
+            .where(Source.filename == source, Recipient.quality == "suspect")
+            .order_by(Recipient.email)
+            .limit(limit)
+        ).scalars()
+    )
+    already = {
+        str(s.payload.get("email", ""))
+        for s in _get(session, campaign_id).selections
+        if s.mode == SelectionMode.INCLUDE_ONE.value
+    }
+    return {
+        "source": source,
+        "suspects": [
+            {
+                "id": r.id,
+                "email": r.email,
+                "raw": r.raw,
+                "domain": r.domain,
+                "reason": r.suspect_reason,
+                "repair_rule": r.repair_rule,
+                "decision": r.triage_decision,
+                # Unreachable for a reason that outranks any review, so it is
+                # shown greyed rather than hidden - "why is it not in my list"
+                # deserves an answer on the screen asking the question.
+                "blocked": r.status == RecipientStatus.BLOCKED.value,
+                "contacted": r.status in UNREACHABLE
+                and r.status != RecipientStatus.BLOCKED.value,
+                "chosen": r.email in already,
+            }
+            for r in rows
+        ],
     }
 
 

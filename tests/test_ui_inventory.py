@@ -161,6 +161,15 @@ class TestDesignSystemHolds:
         ]
         assert not stray, f"hard-coded colours outside the token block: {stray}"
 
+    def test_every_token_used_is_a_token_that_exists(self) -> None:
+        """A misspelt token is silent: `var(--r-panel)` where the name is
+        `--r-surface` does not warn, it just applies nothing, and a panel loses
+        its corners in a way nobody notices in review."""
+        declared = set(re.findall(r"(--[a-z0-9-]+)\s*:", CSS))
+        used = set(re.findall(r"var\((--[a-z0-9-]+)", CSS))
+        missing = sorted(used - declared)
+        assert not missing, f"CSS uses tokens that are never declared: {missing}"
+
     def test_both_themes_define_the_same_tokens(self) -> None:
         """A token defined in one theme and not the other renders as whatever the
         other theme happened to inherit."""
@@ -456,3 +465,27 @@ class TestChoosingAndSeeingWhatGoesOut:
         assert "function summarySkips(" in JS
         for key in ("own_address", "role_address", "blacklisted", "suspect_skipped"):
             assert key in JS, f"{key} is computed by the API and never shown"
+
+
+class TestJudgingSuspectsPerFile:
+    def test_the_suspect_count_opens_the_list(self) -> None:
+        """Leaving suspects out of "everything in this file" is right by default,
+        but the only ways to change your mind were a global setting or the whole
+        Triage queue - neither answers "what are the 26 in *this* file?"."""
+        assert "function reviewSuspects(" in JS
+        assert 'id="c-suspects"' in HTML
+        assert "/suspects?source=" in JS
+
+    def test_they_are_added_as_individual_reviewed_picks(self) -> None:
+        """Which is what makes them send: a hand-picked address overrides the
+        blanket suspect rule, and nothing else."""
+        panel = JS.split("async function reviewSuspects(", 1)[1].split("\n}\n", 1)[0]
+        assert "mode: 'include_one'" in panel
+        assert "suspect_chosen" in JS, "the count of reviewed suspects is never shown"
+
+    def test_an_unusable_address_says_why(self) -> None:
+        """Blocked and already-contacted outrank any review, so they are shown
+        disabled with the reason rather than silently missing."""
+        panel = JS.split("async function reviewSuspects(", 1)[1].split("\n}\n", 1)[0]
+        assert "blacklisted" in panel and "already contacted" in panel
+        assert "disabled: unusable" in panel

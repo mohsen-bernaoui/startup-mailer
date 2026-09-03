@@ -48,6 +48,8 @@ class SelectionSummary:
     #: ``noreply@``, ``postmaster@``, ``abuse@`` and the rest - addresses that
     #: reach a robot or nobody.
     role_address: int = 0
+    #: Suspects included because you reviewed them and chose them by name.
+    suspect_chosen: int = 0
     per_domain_trimmed: int = 0
     #: Addresses kept despite the per-company cap because their domain is a
     #: mailbox provider, not a company.  Reported separately so the total is
@@ -64,6 +66,7 @@ class SelectionSummary:
             "blacklisted": self.blacklisted,
             "own_address": self.own_address,
             "role_address": self.role_address,
+            "suspect_chosen": self.suspect_chosen,
             "per_domain_trimmed": self.per_domain_trimmed,
             "isp_exempt": self.isp_exempt,
             "sources": self.sources,
@@ -121,6 +124,9 @@ def resolve_selection(
     summary = SelectionSummary()
     included: set[int] = set()
     excluded: set[int] = set()
+    #: Chosen one address at a time, by name. That is a review, so it overrides
+    #: the blanket "suspects are not sent" rule - and only that rule.
+    picked: set[int] = set()
 
     for selection in campaign.selections:
         mode = selection.mode
@@ -136,6 +142,7 @@ def resolve_selection(
             found = _id_for_email(session, str(payload.get("email", "")))
             if found is not None:
                 included.add(found)
+                picked.add(found)
         elif mode == SelectionMode.EXCLUDE_ONE.value:
             found = _id_for_email(session, str(payload.get("email", "")))
             if found is not None:
@@ -175,8 +182,19 @@ def resolve_selection(
             summary.already_contacted += 1
             continue
         if recipient.quality == "suspect" and not include_suspect:
-            summary.suspect_skipped += 1
-            continue
+            # Unless you picked this exact address by name. Hand-picking a
+            # suspect is the most deliberate thing the product lets you do -
+            # `add_selection` even refuses an address that is not in the
+            # database - and it was silently dropped anyway, so the pick
+            # reported success and then sent nothing.
+            #
+            # Only the suspect gate yields. Blocked, already-contacted, your own
+            # address and role addresses are all still refused: those mean
+            # "never", and this one means "nobody has looked at it yet".
+            if recipient.id not in picked:
+                summary.suspect_skipped += 1
+                continue
+            summary.suspect_chosen += 1
         if recipient.email.strip().lower() in own:
             summary.own_address += 1
             continue

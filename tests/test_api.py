@@ -257,6 +257,54 @@ class TestCampaignSourcePicker:
         assert body["selected"] == ["picked.pdf"]
 
 
+class TestSuspectReview:
+    """The doubtful addresses in one file, so they can be judged not counted."""
+
+    def test_it_lists_a_files_suspects_with_what_was_in_the_file(  # type: ignore[no-untyped-def]
+        self, client: TestClient, app_db
+    ) -> None:
+        from app.db.models import Recipient, RecipientSource, Source
+
+        with app_db.session_scope() as session:
+            source = Source(filename="doubt.pdf", sha256="x", kind="pdf")
+            session.add(source)
+            session.flush()
+            recipient = Recipient(
+                email="maybe@unsure.tn",
+                source_id=source.id,
+                domain="unsure.tn",
+                local_part="maybe",
+                quality="suspect",
+                raw="maybe@unsure,tn",
+                suspect_reason="comma for dot",
+            )
+            session.add(recipient)
+            session.flush()
+            session.add(
+                RecipientSource(
+                    recipient_id=recipient.id, source_id=source.id, quality="suspect"
+                )
+            )
+
+        created = client.post("/api/campaigns", json={"name": "c"}).json()
+        body = client.get(
+            f"/api/campaigns/{created['id']}/suspects", params={"source": "doubt.pdf"}
+        ).json()
+        assert len(body["suspects"]) == 1
+        row = body["suspects"][0]
+        # The raw string is what the judgement is made on.
+        assert row["raw"] == "maybe@unsure,tn"
+        assert row["reason"] == "comma for dot"
+        assert row["blocked"] is False and row["chosen"] is False
+
+    def test_a_clean_file_offers_nothing_to_review(self, client: TestClient) -> None:
+        created = client.post("/api/campaigns", json={"name": "c"}).json()
+        body = client.get(
+            f"/api/campaigns/{created['id']}/suspects", params={"source": "nothing.pdf"}
+        ).json()
+        assert body["suspects"] == []
+
+
 class TestInboxScan:
     def test_it_reports_imap_being_off_rather_than_failing(self, client) -> None:  # type: ignore[no-untyped-def]
         response = client.post("/api/inbox/scan")

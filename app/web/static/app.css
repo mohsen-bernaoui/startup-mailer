@@ -891,7 +891,7 @@ details > summary:hover { color: var(--text); }
    wall of them is not a review, it is a scroll. */
 details.msg {
   border: 1px solid var(--line);
-  border-radius: var(--r-panel);
+  border-radius: var(--r-surface);
   padding: var(--s2) var(--s3);
   margin-top: var(--s2);
   background: var(--surface-2);
@@ -906,6 +906,17 @@ details.msg > summary {
 }
 details.msg > summary .pill { margin-left: auto; }
 details.msg[open] { background: var(--surface); }
+
+/* A panel opened inside a step, for work that belongs to the thing above it.
+   Set apart by surface rather than by a border alone, so it reads as attached
+   to the row that opened it rather than as another section of the page. */
+.panel-inset {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-surface);
+  padding: var(--s3) var(--s4);
+}
+.panel-inset h3 { font-weight: 600; }
 
 /* A row already added to the campaign. Marked, not hidden: seeing that a file
    is in is what stops it being added twice. */
