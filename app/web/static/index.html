@@ -533,13 +533,13 @@
           <div class="row">
             <div style="min-width:260px;flex:1">
               <label for="c-template">Message</label>
-              <select id="c-template" style="width:100%"></select>
+              <select id="c-template" data-managed style="width:100%"></select>
             </div>
             <button id="c-preview" class="primary">Generate preview</button>
             <button id="c-goto-message" class="ghost">Edit the wording</button>
           </div>
           <label class="check mt-3">
-            <input type="checkbox" id="c-ab-live">
+            <input type="checkbox" id="c-ab-live" data-managed>
             <span>Rotate through every active initial message instead of using one</span>
           </label>
           <!-- What rotation actually does, with the approval state that decides

@@ -327,7 +327,9 @@ class TestAccessibleNames:
 
     def test_every_checkbox_carries_words(self) -> None:
         for box in re.findall(r'<input type="checkbox" id="([a-z0-9-]+)"', HTML):
-            pattern = rf'<label class="check[^"]*">\s*<input type="checkbox" id="{box}">\s*<span>'
+            pattern = (
+                rf'<label class="check[^"]*">\s*<input type="checkbox" id="{box}"[^>]*>\s*<span>'
+            )
             assert re.search(pattern, HTML), f"{box} has no visible label text of its own"
 
 
@@ -379,6 +381,43 @@ class TestNothingIsDoubleClickable:
         for name in ("t-test", "t-new", "t-duplicate", "t-delete"):
             assert "busy:" in handlers[name], f"{name} is double-clickable"
         assert "submitting($('c-create')" in JS, "Create does not lock while it runs"
+
+    def test_no_row_action_is_double_clickable_either(self) -> None:
+        """`onClick` binds by id, and a button built inside a generated table row
+        has none - so every row action escaped the rule the named controls now
+        follow: Skip, Block, Unblock, Re-contact, and all four triage decisions.
+
+        Re-contact is the worst of them. Its own handler is documented as "the
+        one action here that can result in someone being mailed twice".
+        """
+        assert "function rowAction(" in JS
+        lines = JS.splitlines()
+        starts = [i for i, line in enumerate(lines) if "onclick: guard(" in line]
+        assert starts, "no inline handlers found - this test has stopped checking anything"
+        # `guard` alone reports an error and moves on; it does not lock. That is
+        # correct for a read-only action and wrong for anything that writes.
+        mutating = [
+            i + 1
+            for i in starts
+            if re.search(
+                r"method: '(POST|PUT|PATCH|DELETE)'", "\n".join(lines[i : i + 12])
+            )
+        ]
+        assert not mutating, f"row actions that write but do not lock, at lines {mutating}"
+
+    def test_a_keyboard_decision_cannot_repeat(self) -> None:
+        """Triage runs on single keypresses - K, D, F, R - so locking the buttons
+        is not enough: holding a key repeats it, and each repeat is another POST
+        for a row already decided."""
+        assert "let deciding = false;" in JS
+        assert "if (deciding) return;" in JS
+
+    def test_a_control_a_renderer_owns_is_not_re_enabled_behind_it(self) -> None:
+        """`c-template` and `c-ab-live` go inert once a campaign is running.
+        Blindly restoring `disabled = false` after a request would hand them back
+        immediately after the request that made them illegal."""
+        assert "data-managed" in HTML
+        assert "if (!node.dataset.managed) node.disabled = false;" in JS
 
     def test_the_helper_restores_the_button_on_failure(self) -> None:
         assert "function submitting(" in JS

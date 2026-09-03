@@ -181,11 +181,26 @@ function submitting(node, fn, busy) {
     try {
       return await fn(...args);
     } finally {
-      node.disabled = false;
+      // `data-managed` marks a control whose enabled state belongs to a render
+      // function - c-template and c-ab-live go inert once a campaign is running.
+      // Blindly re-enabling here would hand them back after the very request
+      // that made them illegal.
+      if (!node.dataset.managed) node.disabled = false;
       delete node.dataset.busy;
       if (busy) { node.textContent = label; node.style.minWidth = ''; }
     }
   };
+}
+
+/** The same lock, for a button built inside a generated table row.
+
+    `onClick` binds by id and a row's buttons have none, so every row action in
+    the app was double-clickable: Skip, Block, Unblock, Re-contact and all four
+    triage decisions. Re-contact is the worst of them - its own handler is
+    documented as "the one action here that can result in someone being mailed
+    twice". */
+function rowAction(fn, busy = '…') {
+  return guard((event) => submitting(event.currentTarget, () => fn(event), busy)());
 }
 
 function onClick(id, fn, { busy = '' } = {}) {
@@ -743,11 +758,11 @@ function upNextRow(item) {
         ? el('button', {
             className: 'ghost',
             title: 'Take this one out of the queue without blacklisting it',
-            onclick: guard(async () => {
+            onclick: rowAction(async () => {
               await api(`/queue/${item.entry_id}/skip`, { method: 'POST', body: {} });
               toast(`${item.email} skipped for this campaign`, 'warn');
               await loadUpNext();
-            }),
+            }, 'Skipping…'),
           }, 'Skip')
         : ''));
   row.dataset.email = item.email;
@@ -1012,8 +1027,10 @@ async function loadRecipients() {
     };
     const actions = el('td', {},
       r.status === 'blocked'
-        ? el('button', { onclick: guard(() => bulkAction([r.email], 'unblock')) }, 'Unblock')
-        : el('button', { onclick: guard(() => bulkAction([r.email], 'block')) }, 'Block'),
+        ? el('button', { onclick: rowAction(() => bulkAction([r.email], 'unblock'), 'Unblocking…') },
+            'Unblock')
+        : el('button', { onclick: rowAction(() => bulkAction([r.email], 'block'), 'Blocking…') },
+            'Block'),
       ' ',
       el('button', { className: 'ghost', onclick: guard(() => showHistory(r.id)) }, 'History'),
     );
@@ -1303,17 +1320,14 @@ async function loadCampaignSources() {
             className: 'small',
             disabled: !s.available,
             title: s.available ? '' : 'nothing left to send from this file',
-            onclick: guard(async (event) => {
-              const button = event.currentTarget;
-              return submitting(button, async () => {
-                const result = await api(`/campaigns/${state.campaignId}/selection`, {
-                  method: 'POST', body: { mode: 'include_source', source: s.filename },
-                });
-                toast(`${s.filename}: ${result.selected.toLocaleString()} address(es) selected`
-                      + summarySkips(result), 'ok', 12000);
-                return loadCampaignDetail();
-              }, 'Adding…')();
-            }),
+            onclick: rowAction(async () => {
+              const result = await api(`/campaigns/${state.campaignId}/selection`, {
+                method: 'POST', body: { mode: 'include_source', source: s.filename },
+              });
+              toast(`${s.filename}: ${result.selected.toLocaleString()} address(es) selected`
+                    + summarySkips(result), 'ok', 12000);
+              return loadCampaignDetail();
+            }, 'Adding…'),
           }, 'Add file')))))));
 
   $('c-sources').append(el('p', { className: 'note mt-2' },
@@ -1521,22 +1535,22 @@ onClick('c-delete', async () => {
 /* The template and the rotation flag are now edited where they are shown, not
    smuggled into the preview request. Both reopen the preview and queue gates
    server-side, which the step rail then reflects on the reload. */
-$('c-template').onchange = guard(async (event) => {
+$('c-template').onchange = guard(submitting($('c-template'), async (event) => {
   if (!state.campaignId || !event.target.value) return;
   await api(`/campaigns/${state.campaignId}`, {
     method: 'PATCH', body: { template_id: Number(event.target.value) },
   });
   toast('Message changed. Generate a preview of the new wording.', 'warn', 8000);
   return loadCampaignDetail();
-});
+}, ''));
 
-$('c-ab-live').onchange = guard(async (event) => {
+$('c-ab-live').onchange = guard(submitting($('c-ab-live'), async (event) => {
   if (!state.campaignId) return;
   await api(`/campaigns/${state.campaignId}`, {
     method: 'PATCH', body: { ab_test: event.target.checked },
   });
   return loadCampaignDetail();
-});
+}, ''));
 
 $('c-ab').onchange = () => renderRotation('c-ab-panel', $('c-ab').checked);
 
@@ -1826,16 +1840,18 @@ function suspectRow(r) {
     ? [
         el('button', {
           className: 'primary',
-          onclick: guard(() => decide(row, r.id, 'restore')),
+          onclick: rowAction(() => decide(row, r.id, 'restore'), '…'),
           title: 'Put this back into the list as undecided',
         }, r.triage_decision === 'dropped' ? 'Bring back' : 'Undo decision'),
-        el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
+        el('button', { onclick: rowAction(() => decide(row, r.id, 'fix', fixed.value), '…') },
+          'Save fix'),
       ]
     : [
-        el('button', { onclick: guard(() => decide(row, r.id, 'approve')) }, 'Keep'),
-        el('button', { onclick: guard(() => decide(row, r.id, 'fix', fixed.value)) }, 'Save fix'),
+        el('button', { onclick: rowAction(() => decide(row, r.id, 'approve'), '…') }, 'Keep'),
+        el('button', { onclick: rowAction(() => decide(row, r.id, 'fix', fixed.value), '…') },
+          'Save fix'),
         el('button', {
-          className: 'danger', onclick: guard(() => decide(row, r.id, 'reject')),
+          className: 'danger', onclick: rowAction(() => decide(row, r.id, 'reject'), '…'),
         }, 'Drop'),
       ];
 
@@ -1899,7 +1915,23 @@ function focusRow(index) {
   rows[index]?.focus({ preventScroll: false });
 }
 
+/* Triage decisions are also driven by single keypresses - K, D, F, R - so
+   locking the buttons is not enough: holding a key repeats it, and each repeat
+   is another POST for a row whose decision has already been taken. The guard
+   lives in the function every path goes through rather than on any one control. */
+let deciding = false;
+
 async function decide(row, id, decision, corrected = '') {
+  if (deciding) return;
+  deciding = true;
+  try {
+    return await decideOnce(row, id, decision, corrected);
+  } finally {
+    deciding = false;
+  }
+}
+
+async function decideOnce(row, id, decision, corrected = '') {
   const rows = [...$('sus-body').children];
   const index = rows.indexOf(row);
   let result;
@@ -2273,12 +2305,12 @@ async function loadBlocklist() {
       el('td', { className: 'note' }, entry.reason || '—'),
       el('td', { className: 'note' }, entry.source),
       el('td', {}, el('button', {
-        onclick: guard(async () => {
+        onclick: rowAction(async () => {
           const result = await api(`/blocklist/${encodeURIComponent(entry.pattern)}`,
             { method: 'DELETE' });
           toast(`Lifted — ${result.recipients_released} address(es) released`);
           await loadBlocklist();
-        }),
+        }, 'Lifting…'),
       }, 'Unblock')))));
 }
 
