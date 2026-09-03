@@ -29,7 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import blocklist
-from app.campaigns import service
+from app.campaigns import service, summary
 from app.db.engine import session_scope
 from app.db.models import (
     Campaign,
@@ -45,6 +45,7 @@ from app.db.models import (
 )
 from app.db.repositories import (
     bump_daily_counter,
+    campaign_outcome,
     campaign_progress,
     domain_sends,
     due_followups,
@@ -233,12 +234,12 @@ class Worker:
             entry = next_pending_entry(session, campaign.id)
             if entry is None:
                 service.finish(session, campaign)
-                progress = campaign_progress(session, campaign.id)
+                # The queue-entry counts alone could not report a bounce, a
+                # reply, how long it ran or which message did better - none of
+                # which `campaign_progress` knows about.
                 self._notify_soon(
                     "campaign.finished",
-                    f"Campaign #{campaign.id} '{campaign.name}' finished - "
-                    f"{progress['sent']} sent, {progress['failed']} failed, "
-                    f"{progress['skipped']} skipped",
+                    summary.finished(campaign_outcome(session, campaign.id)),
                 )
                 self._publish({"type": "campaign.finished", "campaign_id": campaign.id})
                 return IDLE_SECONDS

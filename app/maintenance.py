@@ -16,13 +16,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy import select
 
+from app.campaigns import summary
+from app.campaigns.summary import RESULTS_AFTER_DAYS
 from app.db.engine import session_scope
-from app.db.models import Event
-from app.db.repositories import record_event, send_stats
+from app.db.models import Campaign, CampaignState, Event
+from app.db.repositories import campaign_outcome, record_event, send_stats
 from app.inbox.bounces import BounceReport, scan_bounces
 from app.inbox.replies import ReplyReport, scan_replies
 from app.logging import get_logger
@@ -88,6 +91,14 @@ class Maintenance:
             Job("event-alerts", timedelta(seconds=60), self.drain_event_alerts, now),
             Job("daily-digest", timedelta(minutes=15), self.maybe_send_digest, now),
             Job("backup", timedelta(hours=6), self.run_backup, now + timedelta(minutes=10)),
+            # Hourly is ample for something that fires once, seven days after a
+            # campaign ends.
+            Job(
+                "campaign-results",
+                timedelta(hours=1),
+                self.send_campaign_results,
+                now + timedelta(minutes=3),
+            ),
         ]
 
     async def _run(self) -> None:
@@ -179,6 +190,67 @@ class Maintenance:
             claimed = [(e.kind, e.message, e.level) for e in events]
             for event in events:
                 event.notified = True
+            return claimed
+
+    async def send_campaign_results(self) -> None:
+        """The reply rate, once it means something.
+
+        A summary sent the moment a campaign's queue empties reports the one
+        outcome the whole system exists to produce as roughly zero, every time -
+        replies arrive over the following days, which is why ``FOLLOWUP_DAYS``
+        defaults to 7,21 in the first place.
+
+        So the finish message says what went out, and this says how it did.
+        """
+        for outcome in await asyncio.to_thread(self._claim_campaign_results):
+            await self.dispatcher.notify(
+                "campaign.results", summary.results(outcome), Severity.INFO
+            )
+
+    def _claim_campaign_results(self) -> list[dict[str, Any]]:
+        """Campaigns ready for a results summary, marked as reported.
+
+        Which ones have already had one is recorded as an event rather than a
+        column - the pattern ``Event.notified`` and ``last_event`` already
+        establish, and it avoids a migration for a flag. There are a handful of
+        campaigns; reading them all is free.
+        """
+        cutoff = datetime.now() - timedelta(days=RESULTS_AFTER_DAYS)
+        with session_scope() as session:
+            already = {
+                (event.payload or {}).get("campaign_id")
+                for event in session.execute(
+                    select(Event).where(Event.kind == "campaign.results")
+                ).scalars()
+            }
+            candidates = list(
+                session.execute(
+                    select(Campaign).where(
+                        Campaign.state.in_(
+                            (CampaignState.DONE.value, CampaignState.STOPPED.value)
+                        ),
+                        Campaign.finished_at.is_not(None),
+                        Campaign.finished_at <= cutoff,
+                    )
+                ).scalars()
+            )
+
+            claimed = []
+            for campaign in candidates:
+                if campaign.id in already:
+                    continue
+                outcome = campaign_outcome(session, campaign.id)
+                # Nothing was mailed, so there is nothing to report. A dry run
+                # reaches here too, and its "results" would be all zeros.
+                if not outcome["sent"] or campaign.dry_run:
+                    continue
+                record_event(
+                    session,
+                    "campaign.results",
+                    f"Results reported for campaign #{campaign.id}",
+                    payload={"campaign_id": campaign.id, "replied": outcome["replied"]},
+                )
+                claimed.append(outcome)
             return claimed
 
     async def maybe_send_digest(self) -> None:

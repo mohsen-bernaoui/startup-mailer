@@ -290,3 +290,146 @@ class TestTheOpenConsoleIsToldToo:
         caster = Broadcaster()
         # No loop learned yet and nothing subscribed: a no-op, not a crash.
         caster.publish_threadsafe({"type": "campaign.paused"})
+
+
+class TestCampaignResults:
+    """The reply rate, sent once the number means something.
+
+    A summary at the finish moment reports the one outcome the system exists to
+    produce as roughly zero, because replies arrive over the following days -
+    which is why FOLLOWUP_DAYS defaults to 7,21 in the first place.
+    """
+
+    def _finished_campaign(self, app_db, *, days_ago: float, sent: int = 3, replies: int = 1):  # type: ignore[no-untyped-def]
+        from datetime import timedelta
+
+        from app.db.models import (
+            Campaign,
+            QueueEntry,
+            QueueState,
+            Recipient,
+            RecipientStatus,
+            Send,
+            SendStatus,
+            Template,
+        )
+
+        now = datetime.now()
+        with app_db.session_scope() as session:
+            campaign = Campaign(
+                name="finished one",
+                state="done",
+                finished_at=now - timedelta(days=days_ago),
+            )
+            session.add(campaign)
+            session.flush()
+            template = session.query(Template).filter(Template.name == "en_initial").one()
+            for index in range(sent):
+                local = f"rh{index}"
+                recipient = Recipient(
+                    email=f"{local}@co{index}.tn",
+                    domain=f"co{index}.tn",
+                    local_part=local,
+                    quality="clean",
+                    status=RecipientStatus.REPLIED.value
+                    if index < replies
+                    else RecipientStatus.SENT.value,
+                )
+                session.add(recipient)
+                session.flush()
+                session.add_all(
+                    [
+                        Send(
+                            recipient_id=recipient.id,
+                            campaign_id=campaign.id,
+                            template_id=template.id,
+                            step=0,
+                            status=SendStatus.SENT.value,
+                            sent_at=now - timedelta(days=days_ago + 1),
+                        ),
+                        QueueEntry(
+                            campaign_id=campaign.id,
+                            recipient_id=recipient.id,
+                            position=index,
+                            state=QueueState.SENT.value,
+                        ),
+                    ]
+                )
+            session.flush()
+            return campaign.id
+
+    def test_a_campaign_that_just_finished_waits(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        self._finished_campaign(app_db, days_ago=0.04)  # an hour ago
+        assert maintenance._claim_campaign_results() == []
+
+    def test_after_the_delay_it_reports(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        campaign_id = self._finished_campaign(app_db, days_ago=8, sent=3, replies=1)
+        claimed = maintenance._claim_campaign_results()
+        assert [c["id"] for c in claimed] == [campaign_id]
+        assert claimed[0]["sent"] == 3
+        assert claimed[0]["replied"] == 1
+
+    def test_it_reports_exactly_once(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Otherwise the same campaign would be summarised every hour, for ever."""
+        self._finished_campaign(app_db, days_ago=8)
+        assert len(maintenance._claim_campaign_results()) == 1
+        assert maintenance._claim_campaign_results() == []
+
+    def test_a_campaign_that_sent_nothing_is_skipped(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A results summary of all zeros is not a result."""
+        self._finished_campaign(app_db, days_ago=8, sent=0)
+        assert maintenance._claim_campaign_results() == []
+
+    def test_a_dry_run_is_skipped(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+
+        campaign_id = self._finished_campaign(app_db, days_ago=8)
+        with app_db.session_scope() as session:
+            session.get(Campaign, campaign_id).dry_run = True
+        assert maintenance._claim_campaign_results() == []
+
+    def test_the_text_leads_with_the_reply_rate(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The first line becomes the email subject, so it has to carry the
+        answer rather than the campaign's name alone."""
+        from app.campaigns import summary
+
+        self._finished_campaign(app_db, days_ago=8, sent=4, replies=1)
+        text = summary.results(maintenance._claim_campaign_results()[0])
+        first = text.splitlines()[0]
+        assert "1 reply from 4 sent" in first
+        assert "25.0%" in first
+        assert len(first) <= 90, "the subject line would be truncated"
+
+
+class TestTheDigestMeansYesterday:
+    def test_its_numbers_are_windowed(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """`_digest_text` calls send_stats(days=1) and prints sent_total,
+        replied and reply_rate under the word "Yesterday". Four of those six
+        outputs ignored the window, so it reported lifetime totals."""
+        from datetime import timedelta
+
+        from app.db.models import Recipient, RecipientStatus, Send, SendStatus
+
+        now = datetime.now()
+        with app_db.session_scope() as session:
+            for index, age in enumerate([0.1, 40]):
+                recipient = Recipient(
+                    email=f"x{index}@co.tn",
+                    domain="co.tn",
+                    local_part=f"x{index}",
+                    quality="clean",
+                    status=RecipientStatus.SENT.value,
+                )
+                session.add(recipient)
+                session.flush()
+                session.add(
+                    Send(
+                        recipient_id=recipient.id,
+                        step=0,
+                        status=SendStatus.SENT.value,
+                        sent_at=now - timedelta(days=age),
+                    )
+                )
+
+        text = maintenance._digest_text()
+        assert "1 sent" in text, f"the digest is not windowed: {text}"

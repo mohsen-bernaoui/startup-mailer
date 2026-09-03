@@ -627,7 +627,9 @@ def status() -> None:
         from app.db.repositories import running_campaign
 
         campaign = running_campaign(session)
-        stats = send_stats(session)
+        # All time: this line is labelled "Totals", and the default window
+        # would quietly make it the last 30 days now that it applies.
+        stats = send_stats(session, days=None)
         if campaign is not None:
             echo(
                 f"Running: #{campaign.id} '{campaign.name}' "

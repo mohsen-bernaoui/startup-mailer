@@ -43,8 +43,25 @@ def _rate(part: int, whole: int) -> float:
 
 
 @router.get("/stats")
-def stats(session: SessionDep, days: int = 30) -> dict[str, Any]:
-    return send_stats(session, days=days)
+def stats(
+    session: SessionDep,
+    days: int | None = 30,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> dict[str, Any]:
+    """Sending outcomes, narrowed the same way in every number returned.
+
+    Three filters, each answering a question nothing else on the screen answers:
+    which campaign, over what period, and initial messages against follow-ups.
+    ``days=0`` or omitted-as-null means all time.
+
+    The payload carries the two chart series as well. The Stats screen used to
+    fetch those from ``/dashboard``, which knows nothing about any filter, so
+    narrowing the tables left the charts above them showing everything.
+    """
+    return send_stats(
+        session, days=days or None, campaign_id=campaign_id, step=step
+    )
 
 
 @router.get("/defaults")

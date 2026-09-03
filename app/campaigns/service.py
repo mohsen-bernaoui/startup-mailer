@@ -16,6 +16,7 @@ from datetime import date, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.campaigns import summary
 from app.campaigns.materialize import mark_queued, materialize, release_queued
 from app.campaigns.schedule import ScheduleError, ScheduleRequest, plan_schedule
 from app.db.models import (
@@ -28,6 +29,7 @@ from app.db.models import (
     Template,
 )
 from app.db.repositories import (
+    campaign_outcome,
     campaign_progress,
     record_event,
     running_campaign,
@@ -683,12 +685,30 @@ def resume(session: Session, campaign: Campaign, settings: Settings) -> Approval
 
 
 def stop(session: Session, campaign: Campaign) -> None:
+    """End a campaign for good, releasing the addresses it had reserved.
+
+    A stop that had already mailed people is recorded at ``high`` so the alert
+    bridge announces it - stopping after 200 sends was completely silent, while
+    the kill switch was loud. A stop with nothing sent stays at ``info``: there
+    is no outcome to report, and a message about it would be noise.
+    """
     if campaign.state in (CampaignState.DONE.value, CampaignState.STOPPED.value):
         return
     release_queued(session, campaign.id)
     campaign.state = CampaignState.STOPPED.value
     campaign.finished_at = datetime.now()
-    record_event(session, "campaign.stopped", f"Campaign #{campaign.id} stopped")
+    session.flush()
+
+    # Read after the state change, so the summary describes the campaign as it
+    # now stands rather than as it was a line ago.
+    outcome = campaign_outcome(session, campaign.id)
+    record_event(
+        session,
+        "campaign.stopped",
+        summary.stopped(outcome) if outcome["sent"] else f"Campaign #{campaign.id} stopped",
+        level="high" if outcome["sent"] else "info",
+        payload={"campaign_id": campaign.id},
+    )
     session.flush()
 
 

@@ -355,14 +355,55 @@ def recent_events(session: Session, limit: int = 50) -> list[Event]:
 # --- statistics ------------------------------------------------------------
 
 
-def send_stats(session: Session, days: int = 30) -> dict[str, Any]:
-    since = datetime.now() - timedelta(days=days)
+def send_filters(
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[Any]:
+    """The predicates that narrow a statistic, in one place.
+
+    Every query in :func:`send_stats` applies this list, because the previous
+    arrangement applied its window to two of six outputs and left the rest
+    lifetime. That is not a tidiness problem: ``bounce_rate`` divided a windowed
+    numerator by a lifetime denominator, and the daily digest called
+    ``send_stats(days=1)`` and then printed lifetime totals under the word
+    "Yesterday".
+
+    Returning a list rather than filtering inside each query is what makes the
+    next statistic added here correct by default.
+    """
+    clauses: list[Any] = []
+    if days is not None:
+        clauses.append(Send.sent_at >= datetime.now() - timedelta(days=days))
+    if campaign_id is not None:
+        clauses.append(Send.campaign_id == campaign_id)
+    if step is not None:
+        clauses.append(Send.step == step)
+    return clauses
+
+
+def send_stats(
+    session: Session,
+    days: int | None = 30,
+    *,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> dict[str, Any]:
+    """Sending outcomes, narrowed the same way in every number returned.
+
+    ``days=None`` means all time - which is what ``mailer status`` asks for, so
+    its "Totals" line keeps meaning totals now that the window actually applies.
+
+    ``step`` is 0 for the initial message and 1..n for follow-ups, and answers
+    the question behind having follow-ups at all: whether they earn replies.
+    """
+    where = send_filters(days=days, campaign_id=campaign_id, step=step)
+    sent_only = [*where, Send.status == SendStatus.SENT.value]
 
     by_status: dict[str, int] = dict(
         session.execute(
-            select(Send.status, func.count(Send.id))
-            .where(Send.sent_at >= since)
-            .group_by(Send.status)
+            select(Send.status, func.count(Send.id)).where(*where).group_by(Send.status)
         )
         .tuples()
         .all()
@@ -372,7 +413,7 @@ def send_stats(session: Session, days: int = 30) -> dict[str, Any]:
         {"day": str(day), "count": count}
         for day, count in session.execute(
             select(func.date(Send.sent_at), func.count(Send.id))
-            .where(Send.sent_at >= since, Send.status == SendStatus.SENT.value)
+            .where(*sent_only)
             .group_by(func.date(Send.sent_at))
             .order_by(func.date(Send.sent_at))
         ).all()
@@ -384,56 +425,32 @@ def send_stats(session: Session, days: int = 30) -> dict[str, Any]:
             select(Source.filename, func.count(Send.id))
             .join(Recipient, Send.recipient_id == Recipient.id)
             .join(Source, Recipient.source_id == Source.id, isouter=True)
-            .where(Send.status == SendStatus.SENT.value)
+            .where(*sent_only)
             .group_by(Source.filename)
             .order_by(func.count(Send.id).desc())
         ).all()
     ]
 
-    # Per-variant reply rate: the only thing that says which pitch actually
-    # works, and the reason templates carry a variant at all.
-    by_template = [
-        {
-            "template": name or "unknown",
-            "variant": variant or "-",
-            "sent": sent,
-            "replied": replied_count,
-            "reply_rate": round(replied_count / sent, 4) if sent else 0.0,
-        }
-        for name, variant, sent, replied_count in session.execute(
-            select(
-                Template.name,
-                Template.variant,
-                func.count(Send.id),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (Recipient.status == RecipientStatus.REPLIED.value, 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-            )
-            .join(Send, Send.template_id == Template.id)
-            .join(Recipient, Send.recipient_id == Recipient.id)
-            .where(Send.status == SendStatus.SENT.value)
-            .group_by(Template.name, Template.variant)
-            .order_by(Template.variant)
-        ).all()
-    ]
+    by_template = variant_performance(
+        session, campaign_id=campaign_id, days=days, step=step
+    )
 
+    # Counted through `Send`, not off the recipients table.  It used to be a bare
+    # `count(Recipient.id) where status = 'replied'`, joined to nothing - so it
+    # could not be narrowed by window, campaign or step at all, and no filter
+    # applied to it. `daily_activity` already counts replies this way.
+    #
+    # `distinct` because a recipient with an initial message and two follow-ups
+    # has three send rows and is still one reply.
     replied = int(
         session.execute(
-            select(func.count(Recipient.id)).where(
-                Recipient.status == RecipientStatus.REPLIED.value
-            )
+            select(func.count(func.distinct(Send.recipient_id)))
+            .join(Recipient, Send.recipient_id == Recipient.id)
+            .where(*sent_only, Recipient.status == RecipientStatus.REPLIED.value)
         ).scalar_one()
     )
     sent_total = int(
-        session.execute(
-            select(func.count(Send.id)).where(Send.status == SendStatus.SENT.value)
-        ).scalar_one()
+        session.execute(select(func.count(Send.id)).where(*sent_only)).scalar_one()
     )
     bounced = by_status.get(SendStatus.BOUNCED.value, 0)
 
@@ -442,12 +459,103 @@ def send_stats(session: Session, days: int = 30) -> dict[str, Any]:
         "by_day": by_day,
         "by_source": by_source[:20],
         "by_template": by_template,
+        # The Stats screen used to take these two from `/dashboard`, which knows
+        # nothing about any filter - so filtering narrowed the tables while the
+        # charts above them kept showing everything.
+        "variants": by_template,
+        "daily": daily_activity(session, days=days or 30, campaign_id=campaign_id, step=step),
         "sent_total": sent_total,
         "replied": replied,
         "bounced": bounced,
+        # Both rates over the same denominator. `bounce_rate` used to divide a
+        # windowed numerator by a lifetime one.
         "reply_rate": round(replied / sent_total, 4) if sent_total else 0.0,
         "bounce_rate": round(bounced / sent_total, 4) if sent_total else 0.0,
+        "filters": {"days": days, "campaign_id": campaign_id, "step": step},
     }
+
+
+def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
+    """What one campaign actually produced.
+
+    A campaign was modelled as a thing that *runs* - rich vocabulary for getting
+    it started, none at all for what it achieved. It carries ``approved_at`` and
+    ``finished_at`` and had no notion of a result, which is why the finish
+    notification could only report queue mechanics and why the Stats screen could
+    not answer "how did that one do".
+
+    One shape, used by the finish message, the delayed results message, the Stats
+    filter and the report panel - four surfaces that would otherwise each grow
+    their own arithmetic and drift apart, as ``send_stats`` already had.
+
+    The span is measured from the first and last message actually sent, not from
+    ``approved_at``: a campaign approved on Monday to start on Friday did not run
+    for five days.
+    """
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None:
+        raise ValueError(f"campaign {campaign_id} not found")
+
+    stats = send_stats(session, days=None, campaign_id=campaign_id)
+    progress = campaign_progress(session, campaign_id)
+
+    span = session.execute(
+        select(func.min(Send.sent_at), func.max(Send.sent_at)).where(
+            Send.campaign_id == campaign_id, Send.status == SendStatus.SENT.value
+        )
+    ).one()
+    first_send, last_send = span
+
+    # Follow-ups belonging to this campaign, not the global count: `Followup`
+    # carries `campaign_id` and nothing was reading it.
+    pending = and_(Followup.sent_at.is_(None), Followup.cancelled_at.is_(None))
+
+    def tally(condition: Any) -> Any:
+        return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+    followups = session.execute(
+        select(
+            tally(pending),
+            tally(Followup.sent_at.is_not(None)),
+            tally(Followup.cancelled_at.is_not(None)),
+            func.min(case((pending, Followup.due_at))),
+        ).where(Followup.campaign_id == campaign_id)
+    ).one()
+
+    return {
+        "id": campaign.id,
+        "name": campaign.name,
+        "state": campaign.state,
+        "dry_run": campaign.dry_run,
+        "ab_test": campaign.ab_test,
+        "queued": progress["total"],
+        "sent": stats["sent_total"],
+        "failed": progress["failed"],
+        "skipped": progress["skipped"],
+        "pending": progress["pending"],
+        "bounced": stats["bounced"],
+        "replied": stats["replied"],
+        "reply_rate": stats["reply_rate"],
+        "bounce_rate": stats["bounce_rate"],
+        "first_send": first_send.isoformat(timespec="seconds") if first_send else None,
+        "last_send": last_send.isoformat(timespec="seconds") if last_send else None,
+        # Calendar days the sending spanned, counting the first: a campaign that
+        # sent everything in one afternoon ran for one day, not zero.
+        "days": ((last_send.date() - first_send.date()).days + 1)
+        if first_send and last_send
+        else 0,
+        "finished_at": campaign.finished_at.isoformat(timespec="seconds")
+        if campaign.finished_at
+        else None,
+        "followups": {
+            "scheduled": int(followups[0]),
+            "sent": int(followups[1]),
+            "cancelled": int(followups[2]),
+            "next_due": followups[3].isoformat(timespec="seconds") if followups[3] else None,
+        },
+        "variants": stats["variants"],
+    }
+
 
 
 def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
@@ -516,7 +624,13 @@ def followup_counts(session: Session, now: datetime) -> dict[str, int]:
     return dict(zip(keys, (int(v) for v in row), strict=True))
 
 
-def daily_activity(session: Session, days: int = 30) -> list[dict[str, Any]]:
+def daily_activity(
+    session: Session,
+    days: int = 30,
+    *,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[dict[str, Any]]:
     """One row per calendar day: sent, bounced, failed, and replies received.
 
     Every day in the window is present, including the ones with nothing on them.
@@ -531,16 +645,24 @@ def daily_activity(session: Session, days: int = 30) -> list[dict[str, Any]]:
     start = today - timedelta(days=days - 1)
     start_dt = datetime.combine(start, datetime.min.time())
 
+    # The same narrowing the tables use, so the chart above them cannot show a
+    # different campaign from the numbers below.
+    narrow = send_filters(campaign_id=campaign_id, step=step)
+
     rows = session.execute(
         select(func.date(Send.sent_at), Send.status, func.count(Send.id))
-        .where(Send.sent_at >= start_dt)
+        .where(Send.sent_at >= start_dt, *narrow)
         .group_by(func.date(Send.sent_at), Send.status)
     ).all()
 
     replies = session.execute(
         select(func.date(Send.sent_at), func.count(func.distinct(Send.recipient_id)))
         .join(Recipient, Send.recipient_id == Recipient.id)
-        .where(Send.sent_at >= start_dt, Recipient.status == RecipientStatus.REPLIED.value)
+        .where(
+            Send.sent_at >= start_dt,
+            Recipient.status == RecipientStatus.REPLIED.value,
+            *narrow,
+        )
         .group_by(func.date(Send.sent_at))
     ).all()
 
@@ -640,8 +762,21 @@ def overall_progress(
     }
 
 
-def variant_performance(session: Session, campaign_id: int | None = None) -> list[dict[str, Any]]:
-    """Sent and replies per template variant, optionally for one campaign."""
+def variant_performance(
+    session: Session,
+    campaign_id: int | None = None,
+    *,
+    days: int | None = None,
+    step: int | None = None,
+) -> list[dict[str, Any]]:
+    """Sent and replies per template variant, narrowed the same way as the rest.
+
+    A reply is ``Recipient.status == 'replied'``, which is a *current* status
+    rather than a record of which message was answered - so someone mailed by two
+    campaigns counts as a reply for both. That has always been true here; knowing
+    which message earned a reply would mean recording it in the IMAP scanner,
+    which is a different piece of work.
+    """
     stmt = (
         select(
             Template.name,
@@ -656,12 +791,13 @@ def variant_performance(session: Session, campaign_id: int | None = None) -> lis
         )
         .join(Send, Send.template_id == Template.id)
         .join(Recipient, Send.recipient_id == Recipient.id)
-        .where(Send.status == SendStatus.SENT.value)
+        .where(
+            Send.status == SendStatus.SENT.value,
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
         .group_by(Template.name, Template.variant)
         .order_by(Template.variant)
     )
-    if campaign_id is not None:
-        stmt = stmt.where(Send.campaign_id == campaign_id)
     return [
         {
             "template": name,
