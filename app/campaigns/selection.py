@@ -30,6 +30,7 @@ from app.db.models import (
 )
 from app.db.repositories import UNREACHABLE, RecipientFilter, recipient_query
 from app.extract.tlds import is_consumer_domain
+from app.settings import get_settings
 
 
 @dataclass(slots=True)
@@ -41,6 +42,12 @@ class SelectionSummary:
     already_contacted: int = 0
     suspect_skipped: int = 0
     blacklisted: int = 0
+    #: Your own address, found in the scraped list.  It is in there: the corpus
+    #: was scraped from public directories and one of them lists you.
+    own_address: int = 0
+    #: ``noreply@``, ``postmaster@``, ``abuse@`` and the rest - addresses that
+    #: reach a robot or nobody.
+    role_address: int = 0
     per_domain_trimmed: int = 0
     #: Addresses kept despite the per-company cap because their domain is a
     #: mailbox provider, not a company.  Reported separately so the total is
@@ -55,6 +62,8 @@ class SelectionSummary:
             "already_contacted": self.already_contacted,
             "suspect_skipped": self.suspect_skipped,
             "blacklisted": self.blacklisted,
+            "own_address": self.own_address,
+            "role_address": self.role_address,
             "per_domain_trimmed": self.per_domain_trimmed,
             "isp_exempt": self.isp_exempt,
             "sources": self.sources,
@@ -102,6 +111,13 @@ def resolve_selection(
     one_per_domain: bool = False,
 ) -> tuple[list[Recipient], SelectionSummary]:
     """Apply every stored operation and return the recipients, in send order."""
+    # Imported here, not at module scope: `app.sending`'s package __init__ pulls
+    # in the worker, which imports `app.campaigns.service`, which imports this
+    # module. Deferring the one function needed breaks that cycle without moving
+    # the policy away from the sender that also enforces it.
+    from app.sending.policy import is_blocked_address
+
+    settings = get_settings()
     summary = SelectionSummary()
     included: set[int] = set()
     excluded: set[int] = set()
@@ -136,6 +152,17 @@ def resolve_selection(
         ).scalars()
     )
 
+    # The two addresses the *sender* refuses were until now only checked at the
+    # moment of delivery, so they were selected, counted, queued, and shown in
+    # the list you approved - then skipped silently. You approved 400 and mailed
+    # 398. That is the identical failure the blocklist table was created to fix
+    # (see BlocklistEntry), and it survived here in a second mechanism.
+    #
+    # Settings are read here rather than passed in on purpose: a keyword every
+    # call site has to remember is a guard that eventually gets forgotten, and
+    # this one exists to keep a message off your own desk.
+    own = {a.strip().lower() for a in (settings.gmail_user, settings.reply_to) if a}
+
     kept: list[Recipient] = []
     for recipient in recipients:
         if recipient.status == RecipientStatus.BLOCKED.value:
@@ -149,6 +176,12 @@ def resolve_selection(
             continue
         if recipient.quality == "suspect" and not include_suspect:
             summary.suspect_skipped += 1
+            continue
+        if recipient.email.strip().lower() in own:
+            summary.own_address += 1
+            continue
+        if is_blocked_address(recipient.email):
+            summary.role_address += 1
             continue
         kept.append(recipient)
 
