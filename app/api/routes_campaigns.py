@@ -19,7 +19,7 @@ from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
 from app.db.models import Campaign, Recipient, SelectionMode, Template
 from app.db.repositories import campaign_progress, record_event
-from app.sending.broadcast import broadcaster
+from app.sending.broadcast import MAX_SUBSCRIBERS, broadcaster
 from app.sending.smtp_client import build_message, write_preview
 from app.sending.templates import render
 
@@ -412,6 +412,14 @@ async def stream(campaign_id: int) -> EventSourceResponse:
     Sends a keep-alive every 15 seconds: an idle campaign between batches can go
     a quarter of an hour without an event, and proxies drop silent connections.
     """
+
+    # Checked here rather than inside the generator: a 503 is a usable answer,
+    # whereas a stream that dies on its first read looks like a network fault.
+    if broadcaster.subscriber_count() >= MAX_SUBSCRIBERS:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{MAX_SUBSCRIBERS} live-activity streams are already open",
+        )
 
     async def events() -> Any:
         async with broadcaster.subscribe() as queue:

@@ -14,6 +14,16 @@ from typing import Any
 
 QUEUE_SIZE = 100
 
+#: Ceiling on concurrent listeners. Each queue is bounded, so no single
+#: subscriber can grow without limit - but the *number* of them was unbounded,
+#: and a tab in a reload loop could accumulate connections until the event loop
+#: suffered. One operator does not need more than a handful of open tabs.
+MAX_SUBSCRIBERS = 16
+
+
+class TooManySubscribers(RuntimeError):
+    """The stream is at capacity.  The caller should answer 503."""
+
 
 class Broadcaster:
     def __init__(self) -> None:
@@ -29,6 +39,10 @@ class Broadcaster:
 
     @contextlib.asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
+        if len(self._subscribers) >= MAX_SUBSCRIBERS:
+            raise TooManySubscribers(
+                f"{MAX_SUBSCRIBERS} live-activity streams are already open"
+            )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=QUEUE_SIZE)
         self._subscribers.add(queue)
         try:
