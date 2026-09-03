@@ -25,6 +25,7 @@ from app.db.repositories import (
     queued_campaigns,
     recent_events,
     recent_replies,
+    recipients_by_status,
     running_campaign,
     send_stats,
     sending_days_before,
@@ -155,7 +156,10 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
     weekdays = schedule.weekdays if schedule else settings.default_weekdays
     window_open = policy.in_send_window(now, window_start, window_end, weekdays)
 
-    progress = overall_progress(session)
+    # Grouped once and shared: overall_progress and status_breakdown are two
+    # views of the same counts and each used to run the query itself.
+    by_status = recipients_by_status(session)
+    progress = overall_progress(session, by_status)
     worker = runtime.worker
     problems = settings.check_ready_to_send()
     warnings = settings.check_warnings()
@@ -230,7 +234,7 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         # numbers above and the picture below disagree by one poll interval.
         "charts": {
             "daily": daily_activity(session, days=30),
-            "statuses": status_breakdown(session),
+            "statuses": status_breakdown(session, by_status),
             "variants": variant_performance(session),
         },
         # --- follow-ups and health ------------------------------------------

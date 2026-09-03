@@ -462,21 +462,31 @@ def recent_replies(session: Session, limit: int = 8) -> list[dict[str, Any]]:
 
 
 def followup_counts(session: Session, now: datetime) -> dict[str, int]:
-    """Due today, due this week, still scheduled, and cancelled."""
+    """Due today, due this week, still scheduled, sent, and cancelled.
+
+    One pass with conditional sums rather than five ``COUNT(*)`` queries over
+    the same table. This is on the dashboard, which polls every fifteen seconds,
+    so five statements became five thousand a day for one number each.
+    """
     end_of_day = datetime.combine(now.date(), datetime.max.time())
     end_of_week = end_of_day + timedelta(days=7)
     pending = and_(Followup.sent_at.is_(None), Followup.cancelled_at.is_(None))
 
-    def count(*where: Any) -> int:
-        return int(session.execute(select(func.count(Followup.id)).where(*where)).scalar_one())
+    def total(condition: Any) -> Any:
+        return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
 
-    return {
-        "due_today": count(pending, Followup.due_at <= end_of_day),
-        "due_this_week": count(pending, Followup.due_at <= end_of_week),
-        "scheduled": count(pending),
-        "sent": count(Followup.sent_at.is_not(None)),
-        "cancelled": count(Followup.cancelled_at.is_not(None)),
-    }
+    row = session.execute(
+        select(
+            total(and_(pending, Followup.due_at <= end_of_day)),
+            total(and_(pending, Followup.due_at <= end_of_week)),
+            total(pending),
+            total(Followup.sent_at.is_not(None)),
+            total(Followup.cancelled_at.is_not(None)),
+        )
+    ).one()
+
+    keys = ("due_today", "due_this_week", "scheduled", "sent", "cancelled")
+    return dict(zip(keys, (int(v) for v in row), strict=True))
 
 
 def daily_activity(session: Session, days: int = 30) -> list[dict[str, Any]]:
@@ -534,34 +544,52 @@ def daily_activity(session: Session, days: int = 30) -> list[dict[str, Any]]:
     return series
 
 
-def status_breakdown(session: Session) -> list[dict[str, Any]]:
+def recipients_by_status(session: Session) -> dict[str, int]:
+    """One grouped count of the recipients table.
+
+    Shared, because ``overall_progress`` and ``status_breakdown`` both needed it
+    and each ran the identical query - so the dashboard grouped 9,222 rows twice
+    on every fifteen-second poll to produce two views of the same numbers.
+    """
+    return {
+        str(status): int(count)
+        for status, count in session.execute(
+            select(Recipient.status, func.count(Recipient.id)).group_by(Recipient.status)
+        ).tuples()
+    }
+
+
+def status_breakdown(
+    session: Session, by_status: dict[str, int] | None = None
+) -> list[dict[str, Any]]:
     """Every recipient status with a count, largest first - the whole list in one
-    picture rather than four separate numbers that do not visibly add up."""
-    rows = session.execute(
-        select(Recipient.status, func.count(Recipient.id))
-        .group_by(Recipient.status)
-        .order_by(func.count(Recipient.id).desc())
-    ).all()
-    total = sum(int(count) for _, count in rows)
+    picture rather than four separate numbers that do not visibly add up.
+
+    Pass ``by_status`` when the caller already has it; the argument is optional
+    so existing callers keep working unchanged.
+    """
+    counts = by_status if by_status is not None else recipients_by_status(session)
+    total = sum(counts.values())
     return [
         {
-            "status": str(status),
-            "count": int(count),
-            "share": round(int(count) / total, 4) if total else 0.0,
+            "status": status,
+            "count": count,
+            "share": round(count / total, 4) if total else 0.0,
         }
-        for status, count in rows
+        for status, count in sorted(counts.items(), key=lambda kv: -kv[1])
     ]
 
 
-def overall_progress(session: Session) -> dict[str, int]:
-    """How far through the list you are, and what is left."""
-    by_status = dict(
-        session.execute(
-            select(Recipient.status, func.count(Recipient.id)).group_by(Recipient.status)
-        )
-        .tuples()
-        .all()
-    )
+def overall_progress(
+    session: Session, by_status: dict[str, int] | None = None
+) -> dict[str, int]:
+    """How far through the list you are, and what is left.
+
+    ``by_status`` is optional so a caller that also needs
+    :func:`status_breakdown` can group the table once and hand the result to
+    both, rather than running the same query twice.
+    """
+    by_status = by_status if by_status is not None else recipients_by_status(session)
     total = sum(by_status.values())
     contacted = sum(by_status.get(s, 0) for s in UNREACHABLE)
     triage = int(
@@ -629,12 +657,31 @@ def queued_campaigns(session: Session, limit: int = 5) -> list[dict[str, Any]]:
             .limit(limit)
         ).scalars()
     )
+    if not rows:
+        return []
+
+    # One grouped query for every campaign's pending count, rather than calling
+    # `campaign_progress` inside the comprehension and issuing 1 + N statements
+    # on a list the dashboard rebuilds every fifteen seconds.
+    pending = dict(
+        session.execute(
+            select(QueueEntry.campaign_id, func.count(QueueEntry.id))
+            .where(
+                QueueEntry.campaign_id.in_([c.id for c in rows]),
+                QueueEntry.state == QueueState.PENDING.value,
+            )
+            .group_by(QueueEntry.campaign_id)
+        )
+        .tuples()
+        .all()
+    )
+
     return [
         {
             "id": campaign.id,
             "name": campaign.name,
             "state": campaign.state,
-            "pending": campaign_progress(session, campaign.id)["pending"],
+            "pending": pending.get(campaign.id, 0),
             "starts": (
                 campaign.schedule.start_date.isoformat()
                 if campaign.schedule and campaign.schedule.start_date

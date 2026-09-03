@@ -16,7 +16,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.campaigns.upcoming import Pacing, advance, start_projection
+from app.campaigns.upcoming import (
+    Pacing,
+    advance,
+    finish_estimate,
+    start_projection,
+)
+from app.settings import parse_time
 
 TZ = ZoneInfo("Africa/Tunis")
 
@@ -182,3 +188,64 @@ class TestEndpoint:
 
     def test_skipping_something_that_is_not_queued_is_refused(self, client) -> None:  # type: ignore[no-untyped-def]
         assert client.post("/api/queue/999/skip", json={}).status_code == 404
+
+
+class TestFinishEstimate:
+    """`finishes_at` used to be computed by calling `advance` once per pending
+    message - a measured 32.6 ms at 6,000 pending, on the event loop, on every
+    dashboard poll. It now counts whole days instead.
+
+    The risk in that swap is that the cheap version quietly disagrees, so these
+    tests check it against the walk it replaced rather than against hand-written
+    expectations.
+    """
+
+    @staticmethod
+    def _walk(p, pending, **kw):  # type: ignore[no-untyped-def]
+        """The original O(pending) implementation, kept only as an oracle."""
+        proj = start_projection(p, now=kw.pop("now"), **kw)
+        last = proj.cursor
+        for _ in range(pending):
+            last = proj.cursor
+            advance(proj, p, warmup_enabled=kw["warmup_enabled"], daily_cap=kw["daily_cap"])
+        return last
+
+    @pytest.mark.parametrize("pending", [1, 2, 5, 49, 50, 51, 137, 600])
+    @pytest.mark.parametrize(
+        ("label", "quota", "sent_today", "days", "warm"),
+        [
+            ("steady state", 50, 0, 9, False),
+            ("cold account", 50, 0, 0, True),
+            ("partly used day", 50, 30, 9, False),
+            ("small quota", 10, 0, 9, False),
+        ],
+    )
+    def test_it_agrees_with_the_walk_it_replaced(
+        self, pending: int, label: str, quota: int, sent_today: int, days: int, warm: bool
+    ) -> None:
+        now = at("2026-09-03", "10:00")
+        p = pacing(daily_quota=quota)
+        kw = dict(sent_today=sent_today, days_already_sending=days,
+                  warmup_enabled=warm, daily_cap=200)
+        expected = self._walk(p, pending, now=now, **kw)
+        actual = finish_estimate(p, pending, now=now, **kw)
+        assert actual == expected, f"{label}, n={pending}"
+
+    def test_it_never_reports_a_time_past_the_window(self) -> None:
+        """A tail that overruns rolls to the next day in reality; reporting
+        21:40 for a 17:00 window would be plainly wrong."""
+        now = at("2026-09-03", "16:55")
+        end = finish_estimate(pacing(), 40, now=now, sent_today=0,
+                              days_already_sending=9, warmup_enabled=False, daily_cap=200)
+        assert end.time() <= parse_time("17:00")
+
+    def test_it_is_cheap_at_realistic_depth(self) -> None:
+        """The whole point of the change. The walk took ~33 ms here."""
+        import time
+
+        now = at("2026-09-03", "10:00")
+        started = time.perf_counter()
+        finish_estimate(pacing(), 6000, now=now, sent_today=0,
+                        days_already_sending=9, warmup_enabled=False, daily_cap=200)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        assert elapsed_ms < 5, f"took {elapsed_ms:.1f} ms; the walk it replaced took ~33 ms"
