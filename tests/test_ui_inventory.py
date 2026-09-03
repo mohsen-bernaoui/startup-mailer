@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
@@ -57,10 +58,16 @@ CONTROLS = {
         "s-domain", "s-date", "s-apply",
         "q-show", "a-check", "a-confirm", "a-approve",
         "c-pause", "c-resume", "c-clone", "c-stop",
+        # Editing a campaign after it exists. All four of these were write-once
+        # until now, so there was nothing here to survive.
+        "c-rename", "c-delete", "c-clone-top", "c-ab-live",
     ],
     "templates": [
         "t-select", "t-sample", "t-render", "t-save",
         "t-test", "t-approve", "t-revoke", "t-subject", "t-body",
+        # Writing your own message, rather than only rewording the four bundled
+        # ones. POST /templates existed and nothing in the browser called it.
+        "t-new", "t-duplicate", "t-delete", "t-name", "t-step", "t-variant", "t-active",
     ],
     "suspects": ["sus-reason", "sus-prev", "sus-next"],
     "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
@@ -271,3 +278,107 @@ class TestReviewFixesHold:
         body = client.get("/api/sources").json()
         assert "extracted_at" in str(body) or body["sources"] == []
         assert "extracted_at" in JS, "the Settings table does not show it"
+
+
+class TestFormsAreForms:
+    """There were zero ``<form>`` elements, zero ``required``, zero
+    ``aria-invalid`` and zero ``aria-describedby`` in the entire product.
+
+    Consequences that showed up constantly: Enter never submitted anything, no
+    field was marked mandatory, and every validation failure arrived as a
+    floating toast four hundred pixels from the input that caused it.
+    """
+
+    #: Each create surface, and the control that submits it.
+    FORMS: ClassVar[dict[str, str]] = {
+        "t-form": "t-save", "c-form": "c-create", "b-form": "b-add"
+    }
+
+    @pytest.mark.parametrize(("form", "submit"), sorted(FORMS.items()))
+    def test_each_create_surface_is_a_real_form(self, form: str, submit: str) -> None:
+        assert f'<form id="{form}"' in HTML, f"{form} is not a form - Enter will do nothing"
+        assert f'type="submit" id="{submit}"' in HTML, f"{submit} does not submit {form}"
+        assert f"$('{form}').onsubmit" in JS, f"{form} has no submit handler"
+
+    def test_mandatory_fields_say_so(self) -> None:
+        for field in ("t-name", "t-subject", "t-body", "c-name", "b-pattern"):
+            assert re.search(rf'id="{field}"[^>]*required|required[^>]*id="{field}"', HTML), (
+                f"{field} is mandatory and does not say so"
+            )
+
+    def test_errors_land_at_the_field(self) -> None:
+        assert "aria-describedby" in HTML
+        assert "aria-invalid" in JS, "nothing ever marks a field invalid"
+        for slot in ("t-name-err", "c-name-err", "b-pattern-err", "t-form-err"):
+            assert f'id="{slot}"' in HTML, f"no error slot for {slot}"
+
+
+class TestAccessibleNames:
+    def test_no_checkbox_is_labelled_with_whitespace(self) -> None:
+        """Both campaign checkboxes had two labels: a ``<label for=>`` holding
+        ``&nbsp;`` purely to make the flex row line up, and a second one
+        wrapping the input. The spacer is the one ``for=`` bound, so the
+        accessible name of the two most consequential toggles on the screen was
+        blank. Alignment is CSS now."""
+        assert "&nbsp;</label>" not in HTML
+        assert "label.check" in CSS, "the alignment the spacers provided has no replacement"
+
+    def test_every_checkbox_carries_words(self) -> None:
+        for box in re.findall(r'<input type="checkbox" id="([a-z0-9-]+)"', HTML):
+            pattern = rf'<label class="check[^"]*">\s*<input type="checkbox" id="{box}">\s*<span>'
+            assert re.search(pattern, HTML), f"{box} has no visible label text of its own"
+
+
+class TestNothingIsDoubleClickable:
+    """Exactly one control in the app used to lock while its request was in
+    flight. ``t-test`` sends a real email and ``c-create`` makes a campaign;
+    double-click either and you got two of them."""
+
+    @staticmethod
+    def _handlers() -> dict[str, str]:
+        """Every ``onClick`` registration, mapped to its own source.
+
+        A registration ends at the first line closing at column zero, or at its
+        own line when it is a one-liner - so a handler's body cannot run on into
+        the next one and report it as unlocked.
+        """
+        lines = JS.splitlines()
+        found: dict[str, str] = {}
+        for index, line in enumerate(lines):
+            match = re.match(r"^onClick\('([a-z0-9-]+)',", line)
+            if not match:
+                continue
+            if line.rstrip().endswith(");"):
+                found[match.group(1)] = line
+                continue
+            end = next(
+                (j for j in range(index + 1, len(lines)) if lines[j].startswith("}")),
+                index,
+            )
+            found[match.group(1)] = "\n".join(lines[index : end + 1])
+        return found
+
+    def test_every_mutating_handler_locks_while_it_runs(self) -> None:
+        # A handler that calls the API with a method other than GET is a
+        # mutation and must pass a busy label. Counting them this way means a
+        # handler added later cannot quietly skip it.
+        unlocked = [
+            name
+            for name, body in self._handlers().items()
+            if re.search(r"method: '(POST|PUT|PATCH|DELETE)'", body) and "busy:" not in body
+        ]
+        assert not unlocked, f"mutating handlers that do not lock: {unlocked}"
+
+    def test_the_two_that_cost_real_money_are_covered(self) -> None:
+        """``t-test`` puts a message in your inbox and two SMTP connections on
+        the wire; ``c-create`` makes a campaign, and a campaign used to be
+        impossible to delete."""
+        handlers = self._handlers()
+        for name in ("t-test", "t-new", "t-duplicate", "t-delete"):
+            assert "busy:" in handlers[name], f"{name} is double-clickable"
+        assert "submitting($('c-create')" in JS, "Create does not lock while it runs"
+
+    def test_the_helper_restores_the_button_on_failure(self) -> None:
+        assert "function submitting(" in JS
+        helper = JS.split("function submitting(", 1)[1].split("\nfunction ", 1)[0]
+        assert "finally" in helper, "a failed request would leave the button disabled for ever"

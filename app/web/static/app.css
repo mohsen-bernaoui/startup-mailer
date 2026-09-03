@@ -465,6 +465,47 @@ input, select, textarea, button {
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
 input::placeholder, textarea::placeholder { color: var(--text-3); }
+
+/* A checkbox and its words are one control, so they are one label - not a
+   <label for=> holding &nbsp; for alignment plus a second label wrapping the
+   input. That arrangement bound the accessible name to the whitespace one, and
+   the two most consequential toggles on the campaign screen announced as
+   nothing at all. Alignment is this rule's job now. */
+label.check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  margin-bottom: 0;
+  font-weight: 400;
+  color: var(--text-2);
+  cursor: pointer;
+  line-height: 1.45;
+}
+label.check input[type="checkbox"] {
+  flex: none;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+label.check:hover { color: var(--text); }
+label.check .mono { font-size: inherit; }
+
+/* Required is stated, not implied by which fields happen to be filled in. */
+.req { color: var(--warn); font-weight: 600; margin-left: 1px; }
+
+/* Feedback belongs at the field that caused it. The toast is four hundred
+   pixels away from the input you are looking at, and it leaves after five
+   seconds whether or not you read it. */
+.field-err {
+  color: var(--bad);
+  font-size: var(--t-small);
+  margin-top: 5px;
+}
+.field-err.is-warn { color: var(--warn); }
+[aria-invalid="true"] { border-color: var(--bad); }
+[aria-invalid="true"]:focus-visible { outline-color: var(--bad); }
+
+/* A request in flight, shown on the control that started it. */
+button[data-busy] { opacity: 0.7; cursor: progress; }
 input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
 textarea { width: 100%; font-family: var(--mono); font-size: var(--t-small); line-height: 1.6; }
 

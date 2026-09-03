@@ -158,9 +158,42 @@ function guard(fn) {
   };
 }
 
-function onClick(id, fn) {
+/* A submit is a state change, so it has to report one. Exactly one control in
+ * this app used to lock while its request was in flight - the extraction
+ * watcher - and every other one was double-clickable. Two of them mattered:
+ * "Send this to me" puts a real message in your inbox, and Create makes a
+ * campaign. Double-click either and you got two.
+ *
+ * Applied through onClick rather than at thirty call sites, so a handler added
+ * later cannot quietly skip it. Restores on settle, success or failure, and
+ * keeps the button's width so the row does not reflow under the cursor. */
+function submitting(node, fn, busy) {
+  return async (...args) => {
+    if (node.disabled) return undefined;
+    const label = node.textContent;
+    const width = node.getBoundingClientRect().width;
+    node.disabled = true;
+    node.dataset.busy = '1';
+    if (busy) {
+      node.style.minWidth = `${Math.round(width)}px`;
+      node.textContent = busy;
+    }
+    try {
+      return await fn(...args);
+    } finally {
+      node.disabled = false;
+      delete node.dataset.busy;
+      if (busy) { node.textContent = label; node.style.minWidth = ''; }
+    }
+  };
+}
+
+function onClick(id, fn, { busy = '' } = {}) {
   const node = $(id);
-  if (node) node.onclick = guard(fn);
+  if (!node) return;
+  // Navigation and other pure-local handlers pass no busy label and are not
+  // worth locking - there is no request to be in flight.
+  node.onclick = busy ? guard(submitting(node, fn, busy)) : guard(fn);
 }
 
 /* -------------------------------------------------------- setup checklist */
@@ -632,7 +665,7 @@ onClick('dash-scan', async () => {
   const result = await api('/inbox/scan', { method: 'POST' });
   toast(result.summary, 'ok', 9000);
   await loadDashboard();
-});
+}, { busy: 'Scanning…' });
 
 /* ----------------------------------------------------------------- up next */
 
@@ -1132,7 +1165,7 @@ onClick('add-picks', async () => {
   toast(`Added ${state.picks.size} hand-picked address(es)`);
   state.picks.clear();
   loadRecipients();
-});
+}, { busy: 'Adding…' });
 
 onClick('add-filter', async () => {
   if (!requireCampaign()) return;
@@ -1152,7 +1185,7 @@ onClick('add-filter', async () => {
     },
   });
   toast(`Filter added — selection is now ${result.selected} recipients`);
-});
+}, { busy: 'Adding…' });
 
 onClick('add-source', async () => {
   if (!requireCampaign()) return;
@@ -1162,13 +1195,20 @@ onClick('add-source', async () => {
     method: 'POST', body: { mode: 'include_source', source },
   });
   toast(`Whole file added — selection is now ${result.selected} recipients`);
-});
+}, { busy: 'Adding…' });
 
 /* --------------------------------------------------------------- campaign */
 
 async function loadCampaigns() {
-  const [campaigns, templates, defaults] = await Promise.all(
-    [api('/campaigns'), api('/templates'), api('/defaults')]);
+  const [campaigns, templates, defaults, stats] = await Promise.all(
+    [api('/campaigns'), api('/templates'), api('/defaults'), api('/stats')]);
+
+  // Kept on state so the rotation panel can show which messages will take a
+  // turn, with the reply rate each is currently earning. Same numbers as Stats.
+  state.campaigns = campaigns.campaigns;
+  state.templates = templates.templates;
+  state.variantRates = Object.fromEntries(
+    (stats.variants || []).map((v) => [`${v.template}|${v.variant}`, v]));
 
   // Seed the schedule form from .env rather than from values hardcoded in the
   // HTML, so changing DEFAULT_* actually changes what the form proposes.
@@ -1191,8 +1231,15 @@ async function loadCampaigns() {
 
   const templateSelect = $('c-template');
   templateSelect.replaceChildren();
+  // Inactive initial messages are still listed: a campaign pinned to one
+  // template does not require it to be active, and hiding them would make a
+  // campaign's own saved template vanish from its own dropdown.
   templates.templates.filter((t) => t.step === 0).forEach((t) =>
-    templateSelect.append(el('option', { value: t.id }, `${t.name} — ${t.kind}`)));
+    templateSelect.append(el('option', { value: t.id },
+      `${t.name}${t.active ? '' : ' (off)'}`
+      + (t.approval.usable ? '' : `  ·  ${APPROVAL_LABEL[t.approval.state]}`))));
+
+  renderRotation('c-ab-panel', $('c-ab').checked);
 
   if (state.campaignId) {
     await loadCampaignDetail();
@@ -1243,6 +1290,16 @@ async function loadCampaignDetail() {
   gateSteps(c);
 
   if (c.template_id) $('c-template').value = String(c.template_id);
+  $('c-ab-live').checked = c.ab_test;
+  // Editing belongs to drafts; a running campaign's settings are the ones its
+  // queue was built from, so the controls that change them go inert rather than
+  // failing with a 409 after the click.
+  const draft = c.state === 'draft';
+  $('c-ab-live').disabled = !draft;
+  $('c-template').disabled = !draft;
+  $('c-rename').disabled = !draft;
+  $('c-delete').disabled = !draft || c.progress.sent > 0;
+  renderRotation('c-ab-live-panel', c.ab_test);
   if (c.schedule) {
     $('s-quota').value = c.schedule.daily_quota;
     $('s-start').value = c.schedule.window_start;
@@ -1339,9 +1396,11 @@ $('c-select').onchange = guard(async (e) => {
   return loadCampaignDetail();
 });
 
-onClick('c-create', async () => {
+$('c-form').onsubmit = guard(submitting($('c-create'), async (event) => {
+  event.preventDefault();
   const name = $('c-name').value.trim();
-  if (!name) return toast('Give the campaign a name', 'warn');
+  clearFieldError('c-name');
+  if (!name) return fieldError('c-name', 'Give the campaign a name.');
   const campaign = await api('/campaigns', {
     method: 'POST',
     body: {
@@ -1355,14 +1414,109 @@ onClick('c-create', async () => {
   $('c-name').value = '';
   toast(`Created campaign #${campaign.id}`);
   loadCampaigns();
+}, 'Creating…'));
+
+onClick('c-rename', async () => {
+  const current = state.campaigns?.find((c) => c.id === state.campaignId);
+  if (!current) return toast('Pick a campaign first', 'warn');
+  const name = prompt('Rename this campaign to:', current.name);
+  if (name === null || !name.trim()) return;
+  await api(`/campaigns/${current.id}`, { method: 'PATCH', body: { name: name.trim() } });
+  toast('Renamed.');
+  loadCampaigns();
+}, { busy: 'Renaming…' });
+
+onClick('c-clone-top', async () => {
+  if (!requireCampaign()) return;
+  const clone = await api(`/campaigns/${state.campaignId}/clone`, { method: 'POST', body: {} });
+  state.campaignId = clone.id;
+  toast(`Copied into draft #${clone.id}. Selection and schedule came with it.`, 'ok', 9000);
+  loadCampaigns();
+}, { busy: 'Copying…' });
+
+onClick('c-delete', async () => {
+  const current = state.campaigns?.find((c) => c.id === state.campaignId);
+  if (!current) return toast('Pick a campaign first', 'warn');
+  if (!confirm(`Delete campaign #${current.id} '${current.name}'? This cannot be undone.`)) return;
+  await api(`/campaigns/${current.id}`, { method: 'DELETE' });
+  state.campaignId = null;
+  toast(`Campaign #${current.id} deleted.`);
+  loadCampaigns();
+}, { busy: 'Deleting…' });
+
+/* The template and the rotation flag are now edited where they are shown, not
+   smuggled into the preview request. Both reopen the preview and queue gates
+   server-side, which the step rail then reflects on the reload. */
+$('c-template').onchange = guard(async (event) => {
+  if (!state.campaignId || !event.target.value) return;
+  await api(`/campaigns/${state.campaignId}`, {
+    method: 'PATCH', body: { template_id: Number(event.target.value) },
+  });
+  toast('Message changed. Generate a preview of the new wording.', 'warn', 8000);
+  return loadCampaignDetail();
 });
+
+$('c-ab-live').onchange = guard(async (event) => {
+  if (!state.campaignId) return;
+  await api(`/campaigns/${state.campaignId}`, {
+    method: 'PATCH', body: { ab_test: event.target.checked },
+  });
+  return loadCampaignDetail();
+});
+
+$('c-ab').onchange = () => renderRotation('c-ab-panel', $('c-ab').checked);
+
+/* What "rotate" actually means, listed. `_variants` rotates through every
+   active initial message - not two - so the old "A/B test both variants" label
+   was already an overstatement and became simply false the moment a third one
+   could be created. Every number here is already computed for the Stats page. */
+function renderRotation(slot, on) {
+  const node = $(slot);
+  if (!node) return;
+  node.hidden = !on;
+  if (!on) return;
+  const initial = (state.templates || []).filter((t) => t.step === 0 && t.active);
+  const rates = state.variantRates || {};
+  if (!initial.length) {
+    node.replaceChildren(el('p', { className: 'bad' },
+      'No active initial message. Switch one on under Message, or this campaign '
+      + 'has nothing to send.'));
+    return;
+  }
+  node.replaceChildren(
+    el('p', { className: 'note' },
+      `Rotating through ${initial.length} initial message`
+      + `${initial.length === 1 ? '' : 's'}, one after another down the send list.`),
+    el('div', { className: 'wide-scroll mt-2' }, el('table', {},
+      el('thead', {}, el('tr', {},
+        ...['Message', 'Variant', 'Approval', 'Sent', 'Replies', 'Rate'].map((h) =>
+          el('th', {}, h)))),
+      el('tbody', {}, ...initial.map((t) => {
+        const stat = rates[`${t.name}|${t.variant}`] || {};
+        return el('tr', {},
+          el('td', {}, t.name),
+          el('td', { className: 'note' }, t.variant),
+          el('td', {}, el('span', { className: `pill pill-${t.approval.state}` },
+            APPROVAL_LABEL[t.approval.state])),
+          el('td', { className: 'note' }, String(stat.sent ?? 0)),
+          el('td', { className: 'note' }, String(stat.replied ?? 0)),
+          el('td', { className: 'note' },
+            stat.sent ? `${((stat.replied / stat.sent) * 100).toFixed(1)}%` : '—'));
+      })))),
+    initial.every((t) => t.approval.usable)
+      ? el('p', { className: 'ok note mt-2' }, 'All approved — this campaign can be approved.')
+      : el('p', { className: 'bad mt-2' },
+          'Every message above must be approved before this campaign can start. '
+          + 'Switch off the ones you do not want to send.'),
+  );
+}
 
 onClick('c-clear-selection', async () => {
   if (!requireCampaign()) return;
   await api(`/campaigns/${state.campaignId}/selection`, { method: 'DELETE' });
   toast('Selection cleared');
   loadCampaignDetail();
-});
+}, { busy: 'Clearing…' });
 
 onClick('c-build-queue', async () => {
   if (!requireCampaign()) return;
@@ -1374,13 +1528,13 @@ onClick('c-build-queue', async () => {
     (result.isp_exempt ? ` · ${result.isp_exempt} kept at shared providers` : ''),
     'ok', 12000);
   loadCampaignDetail();
-});
+}, { busy: 'Building…' });
 
 onClick('c-preview', async () => {
   if (!requireCampaign()) return;
   try {
     const result = await api(`/campaigns/${state.campaignId}/preview`, {
-      method: 'POST', body: { template_id: Number($('c-template').value) || null },
+      method: 'POST', body: {},
     });
     $('c-preview-out').replaceChildren(
       result.attachment_warning
@@ -1393,7 +1547,7 @@ onClick('c-preview', async () => {
     toast('Preview written to data/preview/');
     loadCampaignDetail();
   } catch (error) { toast(error.message, 'bad', 9000); }
-});
+}, { busy: 'Rendering…' });
 
 onClick('s-apply', async () => {
   if (!requireCampaign()) return;
@@ -1423,7 +1577,7 @@ onClick('s-apply', async () => {
   } catch (error) {
     $('s-plan').replaceChildren(el('p', { className: 'bad' }, error.message));
   }
-});
+}, { busy: 'Applying…' });
 
 onClick('q-show', async () => {
   if (!requireCampaign()) return;
@@ -1450,7 +1604,7 @@ onClick('a-check', async () => {
     ...check.problems.map((p) => el('p', { className: 'bad' }, `x ${p}`)),
     ...check.warnings.map((w) => el('p', { className: 'warn' }, `! ${w}`)),
   );
-});
+}, { busy: 'Checking…' });
 
 onClick('a-approve', async () => {
   if (!requireCampaign()) return;
@@ -1461,7 +1615,7 @@ onClick('a-approve', async () => {
     toast(`Approved — ${result.total} recipients queued`);
     loadCampaignDetail();
   } catch (error) { toast(error.message, 'bad', 12000); }
-});
+}, { busy: 'Approving…' });
 
 onClick('c-clone', async () => {
   if (!requireCampaign()) return;
@@ -1469,7 +1623,7 @@ onClick('c-clone', async () => {
   state.campaignId = clone.id;
   toast(`Cloned into draft #${clone.id} — edit and approve it as usual`);
   await loadCampaigns();
-});
+}, { busy: 'Copying…' });
 
 for (const [id, action] of [['c-pause', 'pause'], ['c-resume', 'resume'], ['c-stop', 'stop']]) {
   onClick(id, async () => {
@@ -1477,7 +1631,7 @@ for (const [id, action] of [['c-pause', 'pause'], ['c-resume', 'resume'], ['c-st
     const result = await api(`/campaigns/${state.campaignId}/${action}`, { method: 'POST' });
     toast(`Campaign is now ${result.state}`);
     await loadCampaignDetail();
-  });
+  }, { busy: '…' });
 }
 
 onClick('kill', async () => {
@@ -1485,7 +1639,7 @@ onClick('kill', async () => {
   const result = await api('/kill', { method: 'POST', body: { reason: 'stopped from the UI' } });
   toast(`Stopped ${result.stopped} campaign(s)`, 'warn');
   loadDashboard();
-});
+}, { busy: 'Stopping…' });
 
 /* ----------------------------------------------------------------- triage */
 
@@ -1740,11 +1894,72 @@ async function loadTemplates() {
 function showTemplate() {
   const template = state.templates.find((t) => String(t.id) === $('t-select').value)
     || state.templates[0];
-  if (!template) return;
+  clearFieldError('t-name');
+  clearFieldError('t-form');
+  $('t-step-warn').hidden = true;
+  if (!template) {
+    // Every template deleted is a real state now that deleting exists, and an
+    // editor bound to nothing would silently save into the void.
+    $('t-form').hidden = true;
+    $('t-approval').replaceChildren(el('p', { className: 'note' },
+      'No messages yet. Press "+ New message" to write one.'));
+    for (const id of ['t-duplicate', 't-delete', 't-render']) $(id).disabled = true;
+    return;
+  }
+  $('t-form').hidden = false;
+  for (const id of ['t-duplicate', 't-delete', 't-render']) $(id).disabled = false;
   $('t-select').value = String(template.id);
+  $('t-name').value = template.name;
+  $('t-step').value = String(template.step);
+  $('t-variant').value = template.variant;
+  $('t-active').checked = template.active;
   $('t-subject').value = template.subject;
   $('t-body').value = template.body;
   showApproval(template);
+}
+
+/* Field-level errors. `aria-invalid` and `aria-describedby` are what make the
+   message reach a screen reader at the moment the field is focused, rather than
+   flashing past in a corner of the page it never visits. */
+function fieldError(id, message, kind = 'bad') {
+  const input = $(id);
+  const slot = $(`${id}-err`);
+  if (slot) {
+    slot.textContent = message;
+    slot.hidden = !message;
+    slot.classList.toggle('is-warn', kind === 'warn');
+  }
+  if (input && input.tagName !== 'P') {
+    if (kind === 'warn' || !message) input.removeAttribute('aria-invalid');
+    else input.setAttribute('aria-invalid', 'true');
+    if (message && kind !== 'warn') input.focus();
+  }
+}
+
+const clearFieldError = (id) => fieldError(id, '');
+
+/* A starter that renders on the first save rather than a blank box: every
+   variable in it is real, so "New" produces something you can send to yourself
+   immediately and edit down. */
+const STARTER_BODY = `Hello{% if company %} {{ company }} team{% endif %},
+
+I'm {{ sender_name }}, looking for a {{ role }} role{% if company %} and I came \
+across {{ company }}{% endif %}. My CV is attached.
+
+Would you have twenty minutes for a call?
+
+Best,
+{{ sender_name }}
+{{ reply_to }}
+`;
+
+/** A name nothing else is using, so New and Duplicate never collide with the
+    unique constraint and hand you a 409 for a button press. */
+function freeName(base) {
+  const taken = new Set(state.templates.map((t) => t.name));
+  if (!taken.has(base)) return base;
+  for (let n = 2; n < 500; n += 1) if (!taken.has(`${base}_${n}`)) return `${base}_${n}`;
+  return `${base}_${Date.now()}`;
 }
 
 const APPROVAL_LABEL = {
@@ -1775,12 +1990,18 @@ function showApproval(template) {
 function showTemplateStatus() {
   $('t-status').replaceChildren(el('table', {},
     el('thead', {}, el('tr', {},
-      ...['Template', 'Kind', 'Variant', 'State', 'Last tested'].map((h) =>
+      ...['Template', 'Kind', 'Variant', 'Active', 'State', 'Last tested'].map((h) =>
         el('th', {}, h)))),
     el('tbody', {}, ...state.templates.map((t) => el('tr', {},
       el('td', {}, t.name),
       el('td', { className: 'note' }, t.kind),
       el('td', { className: 'note' }, t.variant),
+      // Visible per row rather than only on the one you have selected: which
+      // messages are live is the thing that decides what a rotating campaign
+      // must have approved.
+      el('td', {}, t.active
+        ? el('span', { className: 'tag clean' }, 'active')
+        : el('span', { className: 'tag' }, 'off')),
       el('td', {}, el('span', { className: `pill pill-${t.approval.state}` },
         APPROVAL_LABEL[t.approval.state])),
       el('td', { className: 'note' },
@@ -1793,6 +2014,86 @@ function currentTemplate() {
   return state.templates.find((t) => String(t.id) === $('t-select').value);
 }
 
+/** What the editor currently holds, as the API wants it. */
+function templateBody() {
+  return {
+    name: $('t-name').value.trim(),
+    subject: $('t-subject').value,
+    body: $('t-body').value,
+    variant: $('t-variant').value.trim() || 'a',
+    step: Number($('t-step').value),
+    active: $('t-active').checked,
+  };
+}
+
+/** Route a 409/422 to the field that caused it. The API says which in words;
+    matching on that is fragile, so only the two unambiguous cases are routed
+    and everything else lands in the form-level slot next to the body. */
+function showTemplateProblem(message) {
+  if (/already exists/i.test(message)) fieldError('t-name', message);
+  else fieldError('t-form', message);
+}
+
+onClick('t-new', async () => {
+  const created = await api('/templates', {
+    method: 'POST',
+    body: {
+      name: freeName('my_message'),
+      subject: 'A quick note{% if company %} for {{ company }}{% endif %}',
+      body: STARTER_BODY,
+      variant: 'a',
+      step: 0,
+      active: false,
+    },
+  });
+  await loadTemplates();
+  $('t-select').value = String(created.id);
+  showTemplate();
+  $('t-name').select();
+  toast('New message created, switched off. Write it, send it to yourself, '
+        + 'approve it, then tick Active.', 'ok', 10000);
+}, { busy: 'Creating…' });
+
+onClick('t-duplicate', async () => {
+  const template = currentTemplate();
+  if (!template) return;
+  const created = await api('/templates', {
+    method: 'POST',
+    body: {
+      name: freeName(`${template.name}_copy`),
+      subject: template.subject,
+      body: template.body,
+      variant: template.variant === 'a' ? 'b' : template.variant,
+      step: template.step,
+      active: false,
+    },
+  });
+  await loadTemplates();
+  $('t-select').value = String(created.id);
+  showTemplate();
+  $('t-name').select();
+  toast(`Copied '${template.name}'. The copy is switched off and unapproved — `
+        + 'it is a different message now.', 'ok', 10000);
+}, { busy: 'Copying…' });
+
+onClick('t-delete', async () => {
+  const template = currentTemplate();
+  if (!template) return;
+  // Destructive, so it confirms; creation does not. The refusal reasons come
+  // back from the API verbatim, because "it has sent 47 messages" is the useful
+  // part and paraphrasing it here would let the two drift.
+  if (!confirm(`Delete '${template.name}'? This cannot be undone.`)) return;
+  try {
+    await api(`/templates/${template.id}`, { method: 'DELETE' });
+  } catch (error) {
+    fieldError('t-form', error.message);
+    throw error;
+  }
+  $('t-select').value = '';
+  await loadTemplates();
+  toast(`'${template.name}' deleted.`);
+}, { busy: 'Deleting…' });
+
 onClick('t-test', async () => {
   const template = currentTemplate();
   if (!template) return;
@@ -1803,7 +2104,7 @@ onClick('t-test', async () => {
         + '. Read it, then approve.',
         result.attached ? 'ok' : 'warn', 14000);
   await loadTemplates();
-});
+}, { busy: 'Sending…' });
 
 onClick('t-approve', async () => {
   const template = currentTemplate();
@@ -1811,7 +2112,7 @@ onClick('t-approve', async () => {
   await api(`/templates/${template.id}/approve`, { method: 'POST' });
   toast(`'${template.name}' approved — campaigns may use it.`, 'ok', 8000);
   await loadTemplates();
-});
+}, { busy: 'Approving…' });
 
 onClick('t-revoke', async () => {
   const template = currentTemplate();
@@ -1819,7 +2120,7 @@ onClick('t-revoke', async () => {
   await api(`/templates/${template.id}/revoke`, { method: 'POST' });
   toast(`'${template.name}' withdrawn. Campaigns using it are blocked again.`, 'warn', 8000);
   await loadTemplates();
-});
+}, { busy: 'Withdrawing…' });
 
 onClick('t-render', async () => {
   const id = $('t-select').value;
@@ -1833,25 +2134,41 @@ onClick('t-render', async () => {
     el('p', { className: 'note mono' }, `Subject: ${result.subject}`),
     el('pre', {}, result.body),
   );
-});
+}, { busy: 'Rendering…' });
 
-onClick('t-save', async () => {
-  const template = state.templates.find((t) => String(t.id) === $('t-select').value);
+/* The whole editor is one form, so Enter in any field saves and the browser's
+   own required-field handling is available. `novalidate` keeps the native
+   bubble away - the messages below are better and stay on screen. */
+$('t-form').onsubmit = guard(submitting($('t-save'), async (event) => {
+  event.preventDefault();
+  const template = currentTemplate();
   if (!template) return;
-  await api(`/templates/${template.id}`, {
-    method: 'PUT',
-    body: {
-      name: template.name,
-      subject: $('t-subject').value,
-      body: $('t-body').value,
-      variant: template.variant,
-      step: template.step,
-      active: true,
-    },
-  });
-  toast('Saved. The next preview and every future send use this.');
+  const body = templateBody();
+
+  clearFieldError('t-name');
+  clearFieldError('t-form');
+  if (!body.name) return fieldError('t-name', 'Give the message a name.');
+  if (!body.subject.trim()) return fieldError('t-form', 'A message needs a subject.');
+  if (!body.body.trim()) return fieldError('t-form', 'A message needs a body.');
+
+  let saved;
+  try {
+    saved = await api(`/templates/${template.id}`, { method: 'PUT', body });
+  } catch (error) {
+    showTemplateProblem(error.message);
+    throw error;
+  }
+  const changed = template.subject !== body.subject || template.body !== body.body;
   await loadTemplates();
-});
+  $('t-select').value = String(template.id);
+  showTemplate();
+  if (saved.warning) fieldError('t-step-warn', saved.warning, 'warn');
+  toast(changed && template.approval.usable
+    ? 'Saved. The wording changed, so approval was withdrawn — send it to '
+      + 'yourself and approve it again.'
+    : 'Saved. The next preview and every future send use this.',
+    changed && template.approval.usable ? 'warn' : 'ok', 9000);
+}, 'Saving…'));
 
 /* -------------------------------------------------------------- blacklist */
 
@@ -1875,23 +2192,31 @@ async function loadBlocklist() {
       }, 'Unblock')))));
 }
 
-onClick('b-add', async () => {
+$('b-form').onsubmit = guard(submitting($('b-add'), async (event) => {
+  event.preventDefault();
   const pattern = $('b-pattern').value.trim();
-  if (!pattern) return toast('Enter an address or a domain', 'warn');
-  const result = await api('/blocklist', {
-    method: 'POST', body: { pattern, reason: $('b-reason').value.trim() },
-  });
+  clearFieldError('b-pattern');
+  if (!pattern) return fieldError('b-pattern', 'Enter an address or a domain.');
+  let result;
+  try {
+    result = await api('/blocklist', {
+      method: 'POST', body: { pattern, reason: $('b-reason').value.trim() },
+    });
+  } catch (error) {
+    fieldError('b-pattern', error.message);
+    throw error;
+  }
   toast(`${result.pattern} blocked — ${result.recipients_blocked} address(es) removed from the list`);
   $('b-pattern').value = '';
   $('b-reason').value = '';
   await loadBlocklist();
-});
+}, 'Adding…'));
 
 onClick('b-import', async () => {
   const result = await api('/blocklist/import', { method: 'POST' });
   toast(`Imported ${result.imported} new entries, blocking ${result.recipients_blocked}`);
   await loadBlocklist();
-});
+}, { busy: 'Importing…' });
 
 /* ------------------------------------------------------------------ stats */
 
@@ -2002,7 +2327,7 @@ async function loadSourceTable() {
 onClick('set-smtp', async () => {
   const result = await api('/smtp/verify', { method: 'POST' });
   toast(result.ok ? 'Gmail login works' : result.detail, result.ok ? 'ok' : 'bad', 12000);
-});
+}, { busy: 'Testing…' });
 
 onClick('set-notify', async () => {
   const result = await api('/notify/test', { method: 'POST' });
@@ -2012,13 +2337,13 @@ onClick('set-notify', async () => {
   toast(result.delivered ? `Sent via ${where} — go and look` : result.hint,
         result.delivered ? 'ok' : 'bad', 12000);
   await loadSettings();
-});
+}, { busy: 'Sending…' });
 
 onClick('set-extract', async () => {
   await api('/sources/extract', { method: 'POST' });
   toast('Reading the source files.', 'warn', 4000);
   await watchExtraction();
-});
+}, { busy: 'Starting…' });
 
 /* Poll until it finishes. The button used to be fire-and-forget with a toast
    guessing at the duration: no way to tell running from finished from crashed,
@@ -2059,7 +2384,7 @@ onClick('set-save-suppression', async () => {
     method: 'PUT', body: { content: $('set-suppression').value },
   });
   toast(`Saved ${result.entries} entries`);
-});
+}, { busy: 'Saving…' });
 
 /* ------------------------------------------------------------------- boot */
 

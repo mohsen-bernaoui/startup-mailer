@@ -186,6 +186,35 @@ Editing the wording withdraws approval automatically; renaming a template or
 switching it off does not, because neither changes a character of what a
 recipient reads.
 
+### Writing your own message
+
+The four bundled messages are a starting point, not the set. On the **Message**
+tab, **+ New message** writes one from a starter that already uses the real
+variables, and **Duplicate** copies the one you are looking at — which is the
+realistic way to write a second pitch: start from one that works and change three
+sentences.
+
+A new message arrives **switched off**, and the order that follows is the one the
+rest of the product already insists on: write it, send it to yourself, approve
+it, then tick **Active**. Nothing that is switched off is ever sent, and nothing
+that is switched off can block a campaign — which is why a half-written draft
+cannot stall approval of everything else.
+
+**Kind** is what decides when it goes out. *Initial* is the first message;
+*Follow-up 1* and *Follow-up 2* are sent at the offsets in `FOLLOWUP_DAYS`. A
+follow-up numbered past the last configured offset is accepted and says so:
+nothing will send it until another offset exists.
+
+**Delete** is refused in two cases, each with the reason. A message that has been
+sent stays, because the send log is what answers "which pitch did this company
+get, and did they reply?" and it cannot be reconstructed. A message a queued or
+running campaign still uses stays, because deleting it would leave the worker
+with nothing to send. Switching it off does what deletion is usually wanted for.
+
+Deleted stays deleted, including across a restart — the bundled four are
+installed on a fresh database, not re-created on every boot. The trade-off: a
+message added to a future version will not appear in an existing install.
+
 This exists because rendering a template only ever proved it *could* render. It
 said nothing about whether the paragraphs survive a real mail client or whether
 the CV opens. Follow-ups were worse off: the campaign preview renders step 0
@@ -217,10 +246,21 @@ be selected.
 recipients, written to `data/preview/` as `.eml` files you can open. **A campaign
 cannot be approved without this.**
 
-Two variants ship. Tick **A/B test** when creating a campaign and it alternates
-between them, with the reply rate for each shown on the Stats page — after a few
-hundred sends that is the difference between knowing which pitch works and
+The message, the rotation flag, the name and the dry-run flag can all be changed
+after the campaign exists. Changing the message or the rotation reopens the
+preview and send-list steps, because both change what would actually go out.
+
+Tick **Rotate through my initial messages** and the campaign alternates between
+*every active initial message* — not two — one after another down the send list,
+with the reply rate for each shown on the Stats page. The panel under the
+checkbox lists exactly which ones will take a turn and whether each is approved,
+because every one of them must be approved before the campaign can start. After
+a few hundred sends that is the difference between knowing which pitch works and
 guessing.
+
+A draft that has never sent can be deleted outright. Anything that has mailed
+someone is stopped instead: the send log is what keeps a company from being
+contacted twice.
 
 The greeting names the company only when the domain actually identifies one.
 For an address at Gmail, Planet or another provider — 22% of this corpus — the

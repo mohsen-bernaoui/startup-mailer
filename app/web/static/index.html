@@ -250,30 +250,71 @@
           name rather than a wrong one.
         </p>
         <div class="row mt-3">
-          <div style="min-width:320px">
+          <div style="min-width:320px;flex:1">
             <label for="t-select">Editing</label>
             <select id="t-select" style="width:100%"></select>
           </div>
-          <div><label for="t-sample">Preview against</label>
-            <input id="t-sample" value="rh@groupe-acmetel.net" style="width:220px"></div>
-          <button id="t-render">Preview</button>
-          <button id="t-save" class="primary">Save</button>
+          <button id="t-new">+ New message</button>
+          <button id="t-duplicate">Duplicate</button>
+          <button id="t-delete" class="danger">Delete</button>
         </div>
         <p class="note mt-2">
           Variables: <span class="mono">{{ sender_name }} {{ role }} {{ company }}
           {{ domain }} {{ email }} {{ reply_to }}</span>.
           Wrap company-specific wording in
           <span class="mono">{% if company %}...{% endif %}</span>.
+          Duplicate is the usual way to write a second pitch: start from one that
+          works and change three sentences.
         </p>
       </div>
 
       <div class="dash-row">
         <div class="panel">
           <h2>Edit</h2>
-          <label for="t-subject">Subject</label>
-          <input id="t-subject" style="width:100%">
-          <label for="t-body" class="mt-4">Body</label>
-          <textarea id="t-body" rows="18"></textarea>
+          <!-- A real form: Enter saves, the name is required, and a failure
+               lands at the field that caused it rather than only in a toast. -->
+          <form id="t-form" novalidate>
+            <div class="row">
+              <div style="flex:1;min-width:180px">
+                <label for="t-name">Name <span class="req" aria-hidden="true">*</span></label>
+                <input id="t-name" required maxlength="64" style="width:100%"
+                       aria-describedby="t-name-err" placeholder="my_pitch">
+                <p class="field-err" id="t-name-err" hidden></p>
+              </div>
+              <div style="min-width:150px">
+                <label for="t-step">Kind</label>
+                <select id="t-step" style="width:100%">
+                  <option value="0">Initial message</option>
+                  <option value="1">Follow-up 1</option>
+                  <option value="2">Follow-up 2</option>
+                  <option value="3">Follow-up 3</option>
+                </select>
+              </div>
+              <div style="min-width:96px">
+                <label for="t-variant">Variant</label>
+                <input id="t-variant" maxlength="16" style="width:100%" placeholder="a">
+              </div>
+            </div>
+            <label class="check mt-3">
+              <input type="checkbox" id="t-active">
+              <span>Active — an inactive message is never sent and never blocks a campaign</span>
+            </label>
+            <p class="field-err mt-2" id="t-step-warn" hidden></p>
+
+            <label for="t-subject" class="mt-4">Subject <span class="req" aria-hidden="true">*</span></label>
+            <input id="t-subject" required style="width:100%" aria-describedby="t-form-err">
+            <label for="t-body" class="mt-4">Body <span class="req" aria-hidden="true">*</span></label>
+            <textarea id="t-body" rows="16" required aria-describedby="t-form-err"></textarea>
+            <p class="field-err mt-2" id="t-form-err" hidden></p>
+
+            <div class="row mt-3">
+              <div><label for="t-sample">Preview against</label>
+                <input id="t-sample" value="rh@groupe-acmetel.net" style="width:220px"></div>
+              <button type="button" id="t-render">Preview</button>
+              <div class="spacer"></div>
+              <button type="submit" id="t-save" class="primary">Save</button>
+            </div>
+          </form>
         </div>
         <div class="panel">
           <h2>Preview</h2>
@@ -312,18 +353,22 @@
           again at the moment of sending. A blocked address is subtracted from the
           count <em>before</em> you approve it, and survives re-extraction.
         </p>
-        <div class="row mt-3">
-          <div style="min-width:300px">
-            <label for="b-pattern">Address or domain</label>
-            <input id="b-pattern" placeholder="rh@company.tn  or  @competitor.com" style="width:100%">
+        <form id="b-form" class="mt-3" novalidate>
+          <div class="row">
+            <div style="min-width:300px;flex:1">
+              <label for="b-pattern">Address or domain <span class="req" aria-hidden="true">*</span></label>
+              <input id="b-pattern" required aria-describedby="b-pattern-err"
+                     placeholder="rh@company.tn  or  @competitor.com" style="width:100%">
+              <p class="field-err" id="b-pattern-err" hidden></p>
+            </div>
+            <div style="min-width:240px">
+              <label for="b-reason">Reason (optional)</label>
+              <input id="b-reason" placeholder="asked me not to" style="width:100%">
+            </div>
+            <button type="submit" id="b-add" class="primary">Block</button>
+            <button type="button" id="b-import">Re-read suppression.txt</button>
           </div>
-          <div style="min-width:240px">
-            <label for="b-reason">Reason (optional)</label>
-            <input id="b-reason" placeholder="asked me not to" style="width:100%">
-          </div>
-          <button id="b-add" class="primary">Block</button>
-          <button id="b-import">Re-read suppression.txt</button>
-        </div>
+        </form>
         <p class="note mt-3" id="b-summary"></p>
       </div>
       <div class="panel">
@@ -411,23 +456,44 @@
     <section id="campaign">
       <div class="panel">
         <h2>Campaigns</h2>
+        <!-- Switching campaigns and creating one used to share a row, with the
+             two checkboxes between them - they belong only to creation and were
+             silently ignored when you were switching. Two jobs, now two blocks. -->
         <div class="row">
-          <div style="min-width:300px">
+          <div style="min-width:300px;flex:1">
             <label for="c-select">Working on</label>
             <select id="c-select" style="width:100%"></select>
           </div>
-          <div><label for="c-name">New campaign</label><input id="c-name" placeholder="TN startups"></div>
-          <div>
-            <label for="c-dry">&nbsp;</label>
-            <label class="note"><input type="checkbox" id="c-dry"> dry run (write .eml, send nothing)</label>
-          </div>
-          <div>
-            <label for="c-ab">&nbsp;</label>
-            <label class="note"><input type="checkbox" id="c-ab"> A/B test both variants</label>
-          </div>
-          <button id="c-create" class="primary">Create</button>
+          <button id="c-rename">Rename</button>
+          <button id="c-clone-top">Duplicate</button>
+          <button id="c-delete" class="danger">Delete</button>
         </div>
         <div class="steps mt-4" id="c-steps"></div>
+      </div>
+
+      <div class="panel">
+        <h2>New campaign</h2>
+        <form id="c-form" novalidate>
+          <div class="row">
+            <div style="flex:1;min-width:220px">
+              <label for="c-name">Name <span class="req" aria-hidden="true">*</span></label>
+              <input id="c-name" required maxlength="128" style="width:100%"
+                     placeholder="TN startups" aria-describedby="c-name-err">
+              <p class="field-err" id="c-name-err" hidden></p>
+            </div>
+            <button type="submit" id="c-create" class="primary">Create campaign</button>
+          </div>
+          <label class="check mt-3">
+            <input type="checkbox" id="c-dry">
+            <span>Dry run — write <span class="mono">.eml</span> files to disk, send nothing</span>
+          </label>
+          <label class="check mt-2">
+            <input type="checkbox" id="c-ab">
+            <span>Rotate through my initial messages — each active initial message
+              takes a turn, so the per-variant reply rate on Stats means something</span>
+          </label>
+          <div id="c-ab-panel" class="mt-3" hidden></div>
+        </form>
       </div>
 
       <!-- Four steps with a real dependency order. They used to render as four
@@ -454,13 +520,22 @@
         <div class="step-lock" id="step-2-lock" hidden></div>
         <div class="step-body">
           <div class="row">
-            <div style="min-width:260px">
-              <label for="c-template">Template</label>
+            <div style="min-width:260px;flex:1">
+              <label for="c-template">Message</label>
               <select id="c-template" style="width:100%"></select>
             </div>
             <button id="c-preview" class="primary">Generate preview</button>
             <button id="c-goto-message" class="ghost">Edit the wording</button>
           </div>
+          <label class="check mt-3">
+            <input type="checkbox" id="c-ab-live">
+            <span>Rotate through every active initial message instead of using one</span>
+          </label>
+          <!-- What rotation actually does, with the approval state that decides
+               whether this campaign can be approved at all. The checkbox alone
+               said "A/B test both variants", which was wrong the moment a third
+               initial message existed. -->
+          <div id="c-ab-live-panel" class="mt-3" hidden></div>
           <div id="c-preview-out" class="mt-3"></div>
         </div>
       </div>
