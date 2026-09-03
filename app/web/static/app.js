@@ -9,6 +9,33 @@
  * being able to hand-pick specific addresses.
  */
 
+/* Which campaign you are working on survives a reload.
+
+   A campaign is a draft on the server the moment it is created, so the work was
+   never actually lost - but `state.campaignId` lived only in memory, so a
+   refresh dropped you back to "pick a campaign" with a half-built draft sitting
+   there unnamed in a dropdown. Building one is not a single sitting: you choose
+   files, go and look at Triage, come back.
+
+   localStorage rather than the URL, because the campaign you are working on is
+   not part of what the address bar means here - `#campaign` is the screen, and
+   a link to it should open on whatever you had open. */
+const CAMPAIGN_KEY = 'mailer.campaign';
+
+function rememberCampaign(id) {
+  state.campaignId = id;
+  try {
+    if (id) localStorage.setItem(CAMPAIGN_KEY, String(id));
+    else localStorage.removeItem(CAMPAIGN_KEY);
+  } catch { /* private mode, or storage disabled - the session still works */ }
+}
+
+function rememberedCampaign() {
+  try {
+    return Number(localStorage.getItem(CAMPAIGN_KEY)) || null;
+  } catch { return null; }
+}
+
 const state = {
   view: 'dashboard',
   campaignId: null,
@@ -1245,6 +1272,22 @@ async function loadCampaigns() {
   campaigns.campaigns.forEach((c) => select.append(
     el('option', { value: c.id }, `#${c.id} ${c.name} (${c.state})`)));
 
+  // Pick up where the last visit left off. Checked against the list rather than
+  // trusted, so a campaign deleted since is forgotten instead of producing a
+  // screen wired to a 404.
+  if (!state.campaignId) {
+    const remembered = rememberedCampaign();
+    if (remembered && campaigns.campaigns.some((c) => c.id === remembered)) {
+      state.campaignId = remembered;
+      const draft = campaigns.campaigns.find((c) => c.id === remembered);
+      if (draft.state === 'draft' && !draft.queue_fresh) {
+        toast(`Picked up where you left off: draft #${draft.id} '${draft.name}'.`,
+              'ok', 8000);
+      }
+    } else if (remembered) {
+      rememberCampaign(null);
+    }
+  }
   if (state.campaignId) select.value = String(state.campaignId);
 
   const templateSelect = $('c-template');
@@ -1577,7 +1620,7 @@ onClick('c-goto-recipients', () => show('recipients'));
 onClick('c-goto-message', () => show('templates'));
 
 $('c-select').onchange = guard(async (e) => {
-  state.campaignId = e.target.value ? Number(e.target.value) : null;
+  rememberCampaign(e.target.value ? Number(e.target.value) : null);
   renderSelection();
   return loadCampaignDetail();
 });
@@ -1596,7 +1639,7 @@ $('c-form').onsubmit = guard(submitting($('c-create'), async (event) => {
       ab_test: $('c-ab').checked,
     },
   });
-  state.campaignId = campaign.id;
+  rememberCampaign(campaign.id);
   $('c-name').value = '';
   toast(`Created campaign #${campaign.id}`);
   loadCampaigns();
@@ -1615,7 +1658,7 @@ onClick('c-rename', async () => {
 onClick('c-clone-top', async () => {
   if (!requireCampaign()) return;
   const clone = await api(`/campaigns/${state.campaignId}/clone`, { method: 'POST', body: {} });
-  state.campaignId = clone.id;
+  rememberCampaign(clone.id);
   toast(`Copied into draft #${clone.id}. Selection and schedule came with it.`, 'ok', 9000);
   loadCampaigns();
 }, { busy: 'Copying…' });
@@ -1625,7 +1668,7 @@ onClick('c-delete', async () => {
   if (!current) return toast('Pick a campaign first', 'warn');
   if (!confirm(`Delete campaign #${current.id} '${current.name}'? This cannot be undone.`)) return;
   await api(`/campaigns/${current.id}`, { method: 'DELETE' });
-  state.campaignId = null;
+  rememberCampaign(null);
   toast(`Campaign #${current.id} deleted.`);
   loadCampaigns();
 }, { busy: 'Deleting…' });
@@ -1822,7 +1865,7 @@ onClick('a-approve', async () => {
 onClick('c-clone', async () => {
   if (!requireCampaign()) return;
   const clone = await api(`/campaigns/${state.campaignId}/clone`, { method: 'POST', body: {} });
-  state.campaignId = clone.id;
+  rememberCampaign(clone.id);
   toast(`Cloned into draft #${clone.id} — edit and approve it as usual`);
   await loadCampaigns();
 }, { busy: 'Copying…' });

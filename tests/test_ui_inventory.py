@@ -467,6 +467,23 @@ class TestChoosingAndSeeingWhatGoesOut:
             assert key in JS, f"{key} is computed by the API and never shown"
 
 
+class TestPickingUpWhereYouLeftOff:
+    def test_the_campaign_you_are_working_on_survives_a_reload(self) -> None:
+        """A campaign is a draft on the server the moment it is created, so the
+        work was never lost - but the id lived only in memory, so a refresh
+        dropped you back to "pick a campaign" with a half-built draft sitting
+        unnamed in a dropdown. Building one is not a single sitting."""
+        assert "localStorage" in JS
+        assert "function rememberCampaign(" in JS
+        # One setter, so none of the five assignment sites can forget it.
+        strays = re.findall(r"^\s*state\.campaignId = (?!id;|remembered;)", JS, re.M)
+        assert not strays, f"{len(strays)} place(s) set campaignId without remembering it"
+
+    def test_a_deleted_campaign_is_forgotten_rather_than_restored(self) -> None:
+        """Restoring an id that no longer exists wires the screen to a 404."""
+        assert "campaigns.campaigns.some((c) => c.id === remembered)" in JS
+
+
 class TestJudgingSuspectsPerFile:
     def test_the_suspect_count_opens_the_list(self) -> None:
         """Leaving suspects out of "everything in this file" is right by default,
