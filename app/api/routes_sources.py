@@ -58,6 +58,7 @@ def list_sources(session: SessionDep) -> dict[str, Any]:
             "suspect": sum(s["suspect"] for s in sources),
             "available": sum(s["available"] for s in sources),
             "contacted": sum(s["contacted"] for s in sources),
+            "blocked": sum(s["blocked"] for s in sources),
         },
         # Files that could not be read at all have no row in `sources`, because
         # nothing was ingested from them. Reported separately so they are not

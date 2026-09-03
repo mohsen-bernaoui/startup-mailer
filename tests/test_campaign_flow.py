@@ -451,3 +451,62 @@ class TestCampaignEditing:
             session.flush()
             with pytest.raises(service.CampaignError, match="send log"):
                 service.delete_campaign(session, campaign)
+
+
+class TestPreviewShowsEverything:
+    """The preview rendered step 0 and nothing else.
+
+    So the follow-ups - the messages most likely to irritate somebody who did
+    not answer the first - went to strangers having been read by nobody, and
+    under rotation only the pinned variant was ever shown. The README admitted
+    this in prose; nothing enforced it.
+    """
+
+    def test_every_message_in_play_is_rendered(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        from fastapi.testclient import TestClient
+
+        from app.main import create_app
+
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session, "preview me")
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            campaign_id = campaign.id
+            expected = {t.name for t in service.templates_in_play(session, campaign, settings)}
+
+        assert len(expected) > 1, "this test proves nothing with one template in play"
+
+        with TestClient(create_app()) as client:
+            body = client.post(
+                f"/api/campaigns/{campaign_id}/preview", json={"sample_size": 1}
+            ).json()
+
+        rendered = {m["name"] for m in body["messages"]}
+        assert rendered == expected, "the preview and the approval gate disagree"
+        # Each says when it lands, because a follow-up read with no idea it
+        # arrives three weeks later reads like a duplicate.
+        assert all(m["when"] for m in body["messages"])
+        assert body["samples"] == body["messages"][0]["samples"]
+
+    def test_rotation_previews_every_variant(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        from fastapi.testclient import TestClient
+
+        from app.main import create_app
+
+        with seeded.session_scope() as session:
+            campaign = _new_campaign(session, "rotating")
+            campaign.ab_test = True
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+            )
+            campaign_id = campaign.id
+
+        with TestClient(create_app()) as client:
+            body = client.post(
+                f"/api/campaigns/{campaign_id}/preview", json={"sample_size": 1}
+            ).json()
+
+        initial = {m["name"] for m in body["messages"] if m["step"] == 0}
+        assert initial == {"en_initial", "en_initial_b"}

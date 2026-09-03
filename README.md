@@ -236,15 +236,38 @@ docker compose exec app mailer template approve en_followup1
 Nothing is sent until you approve a **materialised list** of exactly who gets
 mailed. Four steps:
 
-**1 · Selection** — the Recipients tab is a filterable table over every
-extracted address. Add a whole file, add everything matching the current filter,
-or tick individual checkboxes to hand-pick specific addresses. Picks survive
-paging and filter changes. Already-contacted addresses are greyed out and cannot
-be selected.
+**1 · Selection** — the file picker is on the campaign screen itself: every
+extracted file, with what each would actually contribute. `Will send` is the
+honest number — suspects still in triage, addresses you have blocked, and anyone
+already contacted are subtracted before you see it, and each of those three is
+shown beside it, so a file offering 12 of 103 explains itself. **Add file** takes
+the whole thing. For anything more precise, the Recipients tab is still a
+filterable table over every address, where you can add a filtered subset or tick
+individual checkboxes.
 
-**2 · Message** — pick a template and generate a preview. Real messages, real
+Three kinds of address are never selected, and are counted rather than dropped
+in silence:
+
+| Never sent | Why |
+|---|---|
+| Your own address | It is in the scraped list — the corpus came from public directories and one of them lists you. Both `GMAIL_USER` and `REPLY_TO`. |
+| `noreply@`, `postmaster@`, `abuse@`, … | They reach a robot or nobody, and mailing them costs sender reputation. |
+| Anything on the blacklist | You decided, and the decision is honoured before the count you approve, not after. |
+
+The first two used to be checked only at the instant of sending, so they were
+selected, counted, queued and shown in the list you approved — and then skipped
+silently. You approved 400 and mailed 398. That is the same failure the blacklist
+table was built to end, surviving in a second mechanism.
+
+**2 · Message** — pick a message and generate a preview. Real messages, real
 recipients, written to `data/preview/` as `.eml` files you can open. **A campaign
 cannot be approved without this.**
+
+The preview shows **every** message the campaign will send, each with when it
+lands and whether it is approved yet — the initial message, every variant if
+rotation is on, and each follow-up. It used to render step 0 alone, which meant
+the follow-ups, the messages most likely to irritate someone who did not answer,
+went to strangers having been read by nobody.
 
 The message, the rotation flag, the name and the dry-run flag can all be changed
 after the campaign exists. Changing the message or the rotation reopens the

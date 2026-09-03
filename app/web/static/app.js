@@ -1263,6 +1263,79 @@ async function loadCampaigns() {
   }
 }
 
+/** One stored selection, as a sentence rather than as its JSON payload. */
+function describeSelection(s) {
+  const p = s.payload || {};
+  if (s.mode === 'include_source') return `Everything in ${p.source}`;
+  if (s.mode === 'include_one') return `Added by hand: ${p.email}`;
+  if (s.mode === 'exclude_one') return `Excluded by hand: ${p.email}`;
+  const bits = Object.entries(p).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`);
+  return `Everything matching ${bits.join(' · ') || 'the current filter'}`;
+}
+
+/* The file picker. Whole files are how a campaign is normally built, and doing
+   it meant leaving this screen entirely. Every count here is what the file would
+   really contribute: `available` already has suspects, blocked addresses and
+   anyone previously contacted subtracted, and those three sit beside it so a
+   file offering 12 of 103 explains itself rather than looking broken. */
+async function loadCampaignSources() {
+  if (!state.campaignId) return;
+  const node = $('c-sources');
+  const data = await api(`/campaigns/${state.campaignId}/sources`);
+  if (!data.sources.length) {
+    node.replaceChildren(el('p', { className: 'note' },
+      'No files have been read yet. Run an extraction from Settings.'));
+    return;
+  }
+  node.replaceChildren(el('table', {},
+    el('thead', {}, el('tr', {},
+      ...['File', 'Will send', 'Suspect', 'Blocked', 'Contacted', ''].map((h) => el('th', {}, h)))),
+    el('tbody', {}, ...data.sources.map((s) => el('tr', { className: s.selected ? 'picked' : '' },
+      el('td', {}, el('span', { className: 'mono' }, s.filename)),
+      el('td', {}, el('strong', {}, s.available.toLocaleString())),
+      // Zeroes stay muted so the eye lands on the counts that are non-zero.
+      el('td', { className: s.suspect ? 'warn' : 'note' }, String(s.suspect)),
+      el('td', { className: s.blocked ? 'bad' : 'note' }, String(s.blocked)),
+      el('td', { className: 'note' }, String(s.contacted)),
+      el('td', {}, s.selected
+        ? el('span', { className: 'tag clean' }, 'added')
+        : el('button', {
+            className: 'small',
+            disabled: !s.available,
+            title: s.available ? '' : 'nothing left to send from this file',
+            onclick: guard(async (event) => {
+              const button = event.currentTarget;
+              return submitting(button, async () => {
+                const result = await api(`/campaigns/${state.campaignId}/selection`, {
+                  method: 'POST', body: { mode: 'include_source', source: s.filename },
+                });
+                toast(`${s.filename}: ${result.selected.toLocaleString()} address(es) selected`
+                      + summarySkips(result), 'ok', 12000);
+                return loadCampaignDetail();
+              }, 'Adding…')();
+            }),
+          }, 'Add file')))))));
+
+  $('c-sources').append(el('p', { className: 'note mt-2' },
+    `${data.totals.files} files · ${data.totals.available.toLocaleString()} addresses available`
+    + ` · ${data.totals.suspect.toLocaleString()} in triage`
+    + ` · ${data.totals.blocked.toLocaleString()} blocked`));
+}
+
+/** The part of a selection summary worth saying out loud: what was subtracted,
+    and why. Silence here is how "I approved 400 and 380 went" happens. */
+function summarySkips(s) {
+  const parts = [
+    [s.already_contacted, 'already contacted'],
+    [s.blacklisted, 'blocked'],
+    [s.suspect_skipped, 'suspect'],
+    [s.own_address, 'your own address'],
+    [s.role_address, 'no-reply/role addresses'],
+    [s.per_domain_trimmed, 'over the per-company cap'],
+  ].filter(([n]) => n).map(([n, why]) => `${n} ${why}`);
+  return parts.length ? ` — skipped ${parts.join(', ')}` : '';
+}
+
 async function loadCampaignDetail() {
   if (!state.campaignId) return;
   const c = await api(`/campaigns/${state.campaignId}`);
@@ -1276,16 +1349,17 @@ async function loadCampaignDetail() {
     step(`state: ${c.state}`, ['running', 'queued', 'done'].includes(c.state)),
   );
 
+  // The selection read as raw JSON - `include_source {"source":"x.pdf"}` -
+  // which is the shape of the record, not a sentence anybody wants to read.
   $('c-selection').replaceChildren(
     c.selections.length
-      ? el('div', {}, ...c.selections.map((s) =>
-          el('div', { className: 'mono' },
-             `${s.mode}  ${JSON.stringify(s.payload)}`)))
-      : el('span', { className: 'note' }, 'No selection yet.'),
+      ? el('div', {}, ...c.selections.map((s) => el('div', { className: 'mini' }, describeSelection(s))))
+      : el('span', { className: 'note' }, 'Nothing chosen yet — add a file above.'),
     el('div', { className: 'note', style: 'margin-top:8px' },
        `Queue: ${c.progress.pending} pending · ${c.progress.sent} sent · ` +
        `${c.progress.failed} failed · ${c.progress.skipped} skipped`),
   );
+  loadCampaignSources();
 
   gateSteps(c);
 
@@ -1521,12 +1595,10 @@ onClick('c-clear-selection', async () => {
 onClick('c-build-queue', async () => {
   if (!requireCampaign()) return;
   const result = await api(`/campaigns/${state.campaignId}/queue`, { method: 'POST' });
-  toast(
-    `Send list built: ${result.queued} queued · ${result.already_contacted} already contacted · ` +
-    `${result.blacklisted} blacklisted · ${result.suspect_skipped} suspect · ` +
-    `${result.per_domain_trimmed} trimmed per company` +
-    (result.isp_exempt ? ` · ${result.isp_exempt} kept at shared providers` : ''),
-    'ok', 12000);
+  toast(`Send list built: ${result.queued.toLocaleString()} queued`
+        + summarySkips(result)
+        + (result.isp_exempt ? ` · ${result.isp_exempt} kept at shared providers` : ''),
+        'ok', 14000);
   loadCampaignDetail();
 }, { busy: 'Building…' });
 
@@ -1536,15 +1608,33 @@ onClick('c-preview', async () => {
     const result = await api(`/campaigns/${state.campaignId}/preview`, {
       method: 'POST', body: {},
     });
+    // Every message the campaign will send, not just the first. Follow-ups used
+    // to go out having been seen by nobody, because the preview rendered step 0
+    // and the schedule sent steps 1 and 2 weeks later.
+    const messages = result.messages || [];
     $('c-preview-out').replaceChildren(
       result.attachment_warning
         ? el('p', { className: 'bad' }, result.attachment_warning)
         : el('p', { className: 'ok note' }, `CV attached: ${result.attachment}`),
-      ...result.samples.map((s) => el('div', {},
-        el('p', { className: 'note mono' }, `To: ${s.to}   Subject: ${s.subject}`),
-        el('pre', {}, s.body))),
+      el('p', { className: 'note mt-2' },
+         `${messages.length} message${messages.length === 1 ? '' : 's'} will go out to each `
+         + 'recipient over the life of this campaign. All of them are below, rendered '
+         + 'against real addresses from your selection and written to data/preview/.'),
+      ...messages.map((m, i) => el('details', { className: 'msg', open: i === 0 },
+        el('summary', {},
+          el('strong', {}, m.name),
+          el('span', { className: 'note' }, `  ${m.kind} · variant ${m.variant} · ${m.when}`),
+          el('span', { className: `pill pill-${m.approval}` }, APPROVAL_LABEL[m.approval])),
+        ...m.samples.map((s) => el('div', { className: 'mt-3' },
+          el('p', { className: 'note mono' }, `To: ${s.to}   Subject: ${s.subject}`),
+          el('pre', {}, s.body))))),
     );
-    toast('Preview written to data/preview/');
+    const unread = messages.filter((m) => !m.usable).map((m) => m.name);
+    toast(unread.length
+      ? `Preview written. ${unread.length} of these is not approved yet `
+        + `(${unread.join(', ')}) — read it on the Message tab and approve it.`
+      : 'Preview written to data/preview/. Every message is approved.',
+      unread.length ? 'warn' : 'ok', 12000);
     loadCampaignDetail();
   } catch (error) { toast(error.message, 'bad', 9000); }
 }, { busy: 'Rendering…' });

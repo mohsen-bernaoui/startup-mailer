@@ -179,6 +179,7 @@ def source_summary(session: Session) -> list[dict[str, Any]]:
                 "repaired": 0,
                 "suspect": 0,
                 "contacted": 0,
+                "blocked": 0,
                 "available": 0,
                 "total": 0,
             },
@@ -187,7 +188,14 @@ def source_summary(session: Session) -> list[dict[str, Any]]:
             continue
         entry[quality] = entry.get(quality, 0) + count
         entry["total"] += count
-        if status in UNREACHABLE:
+        # Blocked is its own number rather than part of "contacted". Both are
+        # unreachable, but one means "they have heard from me" and the other
+        # means "I decided never to write to them" - folding them together made
+        # a file look busier than it is, and hid the count that answers "did my
+        # blacklist actually take effect here?".
+        if status == RecipientStatus.BLOCKED.value:
+            entry["blocked"] += count
+        elif status in UNREACHABLE:
             entry["contacted"] += count
         elif quality in ("clean", "repaired"):
             entry["available"] += count

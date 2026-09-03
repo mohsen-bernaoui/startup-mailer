@@ -17,11 +17,11 @@ from app.campaigns import service
 from app.campaigns.materialize import queue_preview
 from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
-from app.db.models import Campaign, Recipient, SelectionMode, Template
-from app.db.repositories import campaign_progress, record_event
+from app.db.models import Campaign, Recipient, SelectionMode
+from app.db.repositories import campaign_progress, record_event, source_summary
 from app.sending.broadcast import MAX_SUBSCRIBERS, broadcaster
 from app.sending.smtp_client import build_message, write_preview
-from app.sending.templates import render
+from app.sending.templates import approval_state, render
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 
@@ -171,6 +171,46 @@ def clone(session: SessionDep, campaign_id: int, payload: CloneBody) -> dict[str
 # --- step 1: selection -----------------------------------------------------
 
 
+@router.get("/{campaign_id}/sources")
+def campaign_sources(session: SessionDep, campaign_id: int) -> dict[str, Any]:
+    """The files you can send, and what each would actually contribute.
+
+    Choosing recipients meant leaving the campaign, switching to Recipients,
+    setting a filter and pressing "add everything matching" - which is a fine
+    way to do something precise and a poor way to do the common thing, which is
+    "send this whole file".
+
+    The counts are the honest ones. ``available`` is what would actually be
+    mailed from this file today: total, minus everyone already contacted, minus
+    everyone blocked, minus the suspects still in triage. Those three are broken
+    out beside it rather than folded in, so a file offering 12 of 103 says why.
+    """
+    campaign = _get(session, campaign_id)
+    chosen = {
+        str(s.payload.get("source", ""))
+        for s in campaign.selections
+        if s.mode == SelectionMode.INCLUDE_SOURCE.value
+    }
+    rows = [
+        {**row, "selected": row["filename"] in chosen}
+        for row in source_summary(session)
+        # A file whose addresses all came from somewhere else contributes
+        # nothing and only makes the list longer.
+        if row["total"]
+    ]
+    return {
+        "sources": rows,
+        "selected": sorted(chosen),
+        "totals": {
+            "files": len(rows),
+            "available": sum(r["available"] for r in rows),
+            "suspect": sum(r["suspect"] for r in rows),
+            "blocked": sum(r["blocked"] for r in rows),
+            "contacted": sum(r["contacted"] for r in rows),
+        },
+    }
+
+
 class SelectionAdd(BaseModel):
     """One selection operation.
 
@@ -251,10 +291,17 @@ class PreviewRequest(BaseModel):
 def preview(
     session: SessionDep, settings: SettingsDep, campaign_id: int, payload: PreviewRequest
 ) -> dict[str, Any]:
-    """Render real messages against real recipients and write them to disk.
+    """Render every message this campaign will send, against real recipients.
 
     A campaign cannot be approved until this has run, and the written ``.eml``
     files are what prove the CV is actually attached.
+
+    **Every** message, not just the first one. This used to render step 0 alone,
+    so the follow-ups - the messages most likely to irritate somebody who did not
+    answer - went to strangers having been seen by nobody, and under rotation
+    only the pinned variant was ever shown. The set rendered here is
+    ``templates_in_play``: the same set the approval gate demands you approve, so
+    what you read and what the gate checks cannot drift apart.
     """
     campaign = _get(session, campaign_id)
     # Preview renders; it does not decide. This used to assign
@@ -262,8 +309,8 @@ def preview(
     # message this campaign sends" a side effect of pressing Preview - undocumented,
     # and triggered by merely having a different item selected in the dropdown.
     # PATCH owns that now.
-    template = session.get(Template, campaign.template_id) if campaign.template_id else None
-    if template is None:
+    in_play = service.templates_in_play(session, campaign, settings)
+    if not in_play:
         raise HTTPException(status_code=400, detail="select a template first")
 
     # The campaign's own cap, not the global default: otherwise the preview
@@ -284,23 +331,47 @@ def preview(
 
     # is_file, not exists: a missing bind-mount source shows up as a directory.
     attachment = settings.resume_path if settings.resume_path.is_file() else None
-    samples = []
-    for index, recipient in enumerate(recipients[: payload.sample_size], start=1):
-        rendered = render(template, recipient.email, settings)
-        message = build_message(
-            to=recipient.email,
-            subject=rendered.subject,
-            body=rendered.body,
-            settings=settings,
-            attachment=attachment,
-        )
-        path = write_preview(message, settings.preview_dir / f"campaign-{campaign.id}", index)
-        samples.append(
+    shown = recipients[: payload.sample_size]
+    messages = []
+    index = 0
+    for template in in_play:
+        samples = []
+        for recipient in shown:
+            index += 1
+            rendered = render(template, recipient.email, settings)
+            message = build_message(
+                to=recipient.email,
+                subject=rendered.subject,
+                body=rendered.body,
+                settings=settings,
+                attachment=attachment,
+            )
+            path = write_preview(message, settings.preview_dir / f"campaign-{campaign.id}", index)
+            samples.append(
+                {
+                    "to": recipient.email,
+                    "subject": rendered.subject,
+                    "body": rendered.body,
+                    "file": str(path),
+                }
+            )
+        state = approval_state(template)
+        messages.append(
             {
-                "to": recipient.email,
-                "subject": rendered.subject,
-                "body": rendered.body,
-                "file": str(path),
+                "template_id": template.id,
+                "name": template.name,
+                "variant": template.variant,
+                "step": template.step,
+                "kind": "initial" if template.step == 0 else f"follow-up {template.step}",
+                # When it goes out, in the words the schedule uses. A follow-up
+                # rendered with no idea of when it lands reads very differently
+                # from one you know arrives three weeks later.
+                "when": "first message"
+                if template.step == 0
+                else f"{settings.followup_offsets()[template.step - 1]} days after the first",
+                "approval": state,
+                "usable": state == "approved",
+                "samples": samples,
             }
         )
 
@@ -308,10 +379,14 @@ def preview(
     record_event(
         session,
         "campaign.previewed",
-        f"Campaign #{campaign.id} preview generated ({len(samples)} samples)",
+        f"Campaign #{campaign.id} preview generated "
+        f"({len(messages)} message(s) x {len(shown)} recipient(s))",
     )
     return {
-        "samples": samples,
+        "messages": messages,
+        # The initial message's samples, kept under the name the payload has
+        # always used so nothing that reads it breaks.
+        "samples": messages[0]["samples"],
         "attachment": str(settings.resume_path) if attachment else None,
         "attachment_warning": None
         if attachment

@@ -886,6 +886,39 @@ details > summary {
 }
 details > summary:hover { color: var(--text); }
 
+/* One message the campaign will send, of several. Collapsed rather than
+   stacked flat: three messages times three recipients is nine bodies, and a
+   wall of them is not a review, it is a scroll. */
+details.msg {
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  padding: var(--s2) var(--s3);
+  margin-top: var(--s2);
+  background: var(--surface-2);
+}
+details.msg > summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  flex-wrap: wrap;
+  color: var(--text);
+  font-size: var(--t-body);
+}
+details.msg > summary .pill { margin-left: auto; }
+details.msg[open] { background: var(--surface); }
+
+/* A row already added to the campaign. Marked, not hidden: seeing that a file
+   is in is what stops it being added twice. */
+tr.picked { background: var(--ok-weak); }
+tr.picked td { color: var(--text-2); }
+
+/* Table-row actions sit inside a line of numbers, so they are quieter and
+   shorter than a panel's own buttons. */
+button.small {
+  padding: 3px 9px;
+  font-size: var(--t-small);
+}
+
 /* ============================================================== charts */
 
 .chart { width: 100%; height: auto; display: block; margin-top: var(--s2); overflow: visible; }

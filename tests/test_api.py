@@ -225,6 +225,38 @@ class TestCampaignEdits:
         assert client.get(f"/api/campaigns/{created['id']}").json()["template_id"] == 1
 
 
+class TestCampaignSourcePicker:
+    """Building a campaign from whole files, without leaving the campaign.
+
+    The endpoint the picker reads reports what each file would *really*
+    contribute: suspects, blocked addresses and anyone already contacted are
+    subtracted, and each is broken out so a file offering 12 of 103 says why.
+    """
+
+    def test_it_lists_files_with_honest_counts(self, client: TestClient) -> None:
+        created = client.post("/api/campaigns", json={"name": "c"}).json()
+        body = client.get(f"/api/campaigns/{created['id']}/sources").json()
+        assert "sources" in body and "totals" in body
+        for row in body["sources"]:
+            # Blocked is its own number, not folded into "contacted": one means
+            # "they have heard from me", the other "I decided never to write".
+            assert {"available", "suspect", "blocked", "contacted", "selected"} <= set(row)
+
+    def test_a_file_already_added_is_marked(self, client: TestClient, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Source
+
+        with app_db.session_scope() as session:
+            session.add(Source(filename="picked.pdf", sha256="x", kind="pdf"))
+
+        created = client.post("/api/campaigns", json={"name": "c"}).json()
+        client.post(
+            f"/api/campaigns/{created['id']}/selection",
+            json={"mode": "include_source", "source": "picked.pdf"},
+        )
+        body = client.get(f"/api/campaigns/{created['id']}/sources").json()
+        assert body["selected"] == ["picked.pdf"]
+
+
 class TestInboxScan:
     def test_it_reports_imap_being_off_rather_than_failing(self, client) -> None:  # type: ignore[no-untyped-def]
         response = client.post("/api/inbox/scan")

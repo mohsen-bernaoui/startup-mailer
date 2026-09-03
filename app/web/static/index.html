@@ -505,10 +505,21 @@
           <span class="note" id="step-1-state"></span></h2>
         <div class="step-lock" id="step-1-lock" hidden></div>
         <div class="step-body">
-          <div id="c-selection" class="note">No selection yet. Pick addresses in Recipients.</div>
+          <!-- Sending a whole file is the common case and used to be the long
+               way round: leave the campaign, go to Recipients, set a filter,
+               press "add everything matching". The files are here now, with
+               what each would actually contribute. -->
+          <p class="note">
+            Add whole files. Each count is what would really be mailed:
+            suspects still in triage, addresses you have blocked, and anyone
+            already contacted are all subtracted before the number you see.
+          </p>
+          <div class="wide-scroll mt-3" id="c-sources"></div>
+          <div id="c-selection" class="note mt-3">No selection yet.</div>
           <div class="row mt-3">
-            <button id="c-goto-recipients">Choose recipients</button>
+            <button id="c-goto-recipients" class="ghost">Pick individual addresses</button>
             <button id="c-clear-selection" class="ghost">Clear selection</button>
+            <div class="spacer"></div>
             <button id="c-build-queue" class="primary">Build send list</button>
           </div>
         </div>

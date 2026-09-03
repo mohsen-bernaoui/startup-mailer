@@ -61,6 +61,8 @@ CONTROLS = {
         # Editing a campaign after it exists. All four of these were write-once
         # until now, so there was nothing here to survive.
         "c-rename", "c-delete", "c-clone-top", "c-ab-live",
+        # Whole files, chosen without leaving the campaign.
+        "c-sources",
     ],
     "templates": [
         "t-select", "t-sample", "t-render", "t-save",
@@ -382,3 +384,36 @@ class TestNothingIsDoubleClickable:
         assert "function submitting(" in JS
         helper = JS.split("function submitting(", 1)[1].split("\nfunction ", 1)[0]
         assert "finally" in helper, "a failed request would leave the button disabled for ever"
+
+
+class TestChoosingAndSeeingWhatGoesOut:
+    def test_the_campaign_screen_has_its_own_file_picker(self) -> None:
+        """Sending a whole file is the common case and used to be the long way
+        round: leave the campaign, go to Recipients, set a filter, press "add
+        everything matching"."""
+        assert 'id="c-sources"' in HTML
+        assert "loadCampaignSources" in JS
+        assert "/sources`" in JS, "the picker never fetches the per-campaign counts"
+
+    def test_the_picker_shows_what_is_subtracted(self) -> None:
+        """A file offering 12 of 103 has to explain itself, or it looks broken."""
+        for column in ("Suspect", "Blocked", "Contacted"):
+            assert f"'{column}'" in JS, f"the picker does not show {column.lower()}"
+
+    def test_a_selection_reads_as_a_sentence(self) -> None:
+        """It used to render as its own JSON: `include_source {"source":"x"}`."""
+        assert "function describeSelection(" in JS
+
+    def test_the_preview_shows_every_message_not_just_the_first(self) -> None:
+        """Follow-ups went out having been seen by nobody, because the preview
+        rendered step 0 and the schedule sent steps 1 and 2 weeks later."""
+        assert "result.messages" in JS
+        assert "details" in JS and "msg" in CSS
+
+    def test_skips_are_always_spelled_out(self) -> None:
+        """Silence about what was subtracted is how "I approved 400 and 380
+        went" happens - which is the failure the blocklist table was built to
+        end, and it survived in a second mechanism."""
+        assert "function summarySkips(" in JS
+        for key in ("own_address", "role_address", "blacklisted", "suspect_skipped"):
+            assert key in JS, f"{key} is computed by the API and never shown"
