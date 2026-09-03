@@ -233,7 +233,13 @@ def _first_send_moment(
 
     # If today's window is already over, or we are mid-window but starting now,
     # keep the real moment rather than pretending we start at 09:00.
-    if start_date is None and now.date() == day:
+    #
+    # This used to be skipped whenever ``start_date`` was given, including when
+    # it was given as *today* - which is the obvious thing to type when you mean
+    # "start now". At 18:04 with a window of 09:10-15:00 the plan then claimed a
+    # first send at 09:10 that morning, nine hours in the past, and every day in
+    # the projection was one day early.
+    if now.date() == day:
         if window_start <= now.time() < window_end:
             candidate = now
         elif now.time() >= window_end:

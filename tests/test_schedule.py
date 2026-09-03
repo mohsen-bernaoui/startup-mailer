@@ -7,6 +7,7 @@ under-delivering for a week, so they are worth pinning precisely.
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -126,3 +127,76 @@ class TestPlan:
     def test_warns_about_a_delay_under_a_minute(self) -> None:
         plan = plan_schedule(request(daily_quota=20, delay_seconds=45), 20, 200)
         assert any("look automated" in w for w in plan.warnings)
+
+
+class TestStartingToday:
+    """"Start date = today" is the obvious thing to type when you mean "start
+    now", and it used to produce a plan whose first send was in the past.
+
+    The "today's window has already closed" check was skipped whenever a start
+    date was given at all, so at 18:04 with a 09:10-15:00 window the plan
+    claimed a first send at 09:10 that morning and every projected day was one
+    day early.
+    """
+
+    REQUEST: ClassVar[dict[str, object]] = {
+        "daily_quota": 50,
+        "window_start": "09:10",
+        "window_end": "15:00",
+        "weekdays": "mon,tue,wed,thu,fri",
+        "delay_seconds": 90,
+        "batch_size": 5,
+        "batch_pause_minutes": 15,
+    }
+
+    def _plan(self, now: datetime, start_date: date | None):  # type: ignore[no-untyped-def]
+        return plan_schedule(
+            ScheduleRequest(**self.REQUEST, start_date=start_date, timezone="Africa/Tunis"),
+            34,
+            400,
+            now=now,
+        )
+
+    def test_after_the_window_closes_the_first_send_is_tomorrow(self) -> None:
+        # Thursday 18:04, window shut at 15:00.
+        now = datetime(2026, 9, 3, 18, 4, tzinfo=ZoneInfo("Africa/Tunis"))
+        plan = self._plan(now, date(2026, 9, 3))
+        assert plan.first_send.date() == date(2026, 9, 4)
+        assert plan.first_send > now, "the plan promises a send in the past"
+
+    def test_naming_today_matches_leaving_it_blank(self) -> None:
+        """The two mean the same thing and disagreed by a day."""
+        now = datetime(2026, 9, 3, 18, 4, tzinfo=ZoneInfo("Africa/Tunis"))
+        assert self._plan(now, date(2026, 9, 3)).first_send == self._plan(now, None).first_send
+
+    def test_mid_window_it_starts_now_not_at_the_window_start(self) -> None:
+        now = datetime(2026, 9, 3, 11, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+        assert self._plan(now, date(2026, 9, 3)).first_send == now
+
+    def test_before_the_window_it_waits_for_the_window(self) -> None:
+        now = datetime(2026, 9, 3, 7, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+        plan = self._plan(now, date(2026, 9, 3))
+        assert plan.first_send == datetime(2026, 9, 3, 9, 10, tzinfo=ZoneInfo("Africa/Tunis"))
+
+    def test_a_future_start_date_is_left_alone(self) -> None:
+        now = datetime(2026, 9, 3, 18, 4, tzinfo=ZoneInfo("Africa/Tunis"))
+        plan = self._plan(now, date(2026, 9, 10))
+        assert plan.first_send.date() == date(2026, 9, 10)
+
+
+class TestWarmupProgressIsCarried:
+    def test_the_plan_starts_from_the_rung_the_account_is_on(self) -> None:
+        """The preview restarted the ladder at rung 0 every time, so after a
+        week of sending it promised 10 on the first day while the worker - which
+        reads the same figure from the real send history - was already clearing
+        the full quota."""
+        now = datetime(2026, 9, 3, 7, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+        request = ScheduleRequest(
+            daily_quota=50, window_start="09:00", window_end="17:00", timezone="Africa/Tunis"
+        )
+        cold = plan_schedule(request, 200, 400, now=now, days_already_sending=0)
+        warm = plan_schedule(request, 200, 400, now=now, days_already_sending=4)
+        assert cold.per_day[0]["count"] == 10
+        assert warm.per_day[0]["count"] == 50
+        assert warm.days_needed < cold.days_needed
+        assert not any("Warm-up is on" in w for w in warm.warnings)

@@ -27,7 +27,12 @@ from app.db.models import (
     Send,
     Template,
 )
-from app.db.repositories import campaign_progress, record_event, running_campaign
+from app.db.repositories import (
+    campaign_progress,
+    record_event,
+    running_campaign,
+    sending_days_before,
+)
 from app.sending.templates import approval_state, followup_template
 from app.settings import Settings
 
@@ -286,6 +291,12 @@ def set_schedule(
         total_recipients,
         settings.daily_cap,
         warmup_enabled=settings.warmup_enabled,
+        # How far up the warm-up ladder the account already is. Without this the
+        # preview always started again at rung 0, so after a week of sending it
+        # promised "10 on the first day" while the worker - which reads the same
+        # figure from the real send history - was already clearing the full
+        # quota. The plan and the sender have to agree about the same account.
+        days_already_sending=sending_days_before(session, date.today()),
     )
 
     # Assigned through the relationship, not just the foreign key: an object
@@ -451,6 +462,7 @@ def check_approval(
                 total,
                 settings.daily_cap,
                 warmup_enabled=settings.warmup_enabled,
+                days_already_sending=sending_days_before(session, date.today()),
             )
             warnings.extend(plan.warnings)
         except ScheduleError as exc:
