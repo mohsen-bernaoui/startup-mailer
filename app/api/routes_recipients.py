@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from app import blocklist
 from app.api.deps import SessionDep
+from app.campaigns import triage as triage_service
 from app.db.models import Followup, Recipient, RecipientSource, RecipientStatus, Send, Source
 from app.db.repositories import (
     UNREACHABLE,
@@ -18,7 +19,6 @@ from app.db.repositories import (
     list_recipients,
     record_event,
 )
-from app.extract.tlds import is_tld
 from app.sending import followups
 
 router = APIRouter(prefix="/recipients", tags=["recipients"])
@@ -151,27 +151,7 @@ class TriageDecision(BaseModel):
     note: str = ""
 
 
-def _blocked_by_triage_only(session: Any, recipient: Recipient) -> str:
-    """``""`` when a triage decision may lift this block, otherwise the reason it
-    may not.
 
-    A dropped address and a blacklisted one both sit at ``BLOCKED``, and undoing
-    a triage drop must never quietly undo either of the two decisions that are
-    not triage's to reverse: an explicit blacklist entry, and someone replying to
-    ask not to be contacted. Restoring an opt-out would mail a person who said no.
-    """
-    if recipient.optout_phrase:
-        return (
-            f"{recipient.email} asked not to be contacted "
-            f'("{recipient.optout_phrase}"). That is not a triage decision to undo.'
-        )
-    entry = blocklist.find(session, recipient.email)
-    if entry is not None:
-        return (
-            f"{recipient.email} is on the blacklist ({entry.describe()}). "
-            "Lift it on the Blacklist screen if that is what you want."
-        )
-    return ""
 
 
 #: Addresses whose domain was truncated inside the source PDF. Nothing can
@@ -351,95 +331,24 @@ def detail(session: SessionDep, recipient_id: int) -> dict[str, Any]:
 def triage(session: SessionDep, recipient_id: int, decision: TriageDecision) -> dict[str, Any]:
     """Record a human decision about a suspect address.
 
-    The decision sticks: :mod:`app.extract.ingest` will not overwrite an address
-    that carries a triage note, so re-running extraction never re-asks.
+    Thin on purpose: the decision, its guards and its warning live in
+    :mod:`app.campaigns.triage` so `mailer triage` behaves identically. This
+    handler only turns a domain error into the right status code.
     """
     recipient = session.get(Recipient, recipient_id)
     if recipient is None:
         raise HTTPException(status_code=404, detail="recipient not found")
-
-    warning = ""
-    if decision.decision == "approve":
-        recipient.quality = "clean"
-        recipient.suspect_reason = ""
-        recipient.triage_note = decision.note or "approved manually"
-        recipient.triage_decision = "kept"
-    elif decision.decision == "reject":
-        recipient.status = RecipientStatus.BLOCKED.value
-        recipient.triage_note = decision.note or "rejected in triage"
-        recipient.triage_decision = "dropped"
-    elif decision.decision == "restore":
-        # Putting back something dropped by mistake. Previously impossible: the
-        # address left the only screen that listed it and there was no way back.
-        refusal = _blocked_by_triage_only(session, recipient)
-        if refusal:
-            raise HTTPException(status_code=409, detail=refusal)
-        if recipient.status == RecipientStatus.BLOCKED.value:
-            recipient.status = RecipientStatus.NEW.value
-        recipient.triage_note = ""
-        recipient.triage_decision = ""
-        record_event(
+    try:
+        result = triage_service.decide(
             session,
-            "triage.restored",
-            f"{recipient.email} put back into the list",
-            payload={"recipient_id": recipient.id},
+            recipient,
+            decision.decision,
+            corrected_email=decision.corrected_email,
+            note=decision.note,
         )
-    else:
-        corrected = decision.corrected_email.strip().lower()
-        if "@" not in corrected or corrected.startswith("@") or corrected.endswith("@"):
-            raise HTTPException(
-                status_code=400,
-                detail="a corrected address needs a local part and a domain, like rh@company.tn",
-            )
-        clash = (
-            session.execute(select(Recipient).where(Recipient.email == corrected))
-            .scalars()
-            .first()
-        )
-        if clash is not None and clash.id != recipient.id:
-            raise HTTPException(
-                status_code=409, detail=f"{corrected} already exists as recipient {clash.id}"
-            )
-        # Correcting an address you had dropped is a change of mind about the
-        # drop, so it comes back into the list - but only if the block came from
-        # triage, never if it came from the blacklist or an opt-out.
-        if recipient.status == RecipientStatus.BLOCKED.value:
-            refusal = _blocked_by_triage_only(session, recipient)
-            if refusal:
-                raise HTTPException(status_code=409, detail=refusal)
-            recipient.status = RecipientStatus.NEW.value
-        recipient.email = corrected
-        recipient.local_part, recipient.domain = corrected.split("@", 1)
-        recipient.quality = "clean"
-        recipient.suspect_reason = ""
-        recipient.triage_note = decision.note or "corrected manually"
-        recipient.triage_decision = "fixed"
-        warning = _undeliverable_warning(corrected)
+    except triage_service.TriageError as exc:
+        raise HTTPException(
+            status_code=409 if exc.conflict else 400, detail=str(exc)
+        ) from exc
+    return result.as_dict()
 
-    return {"id": recipient.id, "email": recipient.email, "quality": recipient.quality,
-            "status": recipient.status, "triage_decision": recipient.triage_decision,
-            "warning": warning}
-
-
-def _undeliverable_warning(email: str) -> str:
-    """Say so when a saved address cannot resolve, without refusing it.
-
-    Accepting a correction marks the address ``clean``, which makes it
-    selectable and therefore mailable. Pressing Save on an unedited row is the
-    easy mistake - it looks like confirming, and it silently promotes something
-    like ``emk@demoisp.industrie`` into the send list, where it hard-bounces and
-    costs exactly the sender reputation this application exists to protect.
-
-    A warning rather than a rejection: an internal or newly delegated domain is
-    the operator's call, not this function's.
-    """
-    domain = email.split("@", 1)[1] if "@" in email else ""
-    if "." not in domain:
-        return f"{email} has no dot in its domain, so it cannot be delivered."
-    label = domain.rsplit(".", 1)[-1]
-    if not is_tld(label):
-        return (
-            f'"{label}" is not a real top-level domain, so {email} will almost '
-            "certainly bounce. Saved anyway - drop it if that was not intended."
-        )
-    return ""

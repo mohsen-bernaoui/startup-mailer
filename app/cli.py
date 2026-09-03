@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app import blocklist
 from app import logging as applog
-from app.campaigns import service
+from app.campaigns import service, triage
 from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
 from app.db.engine import create_all, session_scope
@@ -399,6 +399,78 @@ def block_list() -> None:
             note = f"  ({entry.reason})" if entry.reason else ""
             echo(f"{entry.pattern:<45} {entry.kind:<7} {entry.source}{note}")
         echo(f"\n{len(rows)} entries, {blocklist.blocked_count(session)} recipients blocked")
+
+
+# --- triage ----------------------------------------------------------------
+
+
+triage_app = typer.Typer(help="Decide about addresses the extractor was unsure of.")
+app.add_typer(triage_app, name="triage")
+
+
+def _recipient_by_email(session: Session, email: str) -> Recipient:
+    row = (
+        session.execute(select(Recipient).where(Recipient.email == email.strip().lower()))
+        .scalars()
+        .first()
+    )
+    if row is None:
+        raise typer.BadParameter(f"no recipient with the address {email!r}")
+    return row
+
+
+@triage_app.command("list")
+def triage_list(
+    decided: Annotated[str, typer.Option(help="dropped | kept | fixed | any")] = "",
+    limit: int = 20,
+) -> None:
+    """Show what is waiting, or what has already been decided."""
+    _bootstrap()
+    with session_scope() as session:
+        query = select(Recipient)
+        if decided:
+            query = query.where(Recipient.triage_decision != "") if decided == "any" else (
+                query.where(Recipient.triage_decision == decided)
+            )
+        else:
+            query = query.where(
+                Recipient.quality.in_(("suspect", "repaired")),
+                Recipient.triage_note == "",
+            )
+        for row in session.execute(query.order_by(Recipient.email).limit(limit)).scalars():
+            state = row.triage_decision or row.suspect_reason or "-"
+            echo(f"{row.email:<44} {state:<12} raw={row.raw or '-'}")
+
+
+@triage_app.command("decide")
+def triage_decide(
+    email: Annotated[str, typer.Argument(help="The address as it stands now")],
+    decision: Annotated[str, typer.Argument(help="approve | reject | fix | restore")],
+    corrected: Annotated[str, typer.Option(help="The right address, for `fix`")] = "",
+    note: str = "",
+) -> None:
+    """Apply one decision.
+
+    The same code the API calls, so the guards are identical: a restore or a
+    correction cannot lift a block that came from the blacklist or from someone
+    asking not to be contacted.
+    """
+    _bootstrap()
+    if decision not in ("approve", "reject", "fix", "restore"):
+        raise typer.BadParameter("decision must be approve, reject, fix or restore")
+    with session_scope() as session:
+        recipient = _recipient_by_email(session, email)
+        try:
+            result = triage.decide(
+                session, recipient, decision,  # type: ignore[arg-type]
+                corrected_email=corrected, note=note,
+            )
+        except triage.TriageError as exc:
+            echo(f"! {exc}")
+            raise typer.Exit(1) from exc
+        echo(f"{result.email}: {result.triage_decision or 'undecided'} ({result.status})")
+        if result.warning:
+            echo(f"! {result.warning}")
 
 
 # --- templates -------------------------------------------------------------

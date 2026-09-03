@@ -217,3 +217,46 @@ class TestUndeliverableWarning:
 
     def test_the_other_decisions_carry_no_warning(self, client, ids) -> None:  # type: ignore[no-untyped-def]
         assert triage(client, ids["hr@gamma.tn"], "approve").json()["warning"] == ""
+
+
+class TestTheServiceIsSharedWithTheCli:
+    """`app/api/__init__.py` states the rule: route handlers stay thin, the
+    logic lives in the service so the CLI behaves identically. Triage was the
+    one place that broke it, which meant the blacklist/opt-out guard below was
+    reachable only over HTTP.
+    """
+
+    def test_the_handler_delegates_rather_than_deciding(self) -> None:
+        from pathlib import Path
+
+        source = (Path(__file__).resolve().parent.parent
+                  / "app" / "api" / "routes_recipients.py").read_text(encoding="utf-8")
+        assert "triage_service.decide" in source
+        # The decision tree moved out; none of it should remain in the handler.
+        for moved in ("approved manually", "rejected in triage", "corrected manually"):
+            assert moved not in source, f"{moved!r} is still in the route handler"
+
+    def test_the_cli_can_triage(self) -> None:
+        from pathlib import Path
+
+        cli = (Path(__file__).resolve().parent.parent / "app" / "cli.py").read_text(
+            encoding="utf-8"
+        )
+        assert "triage.decide" in cli, "triage is still reachable only over HTTP"
+
+    def test_the_guard_holds_through_the_service(self, client, app_db, ids) -> None:  # type: ignore[no-untyped-def]
+        """The same protection the API gets, exercised directly - which is what
+        the CLI now goes through."""
+        from app.campaigns import triage as service
+
+        rid = ids["rh@acmetel.com.tn"]
+        with app_db.session_scope() as session:
+            recipient = session.get(Recipient, rid)
+            recipient.optout_phrase = "unsubscribe"
+            blocklist.block_recipient(
+                session, recipient, reason='replied "unsubscribe"', source=blocklist.OPTOUT
+            )
+        with app_db.session_scope() as session:
+            recipient = session.get(Recipient, rid)
+            with pytest.raises(service.TriageError, match="asked not to be contacted"):
+                service.decide(session, recipient, "restore")
