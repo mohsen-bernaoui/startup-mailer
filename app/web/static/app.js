@@ -120,7 +120,7 @@ const LOADERS = {
   templates: () => loadTemplates(),
   suspects: () => loadSuspects(),
   blocklist: () => loadBlocklist(),
-  stats: () => loadStats(),
+  stats: async () => { await fillStatsCampaigns(); return loadStats(); },
   settings: () => loadSettings(),
 };
 
@@ -1293,8 +1293,12 @@ async function loadCampaigns() {
   // turn, with the reply rate each is currently earning. Same numbers as Stats.
   state.campaigns = campaigns.campaigns;
   state.templates = templates.templates;
+  // `stats.variants` was `undefined` until the payload grew the key - /stats
+  // returned `by_template` - and the `|| []` turned that into a silent wrong
+  // answer, so every row of the rotation panel showed `0 sent · 0 replies · —`
+  // for ever instead of raising.
   state.variantRates = Object.fromEntries(
-    (stats.variants || []).map((v) => [`${v.template}|${v.variant}`, v]));
+    (stats.variants || stats.by_template || []).map((v) => [`${v.template}|${v.variant}`, v]));
 
   // Seed the schedule form from .env rather than from values hardcoded in the
   // HTML, so changing DEFAULT_* actually changes what the form proposes.
@@ -1578,6 +1582,7 @@ async function loadCampaignDetail() {
     : (c.progress.sent > 0 ? 'This campaign has sent; deleting it would break the send log.' : '');
   renderRotation('c-ab-live-panel', c.ab_test);
   renderStatus(c);
+  renderReport(c);
   if (c.schedule) {
     $('s-quota').value = c.schedule.daily_quota;
     $('s-start').value = c.schedule.window_start;
@@ -1642,6 +1647,62 @@ function renderStatus(c) {
       : '',
     c.last_error && c.state !== 'paused'
       ? el('p', { className: 'note' }, c.last_error) : '',
+  );
+}
+
+/* What a finished campaign produced.
+ *
+ * A campaign was modelled as a thing that runs - it carries `approved_at` and
+ * `finished_at` and had no notion of a result, so the screen could report queue
+ * mechanics and nothing else. These are the numbers the results notification
+ * quotes, read from the same endpoint so the two cannot drift.
+ *
+ * Only for a campaign that has ended: a report on one still sending is a
+ * half-answer that invites a decision on incomplete information.
+ */
+async function renderReport(c) {
+  const node = $('c-report');
+  if (!node) return;
+  if (!['done', 'stopped'].includes(c.state)) { node.hidden = true; return; }
+
+  const r = await api(`/campaigns/${c.id}/report`);
+  node.hidden = false;
+  node.className = 'mt-3 panel-inset';
+
+  const rows = (r.variants || []).filter((v) => v.sent);
+  node.replaceChildren(
+    el('h3', { style: 'margin:0 0 8px;font-size:var(--t-body)' },
+       `Results — ${STATE_WORD[c.state] || c.state}`),
+    el('div', { className: 'grid' },
+      stat(r.sent.toLocaleString(), 'sent'),
+      stat(r.replied.toLocaleString(), 'replies'),
+      stat(`${(r.reply_rate * 100).toFixed(1)}%`, 'reply rate'),
+      stat(r.bounced.toLocaleString(), 'bounced'),
+      stat(r.days || '—', r.days === 1 ? 'day' : 'days'),
+    ),
+    // Replies keep arriving after a campaign ends, so a rate read the day it
+    // finished is not the rate it earned. Saying so beats quoting it flatly.
+    r.replied === 0 && r.sent
+      ? el('p', { className: 'note mt-2' },
+          'No replies yet. They usually take several days — the rate above is '
+          + 'not final.')
+      : '',
+    r.followups.scheduled
+      ? el('p', { className: 'note mt-2' },
+          `${r.followups.scheduled} follow-up(s) still scheduled, `
+          + `${r.followups.sent} sent, ${r.followups.cancelled} cancelled.`)
+      : '',
+    rows.length > 1
+      ? el('div', { className: 'wide-scroll mt-3' }, el('table', {},
+          el('thead', {}, el('tr', {},
+            ...['Message', 'Variant', 'Sent', 'Replies', 'Rate'].map((h) => el('th', {}, h)))),
+          el('tbody', {}, ...rows.map((v) => el('tr', {},
+            el('td', {}, v.template),
+            el('td', { className: 'note' }, v.variant),
+            el('td', {}, v.sent),
+            el('td', {}, v.replied),
+            el('td', {}, `${(v.reply_rate * 100).toFixed(1)}%`))))))
+      : '',
   );
 }
 
@@ -2696,14 +2757,38 @@ onClick('b-import', async () => {
 
 /* ------------------------------------------------------------------ stats */
 
+/** The Stats filters, as the query string the endpoint expects.
+
+    `days=0` means all time and `step=-1` means any follow-up - with
+    FOLLOWUP_DAYS=7,21 a follow-up is step 1 or 2, so it cannot be one number. */
+function statsQuery() {
+  const step = $('st-step').value;
+  const params = new URLSearchParams({ days: $('st-period').value });
+  if ($('st-campaign').value) params.set('campaign_id', $('st-campaign').value);
+  if (step === '0') params.set('step', '0');
+  if (step === 'followups') params.set('step', '-1');
+  return params.toString();
+}
+
+/** What the numbers on screen actually cover, said out loud next to them, so a
+    filtered screenshot cannot be mistaken for lifetime totals. */
+function statsScope() {
+  const campaign = $('st-campaign').selectedOptions[0]?.textContent || 'All campaigns';
+  const period = $('st-period').selectedOptions[0]?.textContent || '';
+  const step = $('st-step').value === '0' ? 'initial messages'
+    : $('st-step').value === 'followups' ? 'follow-ups' : '';
+  return `${campaign} · ${period}${step ? ` · ${step} only` : ''}`;
+}
+
 async function loadStats() {
-  // The dashboard already computes these series. Stats reuses the same payload
-  // and the same chart functions rather than growing a second, slightly
-  // different rendering of the same numbers.
-  const [data, dashboard] = await Promise.all([api('/stats'), api('/dashboard')]);
-  const charts = dashboard.charts || {};
-  $('st-chart').replaceChildren(dailyChart(charts.daily));
-  $('st-variants').replaceChildren(variantChart(charts.variants));
+  // One filtered payload for the whole screen. The two charts used to come from
+  // /dashboard, which knows nothing about any filter - so narrowing the tables
+  // would have left the charts above them showing everything, and the chart is
+  // the more prominent of the two.
+  const data = await api(`/stats?${statsQuery()}`);
+  $('st-scope').textContent = statsScope();
+  $('st-chart').replaceChildren(dailyChart(data.daily));
+  $('st-variants').replaceChildren(variantChart(data.variants));
 
   $('st-totals').replaceChildren(
     stat(data.sent_total, 'sent'),
@@ -2739,6 +2824,23 @@ async function loadStats() {
     el('tbody', {}, ...data.by_source.map((s) => el('tr', {},
       el('td', { className: 'note' }, s.source), el('td', {}, s.sent))))));
 }
+
+/* Filled from the campaign list rather than a second endpoint, and only once -
+   re-running it on every Apply would reset the selection you just made. */
+async function fillStatsCampaigns() {
+  const select = $('st-campaign');
+  if (select.options.length) return;
+  const { campaigns } = await api('/campaigns');
+  select.replaceChildren(
+    el('option', { value: '' }, 'All campaigns'),
+    ...campaigns.map((c) => el('option', { value: c.id },
+      `#${c.id} ${c.name} (${c.state})`)));
+}
+
+$('st-form').onsubmit = guard(submitting($('st-apply'), async (event) => {
+  event.preventDefault();
+  return loadStats();
+}, 'Loading…'));
 
 /* --------------------------------------------------------------- settings */
 

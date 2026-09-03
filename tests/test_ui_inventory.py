@@ -75,6 +75,7 @@ CONTROLS = {
     ],
     "suspects": ["sus-reason", "sus-prev", "sus-next"],
     "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
+    "stats": ["st-campaign", "st-period", "st-step", "st-apply", "st-scope"],
     "settings": ["set-smtp", "set-notify", "set-extract", "set-export", "set-suppression",
                  "set-save-suppression"],
     "global": ["kill", "health", "palette-open"],
@@ -597,3 +598,75 @@ class TestAPauseIsImpossibleToMiss:
         helper = JS.split("function notifyOutsideTheTab(", 1)[1].split("\n}", 1)[0]
         assert "document.visibilityState === 'visible'" in helper
         assert "Notification.permission !== 'granted'" in helper
+
+
+class TestStatsCanBeFiltered:
+    """Every number on the Stats screen was lifetime and global. `days` existed
+    in the API since it was written with nothing driving it, and there was no
+    campaign filter at all, so "how did that one do" had no answer anywhere."""
+
+    def test_the_filter_bar_exists_and_submits(self) -> None:
+        for control in ("st-campaign", "st-period", "st-step", "st-apply"):
+            assert f'id="{control}"' in HTML, f"{control} is missing"
+        assert '<form id="st-form"' in HTML
+        assert "$('st-form').onsubmit" in JS
+
+    def test_no_id_is_used_twice(self) -> None:
+        """`st-days` already belonged to the daily-numbers list, so a Period
+        select of that name would have silently broken both."""
+        ids = re.findall(r'\bid="([a-z0-9-]+)"', HTML)
+        duplicates = sorted({i for i in ids if ids.count(i) > 1})
+        assert not duplicates, f"duplicate element ids: {duplicates}"
+
+    def test_the_screen_says_what_it_is_showing(self) -> None:
+        """Otherwise a filtered screenshot is indistinguishable from lifetime
+        totals."""
+        assert 'id="st-scope"' in HTML
+        assert "function statsScope(" in JS
+
+    def test_follow_ups_are_not_treated_as_one_step(self) -> None:
+        """With FOLLOWUP_DAYS=7,21 a follow-up is step 1 or 2. The filter sends
+        -1, which the backend reads as "any follow-up"."""
+        query = JS.split("function statsQuery(", 1)[1].split("\n}", 1)[0]
+        assert "'-1'" in query, "follow-ups only would select a single step"
+
+
+class TestTheChartsObeyTheFilter:
+    def test_stats_no_longer_borrows_the_dashboard_payload(self) -> None:
+        """The two charts came from /dashboard, which knows nothing about any
+        filter - so narrowing the tables would have left them showing
+        everything, and the chart is the more prominent of the two."""
+        body = JS.split("async function loadStats(", 1)[1].split("\n}\n", 1)[0]
+        assert "api('/dashboard')" not in body, "Stats still reads the unfiltered payload"
+        assert "data.daily" in body and "data.variants" in body
+
+    def test_it_makes_one_request(self) -> None:
+        body = JS.split("async function loadStats(", 1)[1].split("\n}\n", 1)[0]
+        assert body.count("await api(") == 1
+
+
+class TestTheRotationPanelHasRealNumbers:
+    def test_it_no_longer_reads_a_key_that_does_not_exist(self) -> None:
+        """`/stats` returned `by_template`; the panel read `stats.variants`, and
+        `|| []` turned the undefined into `0 sent · 0 replies · —` on every row,
+        for ever, instead of raising."""
+        assert "stats.variants || stats.by_template" in JS
+
+
+class TestTheCampaignReport:
+    def test_a_finished_campaign_shows_what_it_produced(self) -> None:
+        assert 'id="c-report"' in HTML
+        assert "async function renderReport(" in JS
+        assert "/report`" in JS
+
+    def test_it_only_shows_once_the_campaign_has_ended(self) -> None:
+        """A report on one still sending is a half-answer that invites a
+        decision on incomplete information."""
+        body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
+        assert "['done', 'stopped'].includes(c.state)" in body
+
+    def test_it_says_when_the_reply_rate_is_not_final(self) -> None:
+        """Replies keep arriving after a campaign ends, so a rate read on the
+        day it finished is not the rate it earned."""
+        body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
+        assert "not final" in body

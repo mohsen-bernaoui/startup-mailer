@@ -122,6 +122,29 @@ tab is not the one you are looking at, a system notification carries a self-paus
 through. The browser asks permission the first time you approve or resume a
 campaign, never on page load.
 
+### What you are told about a finished campaign
+
+Two messages, because the interesting number does not exist yet when the first
+one is sent.
+
+**When it finishes**, immediately: what went out, what failed or bounced, how
+many days it took, and how many follow-ups are now scheduled. Deliberately **no
+reply rate** — replies arrive over the following days, which is why
+`FOLLOWUP_DAYS` defaults to `7,21`, so a rate quoted at that moment is always
+about zero and would make a good campaign look like a failure.
+
+**Seven days later**, once replies have landed: the actual reply rate, the bounce
+rate, and a line per message so you can see which pitch was answered. It is sent
+once and only for a campaign that actually mailed somebody — a dry run has no
+results worth reporting.
+
+**Stopping** a campaign that had already sent tells you too, with the same
+summary. One that never sent stays quiet: there is no outcome to report.
+
+The same numbers appear on the campaign itself, in a report panel below the
+status strip, read from the same endpoint the messages are written from — so the
+screen and the message cannot disagree.
+
 `NOTIFY_BACKEND` takes a comma-separated list, so you can run more than one:
 
 ```ini
@@ -362,6 +385,24 @@ the status strip says which. A campaign you paused yourself says so instead.
 | **Blocklist** | `noreply@`, `postmaster@`, `abuse@` and friends, plus your own address and `data/suppression.txt` — applied to follow-ups too. |
 | **Suspects excluded** | Addresses the extractor could not resolve are opt-in only. |
 | **Kill switch** | One button, always visible, stops everything. |
+
+---
+
+### Reading the Stats screen
+
+Three filters, and the heading says which are applied so a filtered screenshot
+cannot be mistaken for lifetime totals:
+
+| Filter | Answers |
+|---|---|
+| **Campaign** | How did *that* one do, rather than everything ever sent. |
+| **Period** | Last 7, 30 or 90 days, or all time. |
+| **Messages** | Initial messages against follow-ups — whether the follow-ups are earning their keep. |
+
+Every number on the screen obeys all three, charts included. That was not
+previously true even of the period: `days` reached two of the six figures, so
+`bounce_rate` divided a windowed count by a lifetime one and the daily digest
+printed lifetime totals under the word "Yesterday".
 
 ---
 

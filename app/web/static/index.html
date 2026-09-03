@@ -474,6 +474,10 @@
              screen used to say only "paused" - the reason was recorded on
              last_error and rendered nowhere. -->
         <div id="c-status" class="mt-3" hidden></div>
+        <!-- What a finished campaign actually produced. The same numbers the
+             results notification carries, from the same endpoint, so the two
+             cannot disagree. -->
+        <div id="c-report" class="mt-3" hidden></div>
       </div>
 
       <div class="panel">
@@ -656,7 +660,38 @@
 
     <!-- ================= STATS ================= -->
     <section id="stats">
-      <div class="panel"><h2>Totals</h2><div class="grid" id="st-totals"></div></div>
+      <!-- Every number on this screen used to be lifetime and global: `days`
+           existed in the API since it was written with nothing driving it, and
+           there was no campaign filter at all, so "how did that one do" had no
+           answer anywhere in the product. -->
+      <div class="panel">
+        <h2>Totals <span class="note" id="st-scope"></span></h2>
+        <form id="st-form" class="row" novalidate>
+          <div style="min-width:220px">
+            <label for="st-campaign">Campaign</label>
+            <select id="st-campaign" style="width:100%"></select>
+          </div>
+          <div>
+            <label for="st-period">Period</label>
+            <select id="st-period">
+              <option value="7">Last 7 days</option>
+              <option value="30" selected>Last 30 days</option>
+              <option value="90">Last 90 days</option>
+              <option value="0">All time</option>
+            </select>
+          </div>
+          <div>
+            <label for="st-step">Messages</label>
+            <select id="st-step">
+              <option value="">All</option>
+              <option value="0">Initial only</option>
+              <option value="followups">Follow-ups only</option>
+            </select>
+          </div>
+          <button type="submit" id="st-apply" class="primary">Apply</button>
+        </form>
+        <div class="grid mt-3" id="st-totals"></div>
+      </div>
 
       <div class="panel">
         <h2>Sending over time</h2>

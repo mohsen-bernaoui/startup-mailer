@@ -53,7 +53,9 @@ def stats(
 
     Three filters, each answering a question nothing else on the screen answers:
     which campaign, over what period, and initial messages against follow-ups.
-    ``days=0`` or omitted-as-null means all time.
+    ``days=0`` or omitted-as-null means all time; ``step=-1`` means any
+    follow-up, since with ``FOLLOWUP_DAYS=7,21`` that is steps 1 and 2 rather
+    than a single number.
 
     The payload carries the two chart series as well. The Stats screen used to
     fetch those from ``/dashboard``, which knows nothing about any filter, so

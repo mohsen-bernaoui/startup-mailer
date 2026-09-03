@@ -147,6 +147,19 @@ class TestEveryOutputRespectsEveryFilter:
         assert followups["sent_total"] == 1
         assert initial["sent_total"] + followups["sent_total"] == everything["sent_total"]
 
+    def test_any_follow_up_is_selectable_as_one_filter(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """With FOLLOWUP_DAYS=7,21 a follow-up is step 1 *or* 2, so "follow-ups
+        only" cannot be a single number. A negative step means any of them."""
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            any_followup = send_stats(session, days=None, step=-1)
+            just_one = send_stats(session, days=None, step=1)
+            initial = send_stats(session, days=None, step=0)
+            everything = send_stats(session, days=None)
+
+        assert any_followup["sent_total"] == just_one["sent_total"] == 1
+        assert initial["sent_total"] + any_followup["sent_total"] == everything["sent_total"]
+
     def test_an_empty_campaign_reports_zero_not_lifetime(self, corpus) -> None:  # type: ignore[no-untyped-def]
         """The failure mode a half-applied filter produces: a screen that looks
         filtered while most of its numbers are lifetime."""

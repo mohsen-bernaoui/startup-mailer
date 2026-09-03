@@ -379,7 +379,12 @@ def send_filters(
     if campaign_id is not None:
         clauses.append(Send.campaign_id == campaign_id)
     if step is not None:
-        clauses.append(Send.step == step)
+        # A negative step means "any follow-up". Follow-ups are steps 1..n and
+        # `FOLLOWUP_DAYS` decides how many, so "follow-ups only" cannot be a
+        # single number - with the default 7,21 it is steps 1 and 2. One
+        # documented convention beats a second parameter that has to agree with
+        # this one.
+        clauses.append(Send.step > 0 if step < 0 else Send.step == step)
     return clauses
 
 

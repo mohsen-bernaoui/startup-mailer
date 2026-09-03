@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.db.repositories import (
     UNREACHABLE,
+    campaign_outcome,
     campaign_progress,
     record_event,
     source_summary,
@@ -181,6 +182,17 @@ def clone(session: SessionDep, campaign_id: int, payload: CloneBody) -> dict[str
     """
     original = _get(session, campaign_id)
     return _serialise(session, service.clone_campaign(session, original, payload.name))
+
+
+@router.get("/{campaign_id}/report")
+def report(session: SessionDep, campaign_id: int) -> dict[str, Any]:
+    """What this campaign produced.
+
+    The same payload the finish and results notifications are written from, so
+    the screen and the message cannot describe the same campaign differently.
+    """
+    _get(session, campaign_id)
+    return campaign_outcome(session, campaign_id)
 
 
 # --- step 1: selection -----------------------------------------------------
