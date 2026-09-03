@@ -1564,7 +1564,7 @@ function gateSteps(c) {
         ? 'nothing chosen yet'
         : c.queue_fresh
           ? `${c.progress.pending} ready to send`
-          : 'the selection changed - rebuild the send list',
+          : 'out of date - build the send list again',
     },
     {
       n: 2,

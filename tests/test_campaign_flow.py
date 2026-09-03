@@ -510,3 +510,89 @@ class TestPreviewShowsEverything:
 
         initial = {m["name"] for m in body["messages"] if m["step"] == 0}
         assert initial == {"en_initial", "en_initial_b"}
+
+
+def _a_future_date():  # type: ignore[no-untyped-def]
+    """A start date the validator will accept whenever this suite is run."""
+    from datetime import date as _date
+    from datetime import timedelta
+
+    return _date.today() + timedelta(days=30)
+
+
+class TestTheNumberedStepsCanBeFollowed:
+    """The campaign screen numbers four steps and locks each until the one
+    before it is satisfied. Following them in that order used to be impossible.
+
+    Step 1 built the send list. Step 3 cleared ``queue_built_at`` on every
+    save - not only when the per-company cap moved - so step 4 answered "the
+    selection changed since the send list was built" for a selection nobody had
+    touched. The only way through was to go back to step 1 after scheduling,
+    which nothing on the screen said.
+    """
+
+    def _walk(self, session, settings, **schedule):  # type: ignore[no-untyped-def]
+        from datetime import datetime
+
+        campaign = _new_campaign(session, "in order")
+        service.add_selection(
+            session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "demo.pdf"}
+        )
+        service.build_queue(session, campaign, settings)          # step 1
+        campaign.previewed_at = datetime.now()                    # step 2
+        session.flush()
+        service.set_schedule(                                     # step 3
+            session, campaign, ScheduleRequest(daily_quota=10, **schedule), settings, 10
+        )
+        return campaign
+
+    def test_in_order_the_readiness_check_is_satisfied(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._walk(session, settings)
+            problems = service.check_approval(session, campaign, settings).problems  # step 4
+            assert problems == [], f"the numbered steps do not lead anywhere: {problems}"
+
+    def test_changing_only_the_timing_keeps_the_send_list(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """Quota, window, weekdays, delay, batches and start date all change
+        *when* a message goes out. None of them changes who is in the list."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._walk(session, settings)
+            stamp = campaign.queue_built_at
+            assert stamp is not None
+            service.set_schedule(
+                session,
+                campaign,
+                ScheduleRequest(
+                    daily_quota=25, window_start="08:00", window_end="18:00",
+                    weekdays="mon,wed,fri", delay_seconds=120, batch_size=3,
+                    batch_pause_minutes=20, start_date=_a_future_date(),
+                ),
+                settings,
+                10,
+            )
+            assert campaign.queue_built_at == stamp
+
+    def test_changing_the_per_company_cap_does_invalidate_it(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        """It is the one schedule field that decides *who* is selected - the
+        queue really is stale, and saying so is the whole point."""
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._walk(session, settings, per_domain_cap=2)
+            assert campaign.queue_built_at is not None
+            service.set_schedule(
+                session, campaign, ScheduleRequest(daily_quota=10, per_domain_cap=4), settings, 10
+            )
+            assert campaign.queue_built_at is None
+
+    def test_the_reason_given_does_not_blame_the_selection(self, seeded) -> None:  # type: ignore[no-untyped-def]
+        settings = get_settings()
+        with seeded.session_scope() as session:
+            campaign = self._walk(session, settings, per_domain_cap=2)
+            service.set_schedule(
+                session, campaign, ScheduleRequest(daily_quota=10, per_domain_cap=4), settings, 10
+            )
+            problems = service.check_approval(session, campaign, settings).problems
+            assert any("send list is out of date" in p for p in problems)
+            assert not any("selection changed" in p for p in problems)

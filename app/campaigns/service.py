@@ -306,6 +306,15 @@ def set_schedule(
     if schedule is None:
         schedule = CampaignSchedule(campaign_id=campaign.id)
         campaign.schedule = schedule
+    # Read before it is overwritten. Of everything in a schedule, this is the
+    # only field that decides *who* is selected rather than *when* they are
+    # mailed - `build_queue` passes it to `materialize` and nothing else here
+    # reaches the selection at all.
+    previous_cap = (
+        campaign.schedule.per_domain_cap
+        if campaign.schedule is not None and campaign.schedule.per_domain_cap is not None
+        else settings.max_per_domain_per_campaign
+    )
     schedule.daily_quota = request.daily_quota
     schedule.window_start = request.window_start
     schedule.window_end = request.window_end
@@ -318,9 +327,20 @@ def set_schedule(
     schedule.start_date = request.start_date
     schedule.timezone = request.timezone
     session.add(schedule)
-    # The per-domain cap is part of the schedule and changes who is selected, so
-    # the queue must be rebuilt after this too.
-    campaign.queue_built_at = None
+    # Only when the cap actually moved.
+    #
+    # This used to clear the stamp on every save, which made the four numbered
+    # steps on the campaign screen unfinishable in their own order: step 1 built
+    # the send list, step 3 threw it away, and step 4 answered "the selection
+    # changed since the send list was built - rebuild it" for a selection that
+    # had not changed. The only way through was to go back and rebuild after
+    # scheduling, which nothing said.
+    #
+    # Quota, window, weekdays, delay, batch size, pause, start date and timezone
+    # all change *when* a message goes out. None of them changes who is in the
+    # list, so none of them can make the list stale.
+    if request.per_domain_cap != previous_cap:
+        campaign.queue_built_at = None
     session.flush()
 
     return SchedulePreview(
@@ -449,7 +469,15 @@ def check_approval(
     if campaign.previewed_at is None:
         problems.append("no dry-run preview has been generated for this campaign")
     if campaign.queue_built_at is None:
-        problems.append("the selection changed since the send list was built - rebuild it")
+        # Not "the selection changed": the stamp is cleared by a changed
+        # selection, a changed template, a changed per-company cap, or simply
+        # never having been built. Naming one of those as the cause was wrong
+        # most of the time, and sent you looking at a selection that was fine.
+        problems.append(
+            "the send list is out of date - build it again on step 1"
+            if campaign.selections
+            else "no send list has been built - choose recipients and build it on step 1"
+        )
 
     if not campaign.dry_run:
         problems.extend(settings.check_ready_to_send())
