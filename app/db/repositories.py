@@ -83,6 +83,18 @@ UNREACHABLE = (
 )
 
 
+def _contains(column: Any, needle: str) -> Any:
+    """Case-insensitive substring match, taken literally.
+
+    ``%`` and ``_`` are LIKE metacharacters, so an unescaped search box made
+    typing ``%`` match every row and ``_`` match any single character. Not an
+    injection - the value is still bound - but a search that does not mean what
+    it says.
+    """
+    escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return column.ilike(f"%{escaped}%", escape="\\")
+
+
 def recipient_query(filters: RecipientFilter) -> Select[tuple[Recipient]]:
     stmt = select(Recipient)
     clauses = []
@@ -101,12 +113,14 @@ def recipient_query(filters: RecipientFilter) -> Select[tuple[Recipient]]:
     elif filters.exclude_contacted:
         clauses.append(Recipient.status.notin_(UNREACHABLE))
     if filters.domain:
-        clauses.append(Recipient.domain.ilike(f"%{filters.domain.strip().lstrip('@')}%"))
+        clauses.append(_contains(Recipient.domain, filters.domain.strip().lstrip("@")))
     if filters.local_part:
-        clauses.append(Recipient.local_part.ilike(f"%{filters.local_part.strip()}%"))
+        clauses.append(_contains(Recipient.local_part, filters.local_part.strip()))
     if filters.search:
-        needle = f"%{filters.search.strip()}%"
-        clauses.append(or_(Recipient.email.ilike(needle), Recipient.raw.ilike(needle)))
+        needle = filters.search.strip()
+        clauses.append(
+            or_(_contains(Recipient.email, needle), _contains(Recipient.raw, needle))
+        )
 
     if clauses:
         stmt = stmt.where(and_(*clauses))
@@ -133,6 +147,9 @@ def source_summary(session: Session) -> list[dict[str, Any]]:
             Source.filename,
             Source.kind,
             Source.duplicate_of,
+            # Written since the first migration and read by nothing until now,
+            # so "when was this file last read" had no answer on any screen.
+            Source.extracted_at,
             Recipient.quality,
             Recipient.status,
             func.count(Recipient.id),
@@ -143,19 +160,21 @@ def source_summary(session: Session) -> list[dict[str, Any]]:
             Source.filename,
             Source.kind,
             Source.duplicate_of,
+            Source.extracted_at,
             Recipient.quality,
             Recipient.status,
         )
     ).all()
 
     summary: dict[str, dict[str, Any]] = {}
-    for filename, kind, duplicate_of, quality, status, count in rows:
+    for filename, kind, duplicate_of, extracted_at, quality, status, count in rows:
         entry = summary.setdefault(
             filename,
             {
                 "filename": filename,
                 "kind": kind,
                 "duplicate_of": duplicate_of,
+                "extracted_at": extracted_at.isoformat() if extracted_at else None,
                 "clean": 0,
                 "repaired": 0,
                 "suspect": 0,

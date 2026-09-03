@@ -1979,17 +1979,21 @@ async function loadSourceTable() {
     el('td', {}, el('span', { className: 'tag suspect' }, 'unread')),
     el('td', { className: 'note' }, '-'),
     el('td', { className: 'note' }, '-'),
+    el('td', { className: 'note' }, '-'),
     el('td', { className: 'bad note' }, u.error)));
 
   node.replaceChildren(el('table', {},
     el('thead', {}, el('tr', {},
       el('th', {}, 'File'), el('th', {}, 'Kind'), el('th', {}, 'Available'),
-      el('th', {}, 'Suspect'), el('th', {}, 'Note'))),
+      el('th', {}, 'Suspect'), el('th', {}, 'Last read'), el('th', {}, 'Note'))),
     el('tbody', {}, ...unreadable, ...data.sources.map((s) => el('tr', {},
       el('td', { className: 'mono' }, s.filename),
       el('td', {}, el('span', { className: 'tag' }, s.kind || '?')),
       el('td', {}, (s.available ?? 0).toLocaleString()),
       el('td', { className: s.suspect ? 'warn' : 'note' }, (s.suspect ?? 0).toLocaleString()),
+      // Recorded on every extraction since the first migration and shown
+      // nowhere until now, so "is this file stale?" had no answer.
+      el('td', { className: 'note' }, s.extracted_at ? ago(s.extracted_at) : '-'),
       el('td', { className: 'note' },
         s.error ? el('span', { className: 'bad' }, s.error)
           : s.duplicate_of ? `identical to ${s.duplicate_of}` : ''))))));
