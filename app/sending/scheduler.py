@@ -365,14 +365,23 @@ class Worker:
             )
             return ERROR_BACKOFF_SECONDS
 
+        # Allocated the same way the campaign path allocates it, not from
+        # `followup.step`.
+        #
+        # `followup.step` is a *sequence position* - first follow-up or second -
+        # and it repeats on every round. `sends.step` is a *message number* for
+        # this recipient and must never repeat: `one_send_per_recipient_step`
+        # enforces that. Recording a revived follow-up under step 1 again would
+        # be rejected by the index after the mail had already gone out, which
+        # lands on the `send.unrecorded` critical path.
         self._record_send(
             session,
             campaign=None,
             recipient=recipient,
             template=template,
             status=SendStatus.SENT,
-            response="follow-up sent",
-            step=followup.step,
+            response=f"follow-up {followup.step} sent",
+            step=next_send_step(session, recipient.id),
         )
         bump_daily_counter(session, now.date())
         record_event(
