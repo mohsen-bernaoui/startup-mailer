@@ -365,7 +365,9 @@ class Send(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     recipient_id: Mapped[int] = mapped_column(ForeignKey("recipients.id"), index=True)
     campaign_id: Mapped[int | None] = mapped_column(ForeignKey("campaigns.id"), index=True)
-    template_id: Mapped[int | None] = mapped_column(ForeignKey("templates.id"))
+    # Indexed like its siblings: `variant_performance` and the CSV export both
+    # join on it, and `variant_performance` runs on every dashboard poll.
+    template_id: Mapped[int | None] = mapped_column(ForeignKey("templates.id"), index=True)
     step: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(16), index=True)
     smtp_response: Mapped[str] = mapped_column(Text, default="")
