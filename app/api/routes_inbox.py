@@ -38,9 +38,26 @@ def scan(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
     finally:
         _scan_lock.release()
 
+    # The summary says what the pass *did*, not only what it found. "0 new
+    # replies" is the same sentence whether the scanner read four hundred
+    # messages or could not reach the mailbox at all, and telling those apart is
+    # the whole reason to press this button.
+    detail = [replies.summary()]
+    if replies.discarded:
+        detail.append(
+            "Ignored as automatic: "
+            + ", ".join(f"{d['email']} ({d['reason']})" for d in replies.discarded[:5])
+        )
+    if replies.unmatched:
+        detail.append(
+            f"{len(replies.unmatched)} sender(s) we have never written to, so nothing "
+            "was matched to them: " + ", ".join(replies.unmatched[:5])
+        )
+
     return {
         "bounces": bounces.as_dict(),
         "replies": replies.as_dict(),
+        "detail": detail,
         "summary": (
             f"{len(replies.replies)} new repl{'y' if len(replies.replies) == 1 else 'ies'}, "
             f"{len(bounces.permanent)} newly bounced, "

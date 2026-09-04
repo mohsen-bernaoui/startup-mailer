@@ -8,15 +8,18 @@ for inviting you to their office.
 
 from __future__ import annotations
 
+import contextlib
 import email
 from email.message import Message
 
 import pytest
+from sqlalchemy import select
 
+from app.db.models import Event, Recipient, RecipientStatus, Send, SendStatus
 from app.inbox.bounces import failed_recipient
-from app.inbox.client import body_text, is_own_mail
-from app.inbox.replies import is_auto_reply, is_opt_out, opt_out_phrase
-from app.settings import NOTIFICATION_HEADER, Settings
+from app.inbox.client import ImapError, body_text, is_own_mail
+from app.inbox.replies import is_auto_reply, is_opt_out, opt_out_phrase, scan_replies
+from app.settings import NOTIFICATION_HEADER, Settings, get_settings
 
 OWN = "owner@gmail.com"
 DEAD = "rh@deadcompany.tn"
@@ -249,3 +252,147 @@ class TestOwnMail:
 
     def test_an_empty_sender_is_not_ours(self) -> None:
         assert not is_own_mail(email.message_from_string("\nbody\n"), self._settings())
+
+
+# --- a mailbox that is not Gmail -------------------------------------------
+#
+# The scan itself had no test at all, which is how it came to be unobservable:
+# every existing test here parses a message in isolation and never runs a pass.
+
+
+def _message(sender: str, subject: str, body: str) -> Message:
+    """A plain reply, built from lines so no escape has to survive an edit."""
+    lines = [f"From: {sender}", f"To: {OWN}", f"Subject: {subject}", "", body]
+    return email.message_from_string("\n".join(lines))
+
+
+def _fake_mailbox(monkeypatch, messages: list[Message]) -> None:  # type: ignore[no-untyped-def]
+    @contextlib.contextmanager
+    def fake_mailbox(_settings, folder="INBOX"):  # type: ignore[no-untyped-def]
+        yield object()
+
+    monkeypatch.setattr("app.inbox.replies.mailbox", fake_mailbox)
+    monkeypatch.setattr(
+        "app.inbox.replies.search_since",
+        lambda _c, _criteria, **_kw: [str(i).encode() for i in range(len(messages))],
+    )
+    monkeypatch.setattr(
+        "app.inbox.replies.fetch", lambda _c, uid: messages[int(uid.decode())]
+    )
+
+
+def _contacted(app_db, address: str) -> int:  # type: ignore[no-untyped-def]
+    """A recipient we have actually written to - the join scan_replies needs."""
+    with app_db.session_scope() as session:
+        local, domain = address.split("@")
+        recipient = Recipient(
+            email=address, domain=domain, local_part=local,
+            quality="clean", status=RecipientStatus.SENT.value,
+        )
+        session.add(recipient)
+        session.flush()
+        session.add(
+            Send(recipient_id=recipient.id, step=0, status=SendStatus.SENT.value)
+        )
+        session.flush()
+        return recipient.id
+
+
+def _events(session, kind: str) -> list[Event]:  # type: ignore[no-untyped-def]
+    return list(
+        session.execute(select(Event).where(Event.kind == kind).order_by(Event.id)).scalars()
+    )
+
+
+class TestTheScanIsObservable:
+    """A real reply from `jane.doe@samplecorp.com` did not register, and nothing
+    in the product could say why.
+
+    `scan_replies` recorded an event only when it *found* something, so a scan
+    that ran and matched nothing wrote nothing at all; a message discarded as an
+    auto-reply bumped a counter thrown away with the report; and the dashboard's
+    `last_inbox_scan` read `last_event("reply.received")` - the last reply
+    *found*, not the last scan *run* - so with no replies ever matched it
+    reported the inbox as never scanned while the job ran every fifteen minutes.
+    """
+
+    def test_a_scan_that_finds_nothing_still_records_that_it_ran(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        _fake_mailbox(monkeypatch, [])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.replies == []
+            events = _events(session, "inbox.scanned")
+            assert len(events) == 1, "a silent scan is indistinguishable from no scan"
+            assert "0 message(s) read" in events[0].message
+
+    def test_a_failed_scan_is_recorded_not_only_logged(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Not reaching the mailbox is the likeliest reason a reply never
+        registered, and it used to return without a trace."""
+        def explode(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise ImapError("cannot reach imap.gmail.com")
+
+        monkeypatch.setattr("app.inbox.replies.mailbox", explode)
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.error
+            events = _events(session, "inbox.scanned")
+            assert len(events) == 1
+            assert events[0].level == "high"
+            assert "failed" in events[0].message.lower()
+
+    def test_a_discard_names_the_address_and_the_phrase(  # type: ignore[no-untyped-def]
+        self, app_db, monkeypatch
+    ) -> None:
+        """The case that cannot be debugged otherwise: a genuine reply thrown
+        away as an out-of-office, with only a counter to show for it."""
+        recipient = _contacted(app_db, "rh@acmetel.com.tn")
+        _fake_mailbox(monkeypatch, [
+            _message("rh@acmetel.com.tn", "Re: application", "I am out of office until Monday."),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.auto_replies == 1
+            assert report.discarded == [
+                {"email": "rh@acmetel.com.tn", "reason": 'the phrase "out of office"'}
+            ]
+            discarded = _events(session, "reply.discarded")
+            assert len(discarded) == 1
+            assert "rh@acmetel.com.tn" in discarded[0].message
+            assert "out of office" in discarded[0].message
+            assert session.get(Recipient, recipient).status == RecipientStatus.SENT.value
+
+    def test_a_sender_never_written_to_is_recorded(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Occasionally somebody answers from a different address than the one
+        written to, which is unanswerable unless it is written down."""
+        _contacted(app_db, "rh@acmetel.com.tn")
+        _fake_mailbox(monkeypatch, [
+            _message("someone.else@acmetel.com.tn", "Re: application", "Thanks, interested."),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.unmatched == ["someone.else@acmetel.com.tn"]
+            assert report.replies == []
+
+    def test_a_real_reply_still_registers(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The behaviour all of the above must not have broken."""
+        recipient = _contacted(app_db, "rh@acmetel.com.tn")
+        _fake_mailbox(monkeypatch, [
+            _message("rh@acmetel.com.tn", "Re: application", "Yes, let us talk next week."),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.replies == ["rh@acmetel.com.tn"]
+            assert session.get(Recipient, recipient).status == RecipientStatus.REPLIED.value
+
+
+class TestLastInboxScanMeansWhatItSays:
+    def test_it_moves_when_a_scan_runs_not_when_a_reply_arrives(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import last_event
+
+        _fake_mailbox(monkeypatch, [])
+        with app_db.session_scope() as session:
+            assert last_event(session, "inbox.scanned") is None
+            scan_replies(session, get_settings())
+            assert last_event(session, "inbox.scanned") is not None, (
+                "the dashboard would still report the inbox as never scanned"
+            )

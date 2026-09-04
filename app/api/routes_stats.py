@@ -270,9 +270,16 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
                 runtime.dispatcher.backend_name if runtime.dispatcher else settings.notify_backend
             ),
             "imap_enabled": settings.imap_enabled,
+            # The last scan that *ran*, not the last reply it happened to find.
+            # Reading "reply.received" meant that with no replies ever matched -
+            # which is the normal state for weeks - the dashboard reported the
+            # inbox as never scanned, while the job had been running every
+            # fifteen minutes. That is the number you check first when a reply
+            # does not show up, and it was the one number that could not be
+            # trusted.
             "last_inbox_scan": (
                 scan.isoformat(timespec="seconds")
-                if (scan := last_event(session, "reply.received")) is not None
+                if (scan := last_event(session, "inbox.scanned")) is not None
                 else None
             ),
         },

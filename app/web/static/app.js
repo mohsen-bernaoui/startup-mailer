@@ -706,6 +706,11 @@ onClick('dash-scan', async () => {
   toast('Scanning the inbox…', 'warn', 3000);
   const result = await api('/inbox/scan', { method: 'POST' });
   toast(result.summary, 'ok', 9000);
+  // What it actually did, not only what it found. "0 new replies" reads the
+  // same whether it read four hundred messages or could not reach the mailbox,
+  // and a reply discarded as automatic used to vanish into a counter.
+  (result.detail || []).forEach((line, i) =>
+    setTimeout(() => toast(line, 'warn', 14000), 300 * (i + 1)));
   await loadDashboard();
 }, { busy: 'Scanning…' });
 
