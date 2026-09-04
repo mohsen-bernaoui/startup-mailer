@@ -294,6 +294,10 @@ def campaign_progress(session: Session, campaign_id: int) -> dict[str, int]:
     return {
         "total": sum(counts.values()),
         "pending": counts.get(QueueState.PENDING.value, 0),
+        # Claimed and handed to SMTP, outcome not yet known.  Without this key
+        # `total` sums every row while the four buckets miss one, so a campaign
+        # mid-delivery reported "5 sent, 559 pending" out of 565.
+        "sending": counts.get(QueueState.SENDING.value, 0),
         "sent": counts.get(QueueState.SENT.value, 0),
         "failed": counts.get(QueueState.FAILED.value, 0),
         "skipped": counts.get(QueueState.SKIPPED.value, 0),

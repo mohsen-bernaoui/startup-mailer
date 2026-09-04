@@ -67,6 +67,15 @@ class SelectionMode(StrEnum):
 
 class QueueState(StrEnum):
     PENDING = "pending"
+    #: Handed to SMTP, outcome not yet known.
+    #:
+    #: The claim is committed *before* the send, so a process killed mid-delivery
+    #: leaves an entry that is visibly in an unknown state rather than one that
+    #: still looks pending - which is what made the same person get mailed twice
+    #: on the next restart.  A distinct state rather than reusing ``sent``,
+    #: because "we handed this to Gmail and never heard back" and "this was
+    #: delivered" are different facts and the difference is the whole point.
+    SENDING = "sending"
     SENT = "sent"
     FAILED = "failed"
     SKIPPED = "skipped"

@@ -565,10 +565,29 @@ class Worker:
             )
             return "dry-run"
 
+        # Claim the entry in its own committed transaction *before* handing the
+        # message to Gmail - the same protection `_send_due_followup` has always
+        # had, and which this path never got.
+        #
+        # Everything here used to commit only when `_tick`'s session_scope
+        # exited, so a process killed between delivery and bookkeeping rolled
+        # the whole transaction back: the message sat in their inbox, the entry
+        # stayed `pending`, no Send row existed, and the next tick mailed them
+        # again. The unique index could not help - it guards the send *record*,
+        # and there was no record to conflict with.
+        #
+        # The window is real, not theoretical: SMTP_TIMEOUT is 60s, the worker's
+        # shutdown waits 25, and Docker kills at 30.
+        self._settle(session, entry, QueueState.SENDING, "delivery in progress")
+        session.commit()
+
         try:
             result = self.sender.send(message)
         except SmtpAuthError as exc:
             self._consecutive_failures += 1
+            # Not this entry's fault: release the claim so it is retried once
+            # the password is fixed, rather than stranding it.
+            self._settle(session, entry, QueueState.PENDING, "released: SMTP auth failed")
             service.pause(session, campaign, str(exc))
             record_event(
                 session,
@@ -608,7 +627,10 @@ class Worker:
                 )
                 self._settle(session, entry, QueueState.FAILED, f"gave up: {exc}"[:200])
             else:
-                entry.note = f"attempt {entry.attempts}: {exc}"[:200]
+                # Release the claim so the retry can pick it up again.
+                self._settle(
+                    session, entry, QueueState.PENDING, f"attempt {entry.attempts}: {exc}"[:200]
+                )
             self._publish(
                 {"type": "retry", "email": recipient.email, "attempt": entry.attempts,
                  "campaign_id": campaign.id}

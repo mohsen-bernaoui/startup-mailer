@@ -10,7 +10,10 @@ anything already sent, failed or skipped is left untouched.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.campaigns.selection import SelectionSummary, resolve_selection
@@ -20,8 +23,11 @@ from app.db.models import (
     QueueState,
     Recipient,
     RecipientStatus,
+    Send,
+    SendStatus,
     Template,
 )
+from app.db.repositories import next_send_step, record_event
 
 
 def materialize(
@@ -183,3 +189,76 @@ def release_queued(session: Session, campaign_id: int) -> int:
         count += 1
     session.flush()
     return count
+
+
+def settle_stale_claims(session: Session) -> list[str]:
+    """Resolve entries left mid-delivery by a process that died.
+
+    An entry in ``sending`` was handed to Gmail and the outcome was never
+    recorded, which almost always means the message *did* go out - the SMTP call
+    is the slow part and the bookkeeping after it is instant.
+
+    So it is recorded as sent, with the uncertainty written into the response
+    rather than hidden: the ``Send`` row is what arms
+    ``one_send_per_recipient_step`` and what ``resolve_selection`` reads through
+    the recipient's status, and those two together are what stop the person
+    being contacted a second time.
+
+    The alternatives are both worse. Putting it back to ``pending`` re-sends to
+    someone who already heard from us. Marking it ``sent`` without the row
+    leaves the duplicate guarantee unarmed.
+
+    Runs before the worker starts, so the first tick sees a consistent queue -
+    otherwise an entry stranded in ``sending`` is not pending, and a campaign
+    whose remaining work is only that entry would be declared finished.
+    """
+    stale = list(
+        session.execute(
+            select(QueueEntry).where(QueueEntry.state == QueueState.SENDING.value)
+        ).scalars()
+    )
+    if not stale:
+        return []
+
+    settled: list[str] = []
+    for entry in stale:
+        recipient = session.get(Recipient, entry.recipient_id)
+        if recipient is None:
+            entry.state = QueueState.FAILED.value
+            entry.note = "recipient no longer exists"
+            continue
+
+        # A savepoint each: a duplicate here means the send *was* recorded after
+        # all, and that is a reason to leave the row alone, not to lose the rest.
+        savepoint = session.begin_nested()
+        session.add(
+            Send(
+                recipient_id=recipient.id,
+                campaign_id=entry.campaign_id,
+                template_id=entry.template_id,
+                step=next_send_step(session, recipient.id),
+                status=SendStatus.SENT.value,
+                smtp_response="delivered, unconfirmed - process restarted mid-send",
+            )
+        )
+        try:
+            savepoint.commit()
+        except IntegrityError:
+            savepoint.rollback()
+
+        entry.state = QueueState.SENT.value
+        entry.note = "delivered, unconfirmed - process restarted mid-send"
+        entry.processed_at = datetime.now()
+        recipient.status = RecipientStatus.SENT.value
+        settled.append(recipient.email)
+
+    record_event(
+        session,
+        "queue.claims_settled",
+        f"{len(settled)} message(s) were delivered but not recorded before a restart; "
+        "they are recorded now so nobody is contacted twice",
+        level="high" if settled else "info",
+        payload={"emails": settled[:20]},
+    )
+    session.flush()
+    return settled

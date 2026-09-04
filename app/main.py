@@ -27,6 +27,7 @@ from app import __version__, blocklist
 from app import logging as applog
 from app.api import api_router, versioned_router
 from app.api.deps import runtime
+from app.campaigns.materialize import settle_stale_claims
 from app.db.engine import create_all, session_scope
 from app.maintenance import Maintenance
 from app.notify import NotificationDispatcher, Severity, build_notifier
@@ -78,12 +79,19 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         create_all()
 
     with session_scope() as session:
+        # Before the worker starts, so its first tick sees a consistent queue.
+        # An entry left `sending` by a killed process is not pending, so a
+        # campaign whose only remaining work is that entry would otherwise be
+        # declared finished with a delivery unresolved.
+        stranded = settle_stale_claims(session)
         seeded = seed_defaults(session)
         # Anything hand-written into suppression.txt becomes a real blacklist
         # entry, so file editing keeps working and the table stays the single
         # place the UI and the worker both look.
         imported = blocklist.import_file(session, settings.suppression_file)
         blocklist.apply_all(session)
+    if stranded:
+        log.warning("queue.claims_settled", count=len(stranded), emails=stranded[:10])
     if seeded:
         log.info("templates.seeded", count=seeded)
     if imported:
