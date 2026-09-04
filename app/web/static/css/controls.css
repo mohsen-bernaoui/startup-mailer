@@ -80,12 +80,15 @@ button {
 /* Gated: a touch device fires :hover on tap, so an ungated hover state sticks
    to whatever was last pressed. */
 @media (hover: hover) and (pointer: fine) {
-  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--line-strong); }
+  button:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--surface-3); border-color: var(--line-strong); }
 }
 /* Physical push. The press is instant and the release eases back, which is what
    makes it read as a button rather than a delayed effect. */
-button:active:not(:disabled) { transform: scale(0.98); transition-duration: 0ms; }
-button:disabled { opacity: 0.4; cursor: not-allowed; }
+button:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.98); transition-duration: 0ms; }
+/* `aria-disabled` reads the same as `disabled` and stays focusable, so the
+   reason it is unavailable can still be reached. */
+button:disabled,
+button[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
 
 button.primary {
   background: var(--accent-solid);
@@ -97,12 +100,12 @@ button.primary {
      that already carries white text walks it back toward failing contrast, so
      the usual `brightness(1.1)` makes the label harder to read exactly when the
      user is about to click it. */
-  button.primary:hover:not(:disabled) {
+  button.primary:hover:not(:disabled):not([aria-disabled="true"]) {
     background: var(--accent-solid);
     border-color: var(--accent-solid);
     filter: brightness(0.9);
   }
-  button.danger:hover:not(:disabled) {
+  button.danger:hover:not(:disabled):not([aria-disabled="true"]) {
     background: var(--bad-solid);
     border-color: var(--bad-solid);
     color: #fff;

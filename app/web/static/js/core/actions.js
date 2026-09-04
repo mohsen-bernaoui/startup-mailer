@@ -62,6 +62,17 @@ export function onClick(id, fn, { busy = '' } = {}) {
   if (!node) return;
   // Navigation and other pure-local handlers pass no busy label and are not
   // worth locking - there is no request to be in flight.
-  node.onclick = busy ? guard(submitting(node, fn, busy)) : guard(fn);
+  const run = busy ? guard(submitting(node, fn, busy)) : guard(fn);
+  node.onclick = (event) => {
+    // `aria-disabled` rather than `disabled`, so the control keeps its place in
+    // the tab order and can answer for itself. Every gated button in the product
+    // funnels through here, so the refusal is written once.
+    if (node.getAttribute('aria-disabled') === 'true') {
+      event.preventDefault();
+      if (node.dataset.why) toast(node.dataset.why, 'warn', 7000);
+      return undefined;
+    }
+    return run(event);
+  };
 }
 

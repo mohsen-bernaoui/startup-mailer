@@ -536,9 +536,18 @@ class TestLifecycleControlsAreGatedPerAction:
 
     def test_a_disabled_control_says_why(self) -> None:
         """Silently grey is the failure this replaces - there was no way to tell
-        a button that does not apply from one that is broken."""
+        a button that does not apply from one that is broken.
+
+        This used to assert `node.title` directly. The reason now travels
+        through `setGate`, which keeps the control focusable so the explanation
+        survives keyboard and touch as well - the guarantee is the same one,
+        reachable by more people, so the assertion moved off the mechanism.
+        """
         gates = JS.split("function lifecycleControls(", 1)[1].split("\n}", 1)[0]
-        assert "why" in gates and "node.title" in gates
+        assert "why" in gates and "setGate(" in gates
+        # and setGate is what actually carries the sentence to the user
+        setter = JS.split("export function setGate", 1)[1].split("\n}", 1)[0]
+        assert "aria-disabled" in setter and "dataset.why" in setter
 
     def test_pausing_to_edit_is_a_button_not_documentation(self) -> None:
         assert 'id="c-pause-edit"' in HTML
@@ -756,3 +765,56 @@ class TestTheWeekendSuggestionIsActionable:
     def test_it_is_not_styled_as_a_warning(self) -> None:
         assert ".suggestion {" in CSS
         assert "className: 'suggestion'" in JS
+
+
+class TestTheAccessibilityFixesHold:
+    """Five failures a template-only scan could not see.
+
+    The earlier audit read `index.html` and the partials and pronounced the UI
+    clean. Every one of these lives in DOM that JavaScript builds, which that
+    scan never looked at - so they are pinned here rather than trusted.
+    """
+
+    def test_row_checkboxes_are_named(self) -> None:
+        """The recipients table's checkbox column header is empty, so without a
+        per-row name the control announces as an unlabelled checkbox and there
+        is no way to tell which address is being picked."""
+        assert "'aria-label': `Select ${r.email}`" in JS
+
+    def test_the_step_strip_does_not_rely_on_colour(self) -> None:
+        """Done and not-done were green versus grey and nothing else, which
+        WCAG 1.4.1 forbids and a red-green deficiency reads as one colour."""
+        assert "step-mark" in JS and ".steps .step-mark" in CSS
+        # and the state reaches a screen reader, which a bare glyph does not
+        assert "'sr-only' }, done ?" in JS
+
+    def test_the_worker_state_keeps_its_label_on_a_small_screen(self) -> None:
+        """`.livedot span { display: none }` left a 6px coloured dot carrying
+        the only indication of whether mail is going out, with `title` as the
+        fallback - and `title` never appears on a touch device."""
+        assert ".livedot span { display: none; }" not in CSS
+
+    def test_every_table_is_named(self) -> None:
+        """A table with no caption or label is announced only by its cell
+        contents, so its purpose has to be inferred from the data inside it."""
+        static_tables = HTML.count("<table")
+        named_static = HTML.count("<table aria-label=")
+        assert named_static == static_tables, f"{static_tables - named_static} unnamed in markup"
+        built = JS.count("el('table'")
+        named = JS.count("el('table', { 'aria-label'")
+        assert named == built, f"{built - named} unnamed tables built in JS"
+
+    def test_unavailable_controls_can_still_say_why(self) -> None:
+        """`disabled` takes an element out of the tab order, so a `title` on one
+        is unreachable by keyboard and never shown on touch. Every explanation
+        of why a control is unavailable was written that way."""
+        assert "export function setGate" in JS
+        # the refusal is written once, where every button already passes
+        assert "aria-disabled') === 'true'" in JS
+        assert 'button[aria-disabled="true"]' in CSS
+
+    def test_the_screen_reader_utility_is_not_display_none(self) -> None:
+        """`display: none` removes the text from the accessibility tree too,
+        which defeats the point of having it."""
+        block = CSS.split(".sr-only {")[1].split("}")[0]
+        assert "clip-path" in block and "display: none" not in block

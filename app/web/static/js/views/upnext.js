@@ -50,7 +50,7 @@ export async function loadUpNext() {
     return;
   }
 
-  $('upnext-list').replaceChildren(el('table', {},
+  $('upnext-list').replaceChildren(el('table', { 'aria-label': 'Messages going out next' },
     el('thead', {}, el('tr', {},
       el('th', { style: 'width:120px' }, 'Expected'),
       el('th', {}, 'Address'),

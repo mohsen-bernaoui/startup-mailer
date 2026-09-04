@@ -46,7 +46,7 @@ async function loadSourceTable() {
     el('td', { className: 'note' }, '-'),
     el('td', { className: 'bad note' }, u.error)));
 
-  node.replaceChildren(el('table', {},
+  node.replaceChildren(el('table', { 'aria-label': 'Source files and extraction status' },
     el('thead', {}, el('tr', {},
       el('th', {}, 'File'), el('th', {}, 'Kind'), el('th', {}, 'Available'),
       el('th', {}, 'Suspect'), el('th', {}, 'Last read'), el('th', {}, 'Note'))),

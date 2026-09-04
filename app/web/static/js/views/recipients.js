@@ -63,7 +63,14 @@ export async function loadRecipients() {
   }
 
   $('rec-body').replaceChildren(...data.recipients.map((r) => {
-    const box = el('input', { type: 'checkbox', checked: state.picks.has(r.email) });
+    // Named per row: the column header is empty, so without this the control
+    // announces as an unlabelled checkbox and a screen reader user cannot tell
+    // which address they are picking.
+    const box = el('input', {
+      type: 'checkbox',
+      checked: state.picks.has(r.email),
+      'aria-label': `Select ${r.email}`,
+    });
     box.disabled = !r.selectable;
     box.onchange = () => {
       box.checked ? state.picks.add(r.email) : state.picks.delete(r.email);

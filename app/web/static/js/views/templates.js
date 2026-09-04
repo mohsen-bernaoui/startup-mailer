@@ -99,7 +99,7 @@ function showApproval(template) {
 /** Every template with its state — the campaign gate reads this same set, so
     the blocked list on the Review step can never be a surprise. */
 function showTemplateStatus() {
-  $('t-status').replaceChildren(el('table', {},
+  $('t-status').replaceChildren(el('table', { 'aria-label': 'Message approval status' },
     el('thead', {}, el('tr', {},
       ...['Template', 'Kind', 'Variant', 'Active', 'State', 'Last tested'].map((h) =>
         el('th', {}, h)))),

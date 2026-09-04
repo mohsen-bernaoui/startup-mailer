@@ -57,7 +57,7 @@ export async function loadStats() {
   // Which pitch actually works. Without this the variant column was decoration.
   $('st-templates').replaceChildren(
     (data.by_template || []).length
-      ? el('table', {},
+      ? el('table', { 'aria-label': 'Sends per day' },
           el('thead', {}, el('tr', {},
             el('th', {}, 'Template'), el('th', {}, 'Variant'),
             el('th', {}, 'Sent'), el('th', {}, 'Replies'), el('th', {}, 'Reply rate'))),
@@ -75,7 +75,7 @@ export async function loadStats() {
   $('st-days').replaceChildren(...data.by_day.map((d) => el('div', { className: 'mono' },
     `${d.day}  ${'█'.repeat(Math.round((d.count / max) * 40))} ${d.count}`)));
 
-  $('st-sources').replaceChildren(el('table', {},
+  $('st-sources').replaceChildren(el('table', { 'aria-label': 'Results by source file' },
     el('thead', {}, el('tr', {},
       el('th', {}, 'Source'), el('th', {}, 'Sent'),
       el('th', {}, 'Replies'), el('th', {}, 'Rate'))),

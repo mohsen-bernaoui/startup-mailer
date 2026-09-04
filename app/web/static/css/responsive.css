@@ -41,7 +41,10 @@
 
 @media (max-width: 520px) {
   .crumb-sub { display: none; }
-  .livedot span { display: none; }
+  /* The label stays. Hiding it left a 6px coloured dot carrying the worker
+     state on its own, and `title` never appears on a touch device - so the
+     one indicator that says whether mail is going out became colour-only
+     exactly where hovering is impossible. */
   .kbd { display: none; }
 }
 

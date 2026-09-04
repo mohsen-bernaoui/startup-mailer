@@ -13,7 +13,7 @@ export async function loadCampaignSources() {
       'No files have been read yet. Run an extraction from Settings.'));
     return;
   }
-  node.replaceChildren(el('table', {},
+  node.replaceChildren(el('table', { 'aria-label': 'Source files' },
     el('thead', {}, el('tr', {},
       ...['File', 'Will send', 'Suspect', 'Blocked', 'Contacted', ''].map((h) => el('th', {}, h)))),
     el('tbody', {}, ...data.sources.map((s) => el('tr', { className: s.selected ? 'picked' : '' },
@@ -91,7 +91,7 @@ async function reviewSuspects(filename) {
         onclick: guard(() => boxes.forEach((b) => { b.checked = true; })) }, 'Tick all'),
       el('button', { className: 'small ghost',
         onclick: guard(() => boxes.forEach((b) => { b.checked = false; })) }, 'Untick all')),
-    el('div', { className: 'scroll wide-scroll mt-2' }, el('table', {},
+    el('div', { className: 'scroll wide-scroll mt-2' }, el('table', { 'aria-label': 'Addresses in this file' },
       el('thead', {}, el('tr', {},
         ...['', 'Address', 'What was in the file', 'Why doubtful', ''].map((h) => el('th', {}, h)))),
       el('tbody', {}, ...data.suspects.map((s) => {

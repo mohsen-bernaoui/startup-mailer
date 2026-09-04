@@ -41,3 +41,28 @@ export const icon = (name, size = 15) => {
   return svg;
 };
 
+
+/* Disable a control without hiding the reason.
+
+   `disabled` removes an element from the tab order, so a `title` on a disabled
+   button is unreachable by keyboard and never appears on touch - which is how
+   the best-written explanations in this product became the least readable ones.
+   `aria-disabled` keeps the control focusable and announced as unavailable; the
+   click guard in `core/actions.js` refuses the action and says why instead. */
+export function setGate(node, allowed, why = '') {
+  if (!node) return;
+  node.disabled = false;
+  if (allowed) {
+    node.removeAttribute('aria-disabled');
+    node.removeAttribute('title');
+    delete node.dataset.why;
+  } else {
+    node.setAttribute('aria-disabled', 'true');
+    node.title = why;
+    node.dataset.why = why;
+  }
+}
+
+/* Text for screen readers only. Used where colour or position carries a meaning
+   that has to survive without either. */
+export const srOnly = (text) => el('span', { className: 'sr-only' }, text);

@@ -1,6 +1,6 @@
 import { guard, onClick, submitting } from '../../core/actions.js';
 import { api } from '../../core/api.js';
-import { $, el, toast } from '../../core/dom.js';
+import { $, el, setGate, toast } from '../../core/dom.js';
 import { stat } from '../../core/format.js';
 import { clearFieldError, fieldError } from '../../core/forms.js';
 import { show } from '../../core/router.js';
@@ -148,13 +148,15 @@ export async function loadCampaignDetail() {
   const editable = c.editable;
   const why = editable ? '' : `A ${c.state} campaign cannot be edited`;
   for (const id of ['c-ab-live', 'c-template', 'c-rename']) {
-    $(id).disabled = !editable;
-    $(id).title = why;
+    setGate($(id), editable, why);
   }
-  $('c-delete').disabled = c.state !== 'draft' || c.progress.sent > 0;
-  $('c-delete').title = c.state !== 'draft'
-    ? 'Only a draft can be deleted. Stop it instead - a campaign that has run is part of the record.'
-    : (c.progress.sent > 0 ? 'This campaign has sent; deleting it would break the send log.' : '');
+  setGate(
+    $('c-delete'),
+    c.state === 'draft' && c.progress.sent === 0,
+    c.state !== 'draft'
+      ? 'Only a draft can be deleted. Stop it instead - a campaign that has run is part of the record.'
+      : 'This campaign has sent; deleting it would break the send log.',
+  );
   renderRotation('c-ab-live-panel', c.ab_test);
   renderStatus(c);
   renderReport(c);
@@ -170,7 +172,14 @@ export async function loadCampaignDetail() {
   }
 }
 
-export const step = (label, done) => el('span', { className: done ? 'done' : '' }, label);
+/* Done and not-done differed by green versus grey alone, which WCAG 1.4.1
+   forbids and which anyone with a red-green deficiency reads as one colour. The
+   mark carries the state for the eye; the `sr-only` half carries it for a
+   screen reader, since a tick glyph alone announces as punctuation. */
+export const step = (label, done) => el('span', { className: done ? 'done' : '' },
+  el('span', { className: 'step-mark', 'aria-hidden': 'true' }, done ? '✓ ' : '· '),
+  label,
+  el('span', { className: 'sr-only' }, done ? ' - done' : ' - not yet'));
 
 const STATE_WORD = {
   draft: 'Draft', queued: 'Waiting to start', running: 'Sending',
@@ -268,7 +277,7 @@ async function renderReport(c) {
           + `${r.followups.sent} sent, ${r.followups.cancelled} cancelled.`)
       : '',
     rows.length > 1
-      ? el('div', { className: 'wide-scroll mt-3' }, el('table', {},
+      ? el('div', { className: 'wide-scroll mt-3' }, el('table', { 'aria-label': 'Send list' },
           el('thead', {}, el('tr', {},
             ...['Message', 'Variant', 'Sent', 'Replies', 'Rate'].map((h) => el('th', {}, h)))),
           el('tbody', {}, ...rows.map((v) => el('tr', {},
@@ -376,8 +385,9 @@ function gateSteps(c) {
    `done` *was* in it, so all three were live on a finished campaign, where all
    three either 409 or do nothing.
 
-   Each control now answers for itself, and a disabled one says why on hover
-   rather than being silently grey. */
+   Each control now answers for itself, and an unavailable one says why when you
+   press it rather than being silently grey - `aria-disabled` rather than
+   `disabled`, so the answer is reachable by keyboard and on touch. */
 function lifecycleControls(c) {
   const gates = {
     'c-pause': {
@@ -399,8 +409,7 @@ function lifecycleControls(c) {
   for (const [id, gate] of Object.entries(gates)) {
     const node = $(id);
     if (!node) continue;
-    node.disabled = !gate.on;
-    node.title = gate.on ? '' : gate.why;
+    setGate(node, gate.on, gate.why);
   }
 
   $('c-lifecycle-hint').textContent = {

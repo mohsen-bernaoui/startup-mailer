@@ -123,3 +123,8 @@ pre {
   margin: 0;
 }
 
+
+/* The tick is the state, not the colour. Kept at the same width whether it is a
+   tick or a dot so the labels stay aligned down the strip. */
+.steps .step-mark { display: inline-block; width: 0.9em; font-weight: 600; }
+.steps span.done .step-mark { color: var(--ok); }

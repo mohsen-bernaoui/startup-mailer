@@ -23,7 +23,7 @@ export function renderRotation(slot, on) {
     el('p', { className: 'note' },
       `Rotating through ${initial.length} initial message`
       + `${initial.length === 1 ? '' : 's'}, one after another down the send list.`),
-    el('div', { className: 'wide-scroll mt-2' }, el('table', {},
+    el('div', { className: 'wide-scroll mt-2' }, el('table', { 'aria-label': 'Messages in rotation' },
       el('thead', {}, el('tr', {},
         ...['Message', 'Variant', 'Approval', 'Sent', 'Replies', 'Rate'].map((h) =>
           el('th', {}, h)))),
@@ -145,7 +145,7 @@ onClick('q-show', async () => {
   const result = await api(`/campaigns/${state.campaignId}/queue`);
   const box = $('q-out');
   box.style.display = 'block';
-  box.replaceChildren(el('table', {},
+  box.replaceChildren(el('table', { 'aria-label': 'Reply rate by message' },
     el('thead', {}, el('tr', {},
       el('th', {}, '#'), el('th', {}, 'Email'), el('th', {}, 'Quality'), el('th', {}, 'State'))),
     el('tbody', {}, ...result.queue.map((q) => el('tr', {},
