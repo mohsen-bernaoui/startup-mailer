@@ -11,6 +11,11 @@
   --surface-3: #1f242e;
   --line: #262c37;
   --line-strong: #333b48;
+  /* A control's edge, not a divider. WCAG 1.4.11 wants 3:1 for the boundary
+     that identifies a component, and --line is a hairline built for the
+     opposite job - it sits at 1.22:1 on a field, which is invisible. Dividers
+     keep --line; inputs, selects, textareas and buttons use this. */
+  --line-control: #626c80;      /* 3.23:1 on a field, 3.46:1 on a panel */
 
   --text: #e7eaef;              /* 15.2:1 on --surface */
   --text-2: #a8b1c0;            /*  8.5:1 */
@@ -89,6 +94,7 @@
     --surface-3: #eef0f4;
     --line: #dfe3ea;
     --line-strong: #c6ccd8;
+    --line-control: #848e9e;    /* 3.12:1 on a field, 3.31:1 on a panel */
 
     --text: #12151b;
     --text-2: #525b6b;
@@ -115,13 +121,26 @@
 /* Motion is a reporting device here, so under reduced-motion it collapses to
    instant rather than being softened. Nothing in this UI depends on animation
    to be understood. */
+/* Reduced motion means less movement, not less feedback.
+
+   This used to be the usual blanket `* { transition-duration: 0.01ms !important }`,
+   which is a sledgehammer: it also killed the colour and opacity transitions that
+   are not motion at all and that carry real information here - a row settling to
+   show a send completed, a chart bar answering a hover, a nav item confirming the
+   press. Someone who asks for reduced motion is asking not to be moved, not to be
+   told less.
+
+   Every keyframe animation in this stylesheet is already opt-in behind
+   `no-preference`, so nothing needs to be switched off here; what remains is to
+   drop movement from the transitions and keep the rest. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* Position and scale go. Colour and opacity stay. */
+    transition-property: color, background-color, background, border-color, opacity, fill;
     scroll-behavior: auto !important;
   }
+  /* The press no longer moves; the colour change still answers. */
+  button:active:not(:disabled) { transform: none; }
 }
 
 * { box-sizing: border-box; }
