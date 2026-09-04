@@ -2181,6 +2181,15 @@ onClick('s-apply', async () => {
          `${plan.days_needed} sending day(s) · needs ${plan.minutes_needed} min/day ` +
          `inside a ${plan.window_minutes} min window`),
       ...plan.warnings.map((w) => el('p', { className: 'warn' }, `! ${w}`)),
+      // Offers, not complaints, so they are not styled as warnings and they
+      // carry the button that acts on them - the weekday value is computed by
+      // the backend, so accepting cannot disagree with what was promised.
+      ...(plan.suggestions || []).map((s) => el('div', { className: 'suggestion' },
+        el('span', {}, s.text),
+        el('button', {
+          className: 'small',
+          onclick: () => { $('s-days').value = s.weekdays; $('s-apply').click(); },
+        }, 'Add weekends'))),
     );
   } catch (error) {
     $('s-plan').replaceChildren(el('p', { className: 'bad' }, error.message));

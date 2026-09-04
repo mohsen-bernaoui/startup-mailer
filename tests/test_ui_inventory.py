@@ -741,3 +741,22 @@ class TestStatsCanActOnTheCampaign:
         body = JS.split("async function showStatsCampaign(", 1)[1].split("\n}\n", 1)[0]
         assert "'st-resume': campaign.state === 'paused'" in body
         assert "['running', 'queued'].includes(campaign.state)" in body
+
+
+class TestTheWeekendSuggestionIsActionable:
+    """The schedule step offers the weekend rather than complaining about it,
+    and the offer carries the button that accepts it."""
+
+    def test_the_plan_renders_suggestions_beside_the_warnings(self) -> None:
+        assert "plan.suggestions" in JS
+
+    def test_accepting_writes_the_weekdays_the_backend_computed(self) -> None:
+        """The value comes from the payload, never re-derived in the browser -
+        that is what keeps the applied schedule identical to the one whose
+        finish date the suggestion just promised."""
+        assert "s.weekdays" in JS
+        assert "$('s-days').value = s.weekdays" in JS
+
+    def test_it_is_not_styled_as_a_warning(self) -> None:
+        assert ".suggestion {" in CSS
+        assert "className: 'suggestion'" in JS

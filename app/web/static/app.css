@@ -647,6 +647,22 @@ td.mono, .mono { font-family: var(--mono); font-size: var(--t-small); }
 
 .note { color: var(--text-3); font-size: var(--t-small); }
 .warn { color: var(--warn); }
+
+/* An offer, not a complaint. Deliberately not amber: it sits directly under
+   the warnings, and borrowing their colour is what made the advice it replaced
+   read as a telling-off for a choice already made. */
+.suggestion {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  margin-top: var(--s2);
+  padding: var(--s2) var(--s3);
+  background: var(--accent-weak);
+  border-radius: var(--r-control);
+  font-size: var(--t-small);
+}
+.suggestion span { flex: 1 1 16rem; }
 .bad { color: var(--bad); }
 .ok { color: var(--ok); }
 

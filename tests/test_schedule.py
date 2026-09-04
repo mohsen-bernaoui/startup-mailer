@@ -219,3 +219,85 @@ class TestWarmupProgressIsCarried:
         assert warm.per_day[0]["count"] == 50
         assert warm.days_needed < cold.days_needed
         assert not any("Warm-up is on" in w for w in warm.warnings)
+
+
+class TestWeekends:
+    """Saturday and Sunday were never blocked by code - only by the two stored
+    weekday lists - so these pin the behaviour that made that easy to miss."""
+
+    TZ: ClassVar = ZoneInfo("Africa/Tunis")
+    # A Thursday, so the very next day tests Friday->Saturday rather than a
+    # weekend the projection would have to cross anyway.
+    NOW: ClassVar = datetime(2026, 9, 3, 7, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+
+    def test_a_seven_day_week_is_accepted_and_sends_on_the_weekend(self) -> None:
+        plan = plan_schedule(
+            request(weekdays="mon,tue,wed,thu,fri,sat,sun"), 400, CAP,
+            now=self.NOW, warmup_enabled=False,
+        )
+        assert {"sat", "sun"} <= {day["weekday"] for day in plan.per_day}
+
+    def test_a_weekday_only_week_never_sends_on_the_weekend(self) -> None:
+        plan = plan_schedule(request(), 400, CAP, now=self.NOW, warmup_enabled=False)
+        assert not {"sat", "sun"} & {day["weekday"] for day in plan.per_day}
+
+
+class TestWeekendSuggestion:
+    NOW: ClassVar = datetime(2026, 9, 3, 7, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+
+    def _plan(self, total: int, **overrides: object):  # type: ignore[no-untyped-def]
+        return plan_schedule(
+            request(**overrides), total, CAP, now=self.NOW, warmup_enabled=False
+        )
+
+    def test_it_offers_the_weekend_when_the_weekend_is_off(self) -> None:
+        plan = self._plan(400)
+        assert len(plan.suggestions) == 1
+        assert plan.suggestions[0]["weekdays"] == "mon,tue,wed,thu,fri,sat,sun"
+
+    def test_the_saving_it_promises_is_the_saving_you_get(self) -> None:
+        """The saving is measured by planning it both ways, so accepting the
+        offer must land on exactly the finish date the sentence quoted."""
+        plan = self._plan(400)
+        suggestion = plan.suggestions[0]
+        accepted = self._plan(400, weekdays=suggestion["weekdays"])
+        saved = (plan.last_send.date() - accepted.last_send.date()).days
+        assert saved >= 1
+        assert f"{saved} day" in suggestion["text"]
+        assert f"{accepted.last_send:%a %d %b}" in suggestion["text"]
+
+    def test_the_saving_is_calendar_days_not_sending_days(self) -> None:
+        """Adding the weekend does not reduce how many sending days the same
+        total at the same quota needs - it spreads them over less calendar. A
+        first cut compared `days_needed` and so was always silent."""
+        plan = self._plan(400)
+        accepted = self._plan(400, weekdays="mon,tue,wed,thu,fri,sat,sun")
+        assert accepted.days_needed == plan.days_needed
+        assert accepted.last_send.date() < plan.last_send.date()
+
+    def test_it_is_silent_once_the_weekend_is_on(self) -> None:
+        assert self._plan(400, weekdays="mon,tue,wed,thu,fri,sat,sun").suggestions == []
+
+    def test_it_is_silent_when_it_would_save_nothing(self) -> None:
+        """A campaign that finishes in one day either way. An offer that changes
+        nothing is the same noise as the warning this replaced."""
+        assert self._plan(10).suggestions == []
+
+    def test_it_names_only_the_day_that_is_actually_missing(self) -> None:
+        text = self._plan(400, weekdays="mon,tue,wed,thu,fri,sun").suggestions[0]["text"]
+        assert "Add Saturday —" in text
+
+    def test_the_weekend_is_no_longer_warned_about(self) -> None:
+        """It used to warn whenever weekends were selected, which could only
+        fire after the choice and - once weekends became the default - could
+        never be cleared."""
+        plan = self._plan(400, weekdays="mon,tue,wed,thu,fri,sat,sun")
+        assert not any("eekend" in w for w in plan.warnings)
+
+    def test_the_alternative_plan_does_not_recurse(self) -> None:
+        """The offer is computed by planning the campaign the other way; if that
+        plan looked for an offer of its own this would not terminate."""
+        plan = plan_schedule(
+            request(), 5000, CAP, now=self.NOW, warmup_enabled=False, _with_suggestions=False
+        )
+        assert plan.suggestions == []

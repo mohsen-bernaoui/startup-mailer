@@ -10,7 +10,7 @@ route handler so the CLI cannot bypass what the web UI enforces.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from sqlalchemy import func, select
@@ -55,6 +55,9 @@ class SchedulePreview:
     window_minutes: int
     warnings: list[str]
     per_day: list[dict[str, object]]
+    #: Offers the schedule form can act on. Defaulted so the many places that
+    #: build a preview positionally keep working unchanged.
+    suggestions: list[dict[str, str]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -65,6 +68,7 @@ class SchedulePreview:
             "minutes_needed": self.minutes_needed,
             "window_minutes": self.window_minutes,
             "warnings": self.warnings,
+            "suggestions": self.suggestions,
             "per_day": self.per_day,
         }
 
@@ -373,6 +377,7 @@ def set_schedule(
         minutes_needed=plan.minutes_needed,
         window_minutes=plan.window_minutes,
         warnings=plan.warnings,
+        suggestions=plan.suggestions,
         per_day=plan.per_day[:30],
     )
 
@@ -515,6 +520,11 @@ def _gate_problems(
                 settings.daily_cap,
                 warmup_enabled=settings.warmup_enabled,
                 days_already_sending=sending_days_before(session, date.today()),
+                # This gate reads warnings only. Suggestions belong to the
+                # schedule form, where there is a field to act on them, and
+                # computing one here would plan the campaign a second time on
+                # every readiness check to throw the answer away.
+                _with_suggestions=False,
             )
             warnings.extend(plan.warnings)
         except ScheduleError as exc:

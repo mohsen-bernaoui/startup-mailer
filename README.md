@@ -338,6 +338,20 @@ messages, batch size and pause, and the per-company cap. The plan comes back in
 plain language: *"412 recipients · 50/day · Mon–Fri 09:00–17:00 · finishes around
 Thu 25 Sep"*.
 
+`DEFAULT_WEEKDAYS` in `.env` seeds this field and also governs when follow-ups
+go out; it ships as all seven days, weekends included. If a campaign's schedule
+leaves Saturday or Sunday off, the plan offers them with the finish date you
+would gain — measured by planning the campaign both ways, not estimated — and a
+button that applies it. Adding the weekend does not change how many *sending
+days* the campaign needs; it spreads them over less calendar. It does mean the
+warm-up ladder (10 → 20 → 40 → 80 → `DAILY_CAP`) advances on seven days a week
+rather than five, so full volume arrives in roughly five calendar days instead
+of seven. Response rates on weekend sends to company addresses tend to be lower,
+which is why it is an offer rather than the only option.
+
+The send window is one pair of times for every selected day: there is no
+separate weekend window.
+
 **4 · Review and approve** — see the numbered send list, run the readiness
 check, then approve. Over 100 recipients you must type the count to confirm.
 
