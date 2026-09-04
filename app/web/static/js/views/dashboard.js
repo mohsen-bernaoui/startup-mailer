@@ -1,0 +1,180 @@
+import { guard, onClick } from '../core/actions.js';
+import { api } from '../core/api.js';
+import { $, el, showSkeletons, toast } from '../core/dom.js';
+import { ago, bar, countdown, emptyState, line, pct, stat } from '../core/format.js';
+import { connectStream } from '../core/stream.js';
+import { dailyChart, statusChart, variantChart } from '../lib/charts.js';
+import { renderSetup } from './setup.js';
+import { loadUpNext } from './upnext.js';
+
+/* -------------------------------------------------------------- dashboard */
+
+let dashboardPainted = false;
+
+export async function loadDashboard() {
+  // Only on the very first paint. The dashboard refreshes itself every 15
+  // seconds, and replacing live numbers with shimmer on every tick would make a
+  // working screen look permanently unresolved.
+  if (!dashboardPainted) {
+    showSkeletons('dash-replies', 'dash-bounces', 'dash-progress', 'chart-daily');
+  }
+  const data = await api('/dashboard');
+  dashboardPainted = true;
+  const { today, progress, replies, bounces, health, followups } = data;
+
+  // --- outcomes -----------------------------------------------------------
+  $('dash-replies').replaceChildren(
+    el('div', { className: 'big ok' }, replies.total),
+    el('div', { className: 'k' }, `replies · ${pct(replies.rate)} of everything sent`),
+    replies.recent.length
+      ? el('div', { className: 'mini' }, ...replies.recent.map((r) =>
+          el('div', {}, el('span', { className: 'mono' }, r.email),
+             el('span', { className: 'note' }, `  ${ago(r.last_sent)}`))))
+      : el('p', { className: 'note' }, 'None yet. They arrive as the inbox is scanned.'),
+  );
+
+  $('dash-bounces').replaceChildren(
+    el('div', { className: `big ${bounces.rate > 0.05 ? 'bad' : ''}` }, bounces.total),
+    el('div', { className: 'k' }, `bounced · ${pct(bounces.rate)} bounce rate`),
+    el('div', { className: 'mini note' },
+      el('div', {}, `${progress.blocked} blacklisted`),
+      el('div', {}, `${progress.awaiting_triage} awaiting triage`),
+      bounces.rate > 0.05
+        ? el('div', { className: 'bad' }, 'Above 5% - the list needs cleaning.')
+        : ''),
+  );
+
+  $('dash-progress').replaceChildren(
+    el('div', { className: 'big' }, `${progress.contacted} / ${progress.total}`),
+    el('div', { className: 'k' }, `contacted · ${progress.percent}%`),
+    bar(progress.percent),
+    el('div', { className: 'mini note' },
+      el('div', {}, `${progress.remaining} remaining`),
+      progress.days_left_at_current_pace
+        ? el('div', {}, `about ${progress.days_left_at_current_pace} sending days left`)
+        : ''),
+  );
+
+  // --- right now ----------------------------------------------------------
+  $('dash-today').replaceChildren(
+    stat(`${today.sent} / ${today.ceiling}`, 'sent today',
+         today.allowed ? '' : today.reason),
+    stat(countdown(data.next_send_at), 'next send'),
+    stat(data.window.open ? 'open' : 'closed', `window ${data.window.start}-${data.window.end}`,
+         data.window.open ? data.window.weekdays : data.window.reason),
+    stat(today.warmup_day === null ? 'off'
+         : `day ${today.warmup_day + 1}`, 'warm-up',
+         today.warmup_day !== null && today.warmup_day < today.warmup_rungs
+           ? `capped at ${today.ceiling}` : 'full quota'),
+    stat(data.timezone, 'timezone', (data.now || '').replace('T', ' ').slice(11, 16)),
+  );
+
+  // --- campaigns ----------------------------------------------------------
+  const campaign = data.active_campaign;
+  $('dash-campaign').replaceChildren(
+    campaign
+      ? el('div', {},
+          el('div', {},
+            el('strong', {}, `#${campaign.id} ${campaign.name}`),
+            el('span', { className: `tag ${campaign.state}` }, ` ${campaign.state}`),
+            campaign.dry_run ? el('span', { className: 'tag warn' }, ' dry run') : '',
+            campaign.ab_test ? el('span', { className: 'tag' }, ' A/B') : ''),
+          bar(campaign.progress.total
+            ? (campaign.progress.sent / campaign.progress.total) * 100 : 0),
+          el('div', { className: 'note' },
+            `${campaign.progress.sent} sent · ${campaign.progress.pending} pending · ` +
+            `${campaign.progress.failed} failed · ${campaign.progress.skipped} skipped`),
+          campaign.starts
+            ? el('p', { className: 'warn' }, `Scheduled to start ${campaign.starts}.`) : '',
+          campaign.last_error
+            ? el('p', { className: 'bad' }, `Paused: ${campaign.last_error}`) : '',
+          campaign.variants.length > 1
+            ? el('div', { className: 'mini note' }, ...campaign.variants.map((v) =>
+                el('div', {}, `variant ${v.variant}: ${v.sent} sent, ` +
+                              `${v.replied} replies (${pct(v.reply_rate)})`)))
+            : '')
+      : el('span', { className: 'note' }, 'Nothing running.'),
+  );
+
+  $('dash-queued').replaceChildren(
+    data.queued.length
+      ? el('div', { className: 'note' }, 'Next up: ',
+          ...data.queued.map((c) => el('div', {},
+            `#${c.id} ${c.name} — ${c.pending} recipients` +
+            (c.starts ? `, starts ${c.starts}` : '') +
+            (c.state === 'paused' ? `  (paused${c.last_error ? ': ' + c.last_error : ''})` : ''))))
+      : '',
+  );
+
+  // --- charts ---------------------------------------------------------------
+  const charts = data.charts || {};
+  $('chart-daily').replaceChildren(dailyChart(charts.daily));
+  $('chart-statuses').replaceChildren(statusChart(charts.statuses));
+  $('chart-variants').replaceChildren(variantChart(charts.variants));
+
+  // --- follow-ups and health ----------------------------------------------
+  $('dash-followups').replaceChildren(
+    stat(followups.due_today, 'due today'),
+    stat(followups.due_this_week, 'due this week'),
+    stat(followups.scheduled, 'scheduled'),
+    stat(followups.sent, 'sent'),
+    stat(followups.cancelled, 'cancelled', 'replied or bounced'),
+  );
+
+  $('dash-health').replaceChildren(
+    line('Gmail', health.ready ? 'ok' : 'not ready', health.ready),
+    line('Alerts', health.notify_backend || 'none', health.notify_backend !== 'none'),
+    line('IMAP', health.imap_enabled ? (health.last_inbox_scan
+      ? `last reply ${ago(health.last_inbox_scan)}` : 'no replies yet') : 'disabled',
+      health.imap_enabled),
+    line('Worker', health.worker_running ? 'running' : 'stopped', health.worker_running),
+    // Blockers stop a campaign being approved; warnings never do.  Shown
+    // differently so an unconfigured alert channel is not mistaken for the
+    // reason nothing is sending.
+    ...health.problems.map((p) => el('div', { className: 'bad note' }, `x ${p}`)),
+    ...(health.warnings || []).map((w) => el('div', { className: 'warn note' }, `! ${w}`)),
+    health.worker_error ? el('div', { className: 'bad note' }, health.worker_error) : '',
+  );
+
+  $('event-log').replaceChildren(...(data.events.length
+    ? data.events.map((e) =>
+        el('div', { className: e.level === 'critical' ? 'bad' : e.level === 'high' ? 'warn' : '' },
+           `${(e.ts || '').replace('T', ' ').slice(0, 19)}  ${e.message}`))
+    : [emptyState('i-file', 'Nothing has happened yet',
+        'Events appear here as extraction runs and campaigns send.')]));
+
+  // Not awaited: the checklist makes three extra calls and the dashboard above
+  // is already useful without it.
+  guard(renderSetup)(data);
+  guard(loadUpNext)();
+  updateNavCounts(data);
+  connectStream();
+}
+
+/* Counts in the sidebar, so work that needs attention is visible from any
+   screen. Only non-zero counts render - a row of zeroes is noise. */
+function updateNavCounts(data) {
+  const set = (id, value, attention = false) => {
+    const node = $(id);
+    if (!node) return;
+    node.hidden = !value;
+    node.textContent = value > 999 ? `${Math.round(value / 1000)}k` : String(value);
+    node.classList.toggle('attn', attention);
+  };
+  set('nav-triage', data.progress.awaiting_triage, data.progress.awaiting_triage > 0);
+  set('nav-blocklist', data.progress.blocked);
+  set('nav-recipients', data.progress.remaining);
+}
+
+onClick('dash-scan', async () => {
+  toast('Scanning the inbox…', 'warn', 3000);
+  const result = await api('/inbox/scan', { method: 'POST' });
+  toast(result.summary, 'ok', 9000);
+  // What it actually did, not only what it found. "0 new replies" reads the
+  // same whether it read four hundred messages or could not reach the mailbox,
+  // and a reply discarded as automatic used to vanish into a counter.
+  (result.detail || []).forEach((line, i) =>
+    setTimeout(() => toast(line, 'warn', 14000), 300 * (i + 1)));
+  await loadDashboard();
+}, { busy: 'Scanning…' });
+

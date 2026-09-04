@@ -1,0 +1,274 @@
+import { $, el } from '../core/dom.js';
+import { pct } from '../core/format.js';
+
+/* ----------------------------------------------------------------- charts */
+/* Hand-drawn SVG rather than a charting library: the page has no build step
+   and loads nothing from a CDN, and these four shapes are less code than the
+   glue any library would need. Colours come from CSS custom properties so the
+   charts follow the theme instead of hardcoding it. */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svg(tag, attrs = {}, ...kids) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+  kids.flat().filter(Boolean).forEach((k) => node.append(k));
+  return node;
+}
+
+function svgText(x, y, text, cls = 'c-label', anchor = 'middle') {
+  const node = svg('text', { x, y, class: cls, 'text-anchor': anchor });
+  node.textContent = String(text);
+  return node;
+}
+
+function empty(message) {
+  return el('div', { className: 'note' }, message);
+}
+
+/** Stacked daily bars: sent (of which replied, highlighted) plus bounced. */
+export function dailyChart(days) {
+  if (!days || !days.length) return empty('No sends yet.');
+  const W = 720, H = 200, PAD_L = 34, PAD_B = 26, PAD_T = 10;
+  const peak = Math.max(1, ...days.map((d) => d.sent + d.bounced + d.failed));
+  const plotH = H - PAD_B - PAD_T;
+  const slot = (W - PAD_L) / days.length;
+  const barW = Math.max(2, slot * 0.68);
+
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img',
+    'aria-label': `Daily sending over ${days.length} days`,
+  });
+
+  // Gridlines with real values - a bar chart with no scale is a decoration.
+  for (let i = 0; i <= 2; i += 1) {
+    const value = Math.round((peak / 2) * i);
+    const y = PAD_T + plotH - (value / peak) * plotH;
+    node.append(svg('line', { x1: PAD_L, y1: y, x2: W, y2: y, class: 'c-grid' }));
+    node.append(svgText(PAD_L - 6, y + 4, value, 'c-label', 'end'));
+  }
+
+  days.forEach((day, i) => {
+    const x = PAD_L + i * slot + (slot - barW) / 2;
+    let y = PAD_T + plotH;
+    const scale = (n) => (n / peak) * plotH;
+
+    for (const [count, cls] of [
+      [day.sent - day.replied, 'c-sent'],
+      [day.replied, 'c-replied'],
+      [day.bounced + day.failed, 'c-bounced'],
+    ]) {
+      if (count <= 0) continue;
+      const h = scale(count);
+      y -= h;
+      node.append(svg('rect', { x, y, width: barW, height: h, class: cls, rx: 1 },
+        svg('title', {}, titleText(`${day.day}: ${count} ${cls.slice(2)}`))));
+    }
+    // Weekly ticks only; 30 labels on a 720px axis is an unreadable smear.
+    if (i % 7 === 0 || i === days.length - 1) {
+      node.append(svgText(x + barW / 2, H - 8, day.day.slice(5), 'c-label'));
+    }
+  });
+
+  const totals = days.reduce((a, d) => ({
+    sent: a.sent + d.sent, replied: a.replied + d.replied,
+    bounced: a.bounced + d.bounced + d.failed,
+  }), { sent: 0, replied: 0, bounced: 0 });
+
+  return el('div', {},
+    node,
+    el('div', { className: 'legend' },
+      swatch('c-sent', `${totals.sent - totals.replied} awaiting reply`),
+      swatch('c-replied', `${totals.replied} replied`),
+      swatch('c-bounced', `${totals.bounced} bounced or failed`)));
+}
+
+function titleText(text) {
+  return document.createTextNode(text);
+}
+
+function swatch(cls, label) {
+  return el('span', { className: 'legend-item' },
+    el('span', { className: `swatch ${cls}` }), label);
+}
+
+/** One horizontal bar split by status - the whole list in a single picture. */
+export function statusChart(rows) {
+  if (!rows || !rows.length) return empty('Nothing extracted yet.');
+  const total = rows.reduce((sum, r) => sum + r.count, 0);
+  if (!total) return empty('Nothing extracted yet.');
+
+  const W = 720, H = 34;
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart chart-thin', role: 'img',
+    'aria-label': 'Recipients by status',
+  });
+  let x = 0;
+  rows.forEach((row) => {
+    const width = (row.count / total) * W;
+    node.append(svg('rect', {
+      x, y: 0, width, height: H, class: `c-status c-${row.status}`,
+    }, svg('title', {}, titleText(`${row.status}: ${row.count} (${pct(row.share)})`))));
+    x += width;
+  });
+
+  return el('div', {},
+    node,
+    el('div', { className: 'legend' },
+      ...rows.map((r) => swatch(`c-${r.status}`, `${r.status} ${r.count.toLocaleString()}`))));
+}
+
+/** Reply rate per variant, with the sample size beside it.
+    A rate on nine sends is noise, and showing it without the count invites
+    acting on it. */
+export function variantChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet — no variants to compare.');
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...withSends.map((row) => el('div', {},
+    el('div', { className: 'kv' },
+      el('span', {}, `${row.template} (${row.variant})`),
+      el('span', { className: 'note' },
+        `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+    el('div', { className: 'bar' },
+      el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+    row.sent < 30
+      ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
+      : '')));
+}
+
+/* Four charts, each answering a question the screen could not answer before.
+   None is here because it looks good.
+
+   No entrance animation on any of them: Stats renders on every visit to the
+   tab, and a chart that animates itself in several times a day stops being
+   information. The funnel is the one exception and it earns it - its shape is
+   the message, so the bars grow once on first paint and never again. */
+
+/** Where the list leaks: sent -> delivered -> replied.
+    Three numbers that were on the page separately and never in a line, so it
+    was impossible to see which step lost people. */
+export function funnelChart(stats) {
+  const sent = stats.sent_total || 0;
+  if (!sent) return empty('Nothing sent yet — no funnel to draw.');
+  const delivered = Math.max(0, sent - (stats.bounced || 0));
+  const replied = stats.replied || 0;
+
+  const stages = [
+    { label: 'Sent', value: sent, cls: 'c-sent' },
+    { label: 'Delivered', value: delivered, cls: 'c-status c-sent' },
+    { label: 'Replied', value: replied, cls: 'c-replied' },
+  ];
+
+  return el('div', { className: 'funnel' }, ...stages.map((stage, i) => {
+    const share = stage.value / sent;
+    const previous = i === 0 ? stage.value : stages[i - 1].value;
+    const lost = previous - stage.value;
+    return el('div', { className: 'funnel-row' },
+      el('div', { className: 'kv' },
+        el('span', {}, stage.label),
+        el('span', { className: 'note' },
+          `${stage.value.toLocaleString()} · ${pct(share)}`
+          + (i && lost ? `  (−${lost.toLocaleString()})` : ''))),
+      el('div', { className: 'bar funnel-bar' },
+        // scaleX rather than width: see the note in app.css. A hair of scale is
+        // kept at zero so an empty stage is still visibly a bar.
+        el('span', {
+          className: stage.cls,
+          style: `--share:${Math.max(share, 0.006)}`,
+        })));
+  }));
+}
+
+/** Am I on pace? Cumulative contacted against the size of the list.
+    The daily bars answer "what happened each day" and never answered this. */
+export function cumulativeChart(days, total) {
+  if (!days || !days.length) return empty('No sends yet.');
+  const W = 720, H = 180, PAD_L = 44, PAD_B = 24, PAD_T = 10;
+  const plotH = H - PAD_B - PAD_T;
+
+  let running = 0;
+  const points = days.map((d, i) => {
+    running += d.sent;
+    return { x: PAD_L + (i / Math.max(1, days.length - 1)) * (W - PAD_L), y: running, day: d.day };
+  });
+  // Scaled against the list, not against the highest bar: the question is how
+  // much of the list is done, and a curve rescaled to its own maximum always
+  // looks finished.
+  const peak = Math.max(total || 0, running, 1);
+
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img',
+    'aria-label': `Cumulative contacted, ${running} of ${peak}`,
+  });
+  for (let i = 0; i <= 2; i += 1) {
+    const value = Math.round((peak / 2) * i);
+    const y = PAD_T + plotH - (value / peak) * plotH;
+    node.append(svg('line', { x1: PAD_L, y1: y, x2: W, y2: y, class: 'c-grid' }));
+    node.append(svgText(PAD_L - 6, y + 4, value.toLocaleString(), 'c-label', 'end'));
+  }
+
+  const at = (p) => `${p.x},${PAD_T + plotH - (p.y / peak) * plotH}`;
+  node.append(svg('polyline', {
+    points: points.map(at).join(' '), class: 'c-line', fill: 'none',
+  }));
+  node.append(svg('polygon', {
+    points: `${PAD_L},${PAD_T + plotH} ${points.map(at).join(' ')} ${W},${PAD_T + plotH}`,
+    class: 'c-area',
+  }));
+
+  const done = total ? running / total : 0;
+  return el('div', {},
+    node,
+    el('p', { className: 'note' },
+      `${running.toLocaleString()} contacted`
+      + (total ? ` of ${total.toLocaleString()} in the list — ${pct(done)}` : '')));
+}
+
+/** Which of the 36 files is worth re-scraping.
+    The table under it showed sends only: how many you chose to write, not how
+    many answered. */
+export function sourceChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet — no files to compare.');
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...withSends.slice(0, 12).map((row) =>
+    el('div', {},
+      el('div', { className: 'kv' },
+        el('span', { className: 'mono' }, row.source),
+        el('span', { className: 'note' },
+          `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+      el('div', { className: 'bar' },
+        el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+      // The same honesty the variant chart already applies: a rate on nine
+      // sends is noise, and showing it bare invites acting on it.
+      row.sent < 30
+        ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
+        : '')));
+}
+
+/** Are the follow-ups earning their keep?
+    Send.step carried this all along and nothing read it. */
+export function stepChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet.');
+  if (withSends.length === 1) {
+    const only = withSends[0];
+    return el('p', { className: 'note' },
+      `Only ${only.group} sent so far — ${only.sent} message(s), `
+      + `${only.replied} repl${only.replied === 1 ? 'y' : 'ies'}. `
+      + 'The comparison appears once follow-ups start going out.');
+  }
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+  return el('div', { className: 'vbars' }, ...withSends.map((row) =>
+    el('div', {},
+      el('div', { className: 'kv' },
+        el('span', {}, row.group === 'initial' ? 'Initial message' : 'Follow-ups'),
+        el('span', { className: 'note' },
+          `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+      el('div', { className: 'bar' },
+        el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })))));
+}
+

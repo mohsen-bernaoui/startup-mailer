@@ -593,6 +593,46 @@ app/
   db/          models, migrations, query helpers
 ```
 
+#### The console
+
+Still vanilla — no framework, no build step, nothing from a CDN — but split into
+files small enough to hold in your head:
+
+```
+app/web/
+  templates/   index.html plus a partial per screen, composed by Jinja
+  static/
+    app.js     the entry: imports, three registrations, boot
+    js/core/   $, el, api, toast, routing, actions, the event stream, health
+    js/lib/    charts, which draw and know nothing about views
+    js/views/  one module per screen; campaign/ has its own folder
+    app.css    an @import manifest
+    css/       one file per section, in cascade order
+```
+
+The page loads `app.js` as `<script type="module">`; the browser links the rest.
+Nothing is bundled or minified, so what the browser runs is what is in the file.
+
+**`core/` never imports a view.** That direction is the whole design: every view
+needs `guard`, `onClick` and `show`, so a router that also named the eight view
+loaders would import the modules that import it. Three small registries invert
+it instead — `registerLoaders`, `registerStreamHandlers` and
+`setCampaignRefresh` — all called from `app.js`, the one module that is allowed
+to know every screen.
+
+Two test files guard this and they check different things.
+`tests/test_ui_inventory.py` reads the whole frontend as one string and asserts
+every control and endpoint is still there. `tests/test_ui_modules.py` checks the
+graph: that imports resolve, that imported names are really exported, that
+nothing uses a name it forgot to import, that `core/` stays clean, and that
+there are no cycles. The first cannot see a broken import — every substring
+assertion passes against a page that fails to load — which is why the second
+exists.
+
+The Jinja composition uses `<% %>` and `<< >>` rather than the usual delimiters,
+because the Message screen documents the email templates' own `{{ }}` and
+`{% %}` syntax and the defaults would evaluate it.
+
 ---
 
 ## Deliverability
