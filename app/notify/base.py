@@ -33,6 +33,12 @@ class Notification:
     text: str
     severity: Severity = Severity.INFO
     created_at: datetime = field(default_factory=datetime.now)
+    #: Set only when the sender wants to recognise a reply to this exact
+    #: message later.  The email backend stamps it as the ``Message-ID``, and a
+    #: reply's ``In-Reply-To`` then names it - which is what authenticates a
+    #: command sent by mail, since a forger would have to guess a random token.
+    #: Empty for every other notification, which keeps the default behaviour.
+    message_id: str = ""
 
     @property
     def urgent(self) -> bool:

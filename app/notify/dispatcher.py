@@ -83,10 +83,23 @@ class NotificationDispatcher:
         except Exception as exc:
             log.warning("notify.queue_failed", kind=kind, error=str(exc))
 
-    async def send_now(self, kind: str, text: str, severity: Severity = Severity.INFO) -> bool:
+    async def send_now(
+        self,
+        kind: str,
+        text: str,
+        severity: Severity = Severity.INFO,
+        message_id: str = "",
+    ) -> bool:
         """Bypass the queue - used by the "send a test message" button, where
-        the whole point is immediate feedback."""
-        notification = Notification(kind=kind, text=text, severity=severity)
+        the whole point is immediate feedback.
+
+        Also the only way to send a notification that can be replied to: the
+        queue coalesces, and a digest has one Message-ID and several subjects,
+        so a reply to it could not say which campaign it meant.
+        """
+        notification = Notification(
+            kind=kind, text=text, severity=severity, message_id=message_id
+        )
         return await asyncio.to_thread(self._safe_send, notification)
 
     # --- internals ---------------------------------------------------------

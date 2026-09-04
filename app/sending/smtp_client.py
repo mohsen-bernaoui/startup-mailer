@@ -50,6 +50,7 @@ def build_message(
     body: str,
     settings: Settings,
     attachment: Path | None = None,
+    message_id: str | None = None,
 ) -> EmailMessage:
     """Assemble a plain-text message with the CV attached.
 
@@ -62,7 +63,11 @@ def build_message(
     message["To"] = to
     message["Subject"] = subject
     message["Date"] = formatdate(localtime=True)
-    message["Message-ID"] = make_msgid(domain=settings.gmail_user.split("@")[-1] or "localhost")
+    # Supplied when the caller needs to recognise a reply to this exact message;
+    # generated otherwise, as it always was.
+    message["Message-ID"] = message_id or make_msgid(
+        domain=settings.gmail_user.split("@")[-1] or "localhost"
+    )
     if settings.reply_to:
         message["Reply-To"] = settings.reply_to
     message.set_content(body)

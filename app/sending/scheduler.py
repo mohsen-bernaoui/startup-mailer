@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import random
 from datetime import date, datetime, timedelta
+from email.utils import make_msgid
 from pathlib import Path
 from typing import Any
 
@@ -438,10 +439,25 @@ class Worker:
             f"Campaign #{candidate.id} '{candidate.name}' started - {progress['pending']} to send",
             payload={"campaign_id": candidate.id, **progress},
         )
-        self._notify_soon(
+        # Sent with a Message-ID we choose and record, so a reply to this exact
+        # message can be recognised later and obeyed. Sent *now* rather than
+        # queued, because the dispatcher coalesces: a digest carries one
+        # Message-ID and several campaigns, and a reply to it could not say
+        # which one it meant. Once per campaign, so bypassing the rate limiter
+        # costs nothing.
+        token = make_msgid(domain=self.settings.gmail_user.split("@")[-1] or "localhost")
+        record_event(
+            session,
+            "notify.command_token",
+            f"Campaign #{candidate.id} start notification can be replied to",
+            payload={"campaign_id": candidate.id, "message_id": token},
+        )
+        self._notify_now(
             "campaign.started",
             f"Campaign #{candidate.id} '{candidate.name}' started - "
-            f"{progress['pending']} recipients",
+            f"{progress['pending']} recipients."
+            + "\n\nReply 'pause' or 'stop' to this message to control it.",
+            message_id=token,
         )
         return candidate
 
@@ -737,6 +753,20 @@ class Worker:
         with contextlib.suppress(RuntimeError):
             asyncio.run_coroutine_threadsafe(
                 self.dispatcher.notify(kind, text, severity), self._loop
+            )
+
+    def _notify_now(self, kind: str, text: str, *, message_id: str = "") -> None:
+        """Send immediately rather than through the coalescing queue.
+
+        Only for a notification that must keep its own Message-ID, because that
+        id is what a reply names.
+        """
+        if self._loop is None:
+            return
+        with contextlib.suppress(RuntimeError):
+            asyncio.run_coroutine_threadsafe(
+                self.dispatcher.send_now(kind, text, Severity.INFO, message_id),
+                self._loop,
             )
 
     def _publish(self, payload: dict[str, Any]) -> None:

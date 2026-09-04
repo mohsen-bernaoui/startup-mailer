@@ -65,6 +65,7 @@ class EmailNotifier:
             body=notification.text,
             settings=self._settings,
             attachment=None,
+            message_id=notification.message_id or None,
         )
         # Marks the message as ours for the inbox scanner.  Set after assembly
         # because ``build_message`` owns the standard headers.

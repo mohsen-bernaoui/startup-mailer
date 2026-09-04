@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.deps import SessionDep, SettingsDep
 from app.inbox import scan_bounces, scan_replies
+from app.inbox.commands import scan_commands
 from app.inbox.reconcile import reconcile
 
 router = APIRouter(prefix="/inbox", tags=["inbox"])
@@ -57,6 +58,7 @@ def scan(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
     try:
         bounces = scan_bounces(session, settings)
         replies = scan_replies(session, settings)
+        commands = scan_commands(session, settings)
     finally:
         _scan_lock.release()
 
@@ -76,9 +78,13 @@ def scan(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "was matched to them: " + ", ".join(replies.unmatched[:5])
         )
 
+    if commands.applied or commands.refused:
+        detail.append(commands.summary())
+
     return {
         "bounces": bounces.as_dict(),
         "replies": replies.as_dict(),
+        "commands": commands.as_dict(),
         "detail": detail,
         "summary": (
             f"{len(replies.replies)} new repl{'y' if len(replies.replies) == 1 else 'ies'}, "

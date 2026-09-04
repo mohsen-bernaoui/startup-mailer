@@ -27,6 +27,7 @@ from app.db.engine import session_scope
 from app.db.models import Campaign, CampaignState, Event
 from app.db.repositories import campaign_outcome, record_event, send_stats
 from app.inbox.bounces import BounceReport, scan_bounces
+from app.inbox.commands import CommandReport, scan_commands
 from app.inbox.replies import ReplyReport, scan_replies
 from app.logging import get_logger
 from app.notify import NotificationDispatcher, Severity
@@ -89,6 +90,15 @@ class Maintenance:
                 now + timedelta(minutes=1),
             ),
             Job("event-alerts", timedelta(seconds=60), self.drain_event_alerts, now),
+            # Frequent, because the whole point is reacting from a phone: a
+            # five-minute wait to pause a campaign is a long time when you have
+            # just realised something is wrong.
+            Job(
+                "mail-commands",
+                timedelta(minutes=2),
+                self.run_command_scan,
+                now + timedelta(seconds=90),
+            ),
             Job("daily-digest", timedelta(minutes=15), self.maybe_send_digest, now),
             Job("backup", timedelta(hours=6), self.run_backup, now + timedelta(minutes=10)),
             # Hourly is ample for something that fires once, seven days after a
@@ -157,6 +167,23 @@ class Maintenance:
     def _reply_scan(self) -> ReplyReport:
         with session_scope() as session:
             return scan_replies(session, self.settings)
+
+    async def run_command_scan(self) -> None:
+        """Obey pause/stop replied to a campaign notification."""
+        if not self.settings.imap_enabled:
+            return
+        report = await asyncio.to_thread(self._command_scan)
+        for applied in report.applied:
+            await self.dispatcher.notify(
+                "command.applied",
+                f"Campaign #{applied['campaign_id']} {applied['command']}d, "
+                "as you asked by email",
+                Severity.HIGH,
+            )
+
+    def _command_scan(self) -> CommandReport:
+        with session_scope() as session:
+            return scan_commands(session, self.settings)
 
     async def drain_event_alerts(self) -> None:
         """Send anything important that was recorded but never announced.
