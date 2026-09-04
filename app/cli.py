@@ -760,8 +760,22 @@ def backup() -> None:
     dispatcher = NotificationDispatcher(build_notifier(settings))
     from app.maintenance import Maintenance
 
-    path = Maintenance(settings, dispatcher).write_backup()
-    echo(f"Backup written to {path}" if path else "Backup skipped (see logs)")
+    before = path.stat().st_mtime if (
+        path := settings.backup_dir / f"sender-{date.today().isoformat()}.sql.gz"
+    ).exists() else None
+    written = Maintenance(settings, dispatcher).write_backup()
+    if written is None:
+        echo("Backup skipped (see logs)")
+        return
+    # "Backup written" for a file it left alone is the kind of reassurance that
+    # gets acted on: one dump a day is the policy, and the message has to say
+    # which of the two happened.
+    fresh = before is None or written.stat().st_mtime > before
+    echo(
+        f"Backup written to {written}"
+        if fresh
+        else f"Today's backup already exists at {written} - not rewritten"
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

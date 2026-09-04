@@ -218,6 +218,10 @@ def _record(session: Session, recipient: Recipient, found: Unrecorded) -> None:
             QueueEntry.state == QueueState.PENDING.value,
         )
     ).scalars():
-        entry.state = QueueState.SENT.value
-        entry.note = "reconciled: already delivered before this list was built"
+        # `skipped`, not `sent`: this campaign did not send it. `sent` would
+        # inflate the campaign's own count - a campaign that sent five would
+        # report seven - and `skipped` is already the worker's word for "not
+        # sent because they had been contacted".
+        entry.state = QueueState.SKIPPED.value
+        entry.note = "already contacted before this list was built (reconciled)"
         entry.processed_at = datetime.now()

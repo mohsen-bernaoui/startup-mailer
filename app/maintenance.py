@@ -329,6 +329,11 @@ class Maintenance:
 
         target = directory / f"sender-{stamp}.sql.gz"
         if target.exists():
+            # One dump per calendar day is the policy, but saying "Backup
+            # written" for a file this did not touch is how you end up trusting
+            # an eleven-hour-old snapshot before a risky change. Say what
+            # happened.
+            log.info("backup.exists", path=str(target), note="kept today's existing dump")
             return target
         if shutil.which("pg_dump") is None:
             log.warning("backup.skipped", reason="pg_dump not installed in this image")

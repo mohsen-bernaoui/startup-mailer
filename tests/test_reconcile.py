@@ -181,8 +181,10 @@ class TestRepair:
         with contacted.session_scope() as session:
             assert session.query(Recipient).one().status == RecipientStatus.SENT.value
             entry = session.query(QueueEntry).one()
-            assert entry.state == QueueState.SENT.value
-            assert "reconciled" in entry.note
+            # `skipped`, not `sent`: this campaign did not send it, and marking
+            # it sent would make the campaign report more sends than it made.
+            assert entry.state == QueueState.SKIPPED.value
+            assert "already contacted" in entry.note
 
     def test_running_it_twice_writes_one_row(self, contacted, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         _fake_sent_folder(monkeypatch, [_sent_message("rh@acmetel.com.tn")])
