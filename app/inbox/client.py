@@ -25,6 +25,47 @@ class ImapError(RuntimeError):
     pass
 
 
+#: Last resort if the server does not advertise a special-use folder.  English
+#: only, and that is the point: guessing localised names is what this exists to
+#: avoid.
+_SENT_FALLBACKS = ("[Gmail]/Sent Mail", "Sent")
+
+
+def sent_folder(connection: imaplib.IMAP4_SSL) -> str:
+    """The name of the Sent folder, asked for rather than assumed.
+
+    ``"[Gmail]/Sent Mail"`` is what an English account calls it; a French one
+    says ``"[Gmail]/Messages envoyés"`` and a German one something else again.
+    Hardcoding the English name works until it silently does not, and a
+    reconciliation that reads an empty folder reports "nothing was lost" - the
+    most dangerous possible wrong answer.
+
+    RFC 6154 has the server tell us instead: the folder flagged ``\\Sent``.
+    """
+    status, data = connection.list()
+    if status == "OK":
+        for raw in data or []:
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+            if "\\Sent" not in line:
+                continue
+            # `(\HasNoChildren \Sent) "/" "[Gmail]/Sent Mail"` - the name is the
+            # last quoted field, and it is quoted precisely because it can
+            # contain spaces and non-ASCII.
+            if '"' in line:
+                return line.rsplit('"', 2)[-2]
+            return line.rsplit(" ", 1)[-1]
+
+    for candidate in _SENT_FALLBACKS:
+        status, _ = connection.select(f'"{candidate}"', readonly=True)
+        if status == "OK":
+            log.warning("imap.sent_folder_guessed", folder=candidate)
+            return candidate
+    raise ImapError(
+        "cannot find the Sent folder: the server advertises no \\Sent mailbox "
+        "and none of the usual names exist"
+    )
+
+
 @contextmanager
 def mailbox(settings: Settings, folder: str = "INBOX") -> Iterator[imaplib.IMAP4_SSL]:
     """Connect, select ``folder``, and always log out."""

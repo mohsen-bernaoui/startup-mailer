@@ -35,6 +35,7 @@ from app.db.repositories import (
 from app.extract.build import extract, format_report, write_report
 from app.extract.ingest import ingest
 from app.inbox import scan_bounces, scan_replies
+from app.inbox.reconcile import reconcile as reconcile_sent
 from app.notify import NotificationDispatcher, Severity, build_notifier
 from app.sending import selftest
 from app.sending.smtp_client import GmailSender
@@ -657,6 +658,34 @@ def scan_inbox() -> None:
         replies = scan_replies(session, settings)
     echo(f"Bounces: {json.dumps(bounces.as_dict())}")
     echo(f"Replies: {json.dumps(replies.as_dict())}")
+
+
+@app.command()
+def reconcile(
+    apply: Annotated[bool, typer.Option("--apply", help="Write the missing rows")] = False,
+) -> None:
+    """Find messages that were delivered but never written to the send log.
+
+    Reports by default. Nothing inside the database can find these - a crash
+    between delivery and bookkeeping rolled the transaction back atomically, so
+    the database is self-consistent and simply missing a message. The mailbox's
+    Sent folder is the only record that it existed.
+    """
+    _bootstrap()
+    settings = get_settings()
+    with session_scope() as session:
+        report = reconcile_sent(session, settings, apply=apply)
+
+    echo(report.summary())
+    for found in report.unrecorded:
+        echo(f"  {found.sent_at:%Y-%m-%d %H:%M}  {found.email}  {found.subject}")
+    if report.unrecorded and not apply:
+        echo(
+            f"{chr(10)}Nothing was changed. Re-run with --apply to record these "
+            f"{len(report.unrecorded)} message(s), so nobody is contacted twice."
+        )
+    if report.error:
+        raise typer.Exit(code=1)
 
 
 @app.command("notify-test")

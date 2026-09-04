@@ -13,12 +13,34 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.deps import SessionDep, SettingsDep
 from app.inbox import scan_bounces, scan_replies
+from app.inbox.reconcile import reconcile
 
 router = APIRouter(prefix="/inbox", tags=["inbox"])
 
 #: One scan at a time.  Two concurrent IMAP passes over the same week of history
 #: would fight over the same recipient rows.
 _scan_lock = threading.Lock()
+
+
+@router.post("/reconcile")
+def reconcile_endpoint(
+    session: SessionDep, settings: SettingsDep, apply: bool = False
+) -> dict[str, Any]:
+    """Compare the Sent folder against the send log.
+
+    Reports by default; ``apply=true`` writes the missing rows. Marking hundreds
+    of people as contacted without being asked would be a worse failure than the
+    one this repairs.
+    """
+    if not settings.imap_enabled:
+        raise HTTPException(status_code=409, detail="IMAP is disabled in .env")
+    if not _scan_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="a scan is already running")
+    try:
+        report = reconcile(session, settings, apply=apply)
+    finally:
+        _scan_lock.release()
+    return {**report.as_dict(), "summary": report.summary()}
 
 
 @router.post("/scan")
