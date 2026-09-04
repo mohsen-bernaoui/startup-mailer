@@ -60,7 +60,14 @@ include = ["app*"]
 [tool.setuptools.package-data]
 app = [
     "vendor/*.txt",
+    # Recursive: the console is split across web/static/js/** and
+    # web/static/css/**, and "web/static/*" matches neither. Docker hides this
+    # because it copies the source tree over the installed package, so an
+    # installed wheel would have shipped a UI with no scripts and no styles.
     "web/static/*",
+    "web/static/**/*",
+    "web/templates/*",
+    "web/templates/**/*",
     "sending/templates/*",
     "db/migrations/*.py",
     "db/migrations/*.mako",

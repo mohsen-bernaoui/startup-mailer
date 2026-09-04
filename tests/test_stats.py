@@ -27,6 +27,7 @@ from app.db.models import (
     Template,
 )
 from app.db.repositories import daily_activity, send_stats, variant_performance
+from tests.ui_source import JS
 
 #: Every key of the payload that carries a number narrowed by the filters. A new
 #: one added here without wiring the filter through fails `test_every_number`.
@@ -221,16 +222,12 @@ class TestTheFrontendContract:
     `0 sent · 0 replies · —` permanently instead of raising."""
 
     def test_every_key_the_browser_reads_exists(self, corpus) -> None:  # type: ignore[no-untyped-def]
-        from pathlib import Path
 
         app_db, _ = corpus
         with app_db.session_scope() as session:
             stats = send_stats(session)
 
-        js = (
-            Path(__file__).resolve().parent.parent
-            / "app" / "web" / "static" / "app.js"
-        ).read_text(encoding="utf-8")
+        js = JS
 
         for key in ("sent_total", "replied", "reply_rate", "bounced", "bounce_rate",
                     "by_template", "by_day", "by_source", "variants", "daily"):

@@ -1,0 +1,104 @@
+    <section id="templates">
+      <div class="panel">
+        <h2>Templates</h2>
+        <p class="note">
+          What actually gets sent. The company name is used only when the domain
+          identifies one. An address at Gmail or an ISP gets wording with no
+          name rather than a wrong one.
+        </p>
+        <div class="row mt-3">
+          <div style="min-width:320px;flex:1">
+            <label for="t-select">Editing</label>
+            <select id="t-select" style="width:100%"></select>
+          </div>
+          <button id="t-new">+ New message</button>
+          <button id="t-duplicate">Duplicate</button>
+          <button id="t-delete" class="danger">Delete</button>
+        </div>
+        <p class="note mt-2">
+          Variables: <span class="mono">{{ sender_name }} {{ role }} {{ company }}
+          {{ domain }} {{ email }} {{ reply_to }}</span>.
+          Wrap company-specific wording in
+          <span class="mono">{% if company %}...{% endif %}</span>.
+          Duplicate is the usual way to write a second pitch: start from one that
+          works and change three sentences.
+        </p>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Edit</h2>
+          <!-- A real form: Enter saves, the name is required, and a failure
+               lands at the field that caused it rather than only in a toast. -->
+          <form id="t-form" novalidate>
+            <div class="row">
+              <div style="flex:1;min-width:180px">
+                <label for="t-name">Name <span class="req" aria-hidden="true">*</span></label>
+                <input id="t-name" required maxlength="64" style="width:100%"
+                       aria-describedby="t-name-err" placeholder="my_pitch">
+                <p class="field-err" id="t-name-err" hidden></p>
+              </div>
+              <div style="min-width:150px">
+                <label for="t-step">Kind</label>
+                <select id="t-step" style="width:100%">
+                  <option value="0">Initial message</option>
+                  <option value="1">Follow-up 1</option>
+                  <option value="2">Follow-up 2</option>
+                  <option value="3">Follow-up 3</option>
+                </select>
+              </div>
+              <div style="min-width:96px">
+                <label for="t-variant">Variant</label>
+                <input id="t-variant" maxlength="16" style="width:100%" placeholder="a">
+              </div>
+            </div>
+            <label class="check mt-3">
+              <input type="checkbox" id="t-active">
+              <span>Active — an inactive message is never sent and never blocks a campaign</span>
+            </label>
+            <p class="field-err mt-2" id="t-step-warn" hidden></p>
+
+            <label for="t-subject" class="mt-4">Subject <span class="req" aria-hidden="true">*</span></label>
+            <input id="t-subject" required style="width:100%" aria-describedby="t-form-err">
+            <label for="t-body" class="mt-4">Body <span class="req" aria-hidden="true">*</span></label>
+            <textarea id="t-body" rows="16" required aria-describedby="t-form-err"></textarea>
+            <p class="field-err mt-2" id="t-form-err" hidden></p>
+
+            <div class="row mt-3">
+              <div><label for="t-sample">Preview against</label>
+                <input id="t-sample" value="rh@groupe-acmetel.net" style="width:220px"></div>
+              <button type="button" id="t-render">Preview</button>
+              <div class="spacer"></div>
+              <button type="submit" id="t-save" class="primary">Save</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <h2>Preview</h2>
+          <div id="t-preview" class="note">Press Preview to render.</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Approval</h2>
+        <div id="t-approval"></div>
+        <div class="row mt-3">
+          <button id="t-test">Send this to me</button>
+          <button id="t-approve" class="primary">I've read it, approve</button>
+          <button id="t-revoke">Withdraw approval</button>
+        </div>
+        <p class="note mt-2">
+          The test is the real message: same renderer, same CV, addressed to mock
+          data. A live campaign is blocked until every template it can use, the
+          initial message <em>and</em> each follow-up, has been read and approved
+          here. Editing the wording withdraws approval.
+        </p>
+      </div>
+
+      <div class="panel">
+        <h2>All templates</h2>
+        <div class="wide-scroll" id="t-status"></div>
+      </div>
+    </section>
+
+    <!-- ================= BLACKLIST ================= -->

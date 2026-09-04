@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Startup Mailer</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%235b8def'/><path d='M3.4 5.6h9.2v5.2H3.4z' fill='none' stroke='white' stroke-width='1.2'/><path d='M3.4 5.9 8 9.2l4.6-3.3' fill='none' stroke='white' stroke-width='1.2'/></svg>">
+</head>
+<body>
+<% include "partials/icons.html" %><div class="app">
+
+<% include "partials/brand.html" %><% include "partials/topbar.html" %><% include "partials/sidebar.html" %>  <main class="main">
+
+    <!-- ================= DASHBOARD ================= -->
+<% include "partials/dashboard.html" %><% include "partials/templates.html" %><% include "partials/blocklist.html" %><% include "partials/recipients.html" %><% include "partials/campaign.html" %><% include "partials/suspects.html" %><% include "partials/stats.html" %><% include "partials/settings.html" %>  </main>
+</div>
+
+<% include "partials/overlays.html" %><script src="/static/app.js"></script>
+</body>
+</html>

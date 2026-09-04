@@ -19,8 +19,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 from sqlalchemy.engine import make_url
 
 from app import __version__, blocklist
@@ -36,6 +37,27 @@ from app.sending.templates import seed_defaults
 from app.settings import get_settings
 
 STATIC_DIR = Path(__file__).resolve().parent / "web" / "static"
+#: Outside the ``/static`` mount, so a partial is never served on its own.
+TEMPLATE_DIR = Path(__file__).resolve().parent / "web" / "templates"
+
+#: The console's markup, composed from partials at request time.
+#:
+#: The delimiters are deliberately **not** Jinja's defaults. The Message screen
+#: documents the email templates' own syntax - it prints ``{{ sender_name }}``
+#: and ``{% if company %}`` as the variables you may use - and with the default
+#: delimiters Jinja evaluated that documentation and rendered it as nothing.
+#: Composing with ``<% %>`` leaves every brace in the markup untouched.
+_pages = Environment(
+    loader=FileSystemLoader(TEMPLATE_DIR),
+    autoescape=True,
+    keep_trailing_newline=True,
+    block_start_string="<%",
+    block_end_string="%>",
+    variable_start_string="<<",
+    variable_end_string=">>",
+    comment_start_string="<#",
+    comment_end_string="#>",
+)
 
 
 def _refuse_multiple_workers() -> None:
@@ -265,10 +287,11 @@ def create_app() -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     def index() -> Any:
-        page = STATIC_DIR / "index.html"
-        if not page.exists():  # pragma: no cover - packaging guard
+        try:
+            markup = _pages.get_template("index.html").render()
+        except TemplateNotFound:  # pragma: no cover - packaging guard
             return JSONResponse({"detail": "UI not built"}, status_code=500)
-        return FileResponse(page)
+        return HTMLResponse(markup)
 
     return app
 

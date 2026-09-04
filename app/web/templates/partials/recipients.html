@@ -1,0 +1,70 @@
+    <section id="recipients">
+      <div class="panel">
+        <h2>Filter</h2>
+        <div class="row">
+          <div style="min-width:260px">
+            <label for="f-source">Source file</label>
+            <select id="f-source" style="width:100%"><option value="">All files</option></select>
+          </div>
+          <div>
+            <label for="f-quality">Quality</label>
+            <select id="f-quality">
+              <option value="">Any</option>
+              <option value="clean">clean</option>
+              <option value="repaired">repaired</option>
+              <option value="suspect">suspect</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-status">Status</label>
+            <select id="f-status">
+              <option value="">Not contacted</option>
+              <option value="new">new</option>
+              <option value="sent">sent</option>
+              <option value="bounced">bounced</option>
+              <option value="replied">replied</option>
+              <option value="blocked">blocked</option>
+            </select>
+          </div>
+          <div><label for="f-domain">Domain</label><input id="f-domain" placeholder=".tn"></div>
+          <div><label for="f-local">Local part</label><input id="f-local" placeholder="rh"></div>
+          <div><label for="f-q">Search</label><input id="f-q" placeholder="any text"></div>
+          <div><button id="f-apply" class="primary">Apply</button></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Addresses <span class="note" id="rec-total"></span></h2>
+
+        <!-- Attached to the table rather than floating in its own panel above
+             it: this acts on the checkboxes below, so it belongs against them. -->
+        <div class="sel-bar" id="sel-bar" hidden>
+          <strong id="sel-count">Nothing picked yet</strong>
+          <span class="note" id="active-campaign-hint"></span>
+          <span class="spacer"></span>
+          <button id="sel-all-page">Select page</button>
+          <button id="sel-clear" class="ghost">Clear picks</button>
+          <button id="add-picks" class="primary">Add picks</button>
+          <button id="add-filter">Add whole filter</button>
+          <button id="add-source">Add whole file</button>
+        </div>
+
+        <p class="note">Click History on a row to see everything that has happened to it.</p>
+        <div class="scroll wide-scroll">
+          <table>
+            <thead>
+              <tr><th style="width:34px"></th><th>Email</th><th>Domain</th>
+                  <th>Quality</th><th>Status</th><th>Source</th><th style="width:150px"></th></tr>
+            </thead>
+            <tbody id="rec-body"></tbody>
+          </table>
+        </div>
+        <div class="row mt-3">
+          <button id="rec-prev">Previous</button>
+          <span class="note" id="rec-page"></span>
+          <button id="rec-next">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= CAMPAIGN ================= -->

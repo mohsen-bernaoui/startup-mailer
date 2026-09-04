@@ -1,0 +1,33 @@
+/* ============================================================== selection */
+
+/* Sits against the table it acts on. It used to be a separate panel above the
+   table, always showing five buttons whether or not anything was selected. */
+.sel-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  padding: 10px var(--s3);
+  margin-bottom: var(--s3);
+  border: 1px solid var(--accent);
+  background: var(--accent-weak);
+  border-radius: var(--r-control);
+}
+.sel-bar[hidden] { display: none; }
+.sel-bar .spacer { flex: 1; min-width: 0; }
+
+/* A button that reads as a link, for the one place a sentence needs to carry a
+   navigation action without becoming a toolbar. */
+button.link {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--t-small);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+button.link:hover:not(:disabled) { background: none; border: 0; }
+button.link:active:not(:disabled) { transform: none; }
+

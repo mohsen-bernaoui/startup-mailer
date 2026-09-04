@@ -1,0 +1,57 @@
+/* ============================================================== checklist */
+
+/* The setup checklist. It exists because the product could be fully built,
+   loaded with 9,222 addresses, and still have sent nothing - with no screen
+   anywhere saying what was left to do. */
+
+.check { display: grid; gap: 2px; }
+
+.check-item {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  align-items: start;
+  gap: var(--s3);
+  padding: var(--s3);
+  border-radius: var(--r-control);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+}
+.check-item:hover:not(:disabled) { background: var(--surface-2); border-color: var(--line); }
+.check-item:disabled { opacity: 1; cursor: default; }
+
+.check-mark {
+  width: 18px; height: 18px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+  flex: none;
+  transition: background var(--base) var(--ease), border-color var(--base) var(--ease);
+}
+.check-mark svg { width: 10px; height: 10px; opacity: 0; transform: scale(0.6); }
+
+.check-item.done .check-mark { background: var(--ok); border-color: var(--ok); }
+.check-item.done .check-mark svg {
+  opacity: 1;
+  transform: none;
+  color: #fff;
+  transition: opacity var(--base) var(--ease-out), transform var(--base) var(--ease-out);
+}
+.check-item.now .check-mark { border-color: var(--accent); border-width: 2px; }
+
+.check-title { font-size: var(--t-body); font-weight: 500; }
+.check-item.done .check-title { color: var(--text-3); font-weight: 400; }
+.check-why { font-size: var(--t-small); color: var(--text-3); margin-top: 2px; }
+.check-go {
+  font-size: var(--t-small);
+  color: var(--accent);
+  font-weight: 500;
+  white-space: nowrap;
+  align-self: center;
+}
+

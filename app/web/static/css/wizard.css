@@ -1,0 +1,41 @@
+/* ============================================================== wizard */
+
+/* The four build steps. They read as a sequence because they are one: the
+   backend refuses approval in this order, and the screen used to hide that by
+   presenting all four as equally available. */
+
+.panel.step { position: relative; }
+
+.step > h2 { gap: 10px; }
+
+.step-n {
+  width: 20px; height: 20px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font: 600 var(--t-micro)/1 var(--mono);
+  background: var(--surface-3);
+  color: var(--text-3);
+  border: 1px solid var(--line);
+  flex: none;
+}
+.step.done .step-n { background: var(--ok); border-color: var(--ok); color: #fff; }
+.step.current .step-n { background: var(--accent-solid); border-color: var(--accent-solid); color: #fff; }
+
+/* The step being worked on gets the only lit edge on the screen. */
+.step.current { border-color: var(--accent); }
+
+/* A locked step is dimmed *and* inert - the body is removed from tab order in
+   JS - so it cannot be operated by keyboard while looking unavailable. */
+.step.locked { opacity: 0.72; }
+.step.locked .step-body { opacity: 0.4; }
+
+.step-lock {
+  font-size: var(--t-small);
+  color: var(--warn);
+  background: var(--warn-weak);
+  border-radius: var(--r-control);
+  padding: 8px var(--s3);
+  margin-bottom: var(--s3);
+}
+

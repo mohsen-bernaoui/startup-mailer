@@ -1,0 +1,38 @@
+    <section id="suspects">
+      <div class="panel">
+        <h2>Triage</h2>
+        <p class="note">
+          Addresses the extractor could not resolve with confidence, shown next to
+          the raw text that was actually in the file. The address column is a text
+          field: correct it and press Enter. Decisions stick, so re-running
+          extraction will not ask again, and anything you dropped can be brought
+          back from the <strong>Already reviewed</strong> views below.
+        </p>
+        <div class="row mt-3">
+          <div style="min-width:280px">
+            <label for="sus-reason">Show</label>
+            <select id="sus-reason" style="width:100%"></select>
+          </div>
+          <div class="note" id="sus-summary" style="min-width:340px"></div>
+        </div>
+        <div class="sessionbar mt-3" id="sus-progress"></div>
+      </div>
+      <div class="panel">
+        <div class="scroll wide-scroll">
+          <table>
+            <thead>
+              <tr><th>Raw in file</th><th>Address (editable)</th><th id="sus-why">Why</th>
+                  <th>Source</th><th style="width:260px">Decision</th></tr>
+            </thead>
+            <tbody id="sus-body"></tbody>
+          </table>
+        </div>
+        <div class="row mt-3">
+          <button id="sus-prev">Previous</button>
+          <span class="note" id="sus-page"></span>
+          <button id="sus-next">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= STATS ================= -->

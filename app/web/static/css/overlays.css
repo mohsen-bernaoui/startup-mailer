@@ -1,0 +1,125 @@
+/* ============================================================== overlays */
+
+/* Command palette. 46 endpoints and eight destinations behind a sidebar is
+   still a lot of pointing; this is the keyboard route to all of it. */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgb(4 6 10 / 0.55);
+  display: grid;
+  place-items: start center;
+  padding: 12vh var(--s4) var(--s4);
+}
+.overlay[hidden] { display: none; }
+
+/* The palette opens instantly. It is bound to Ctrl+K and will be opened
+   hundreds of times; an entrance animation on a keyboard action is felt as
+   delay every single time, because the user is already typing before it has
+   finished arriving. Raycast opens with no animation for the same reason. */
+
+.palette {
+  width: min(560px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-surface);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+.palette input {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: var(--s4);
+  font-size: var(--t-lead);
+}
+.palette input:focus { outline: none; }
+
+.palette-list { max-height: 46vh; overflow-y: auto; padding: var(--s2); }
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  font-size: var(--t-body);
+}
+.palette-item svg { width: 15px; height: 15px; opacity: 0.7; flex: none; }
+.palette-item .where { margin-left: auto; font-size: var(--t-micro); color: var(--text-3); }
+.palette-item[aria-selected="true"] { background: var(--accent-weak); color: var(--text); }
+.palette-item[aria-selected="true"] svg { color: var(--accent); opacity: 1; }
+.palette-empty { padding: var(--s5); text-align: center; color: var(--text-3); font-size: var(--t-small); }
+
+/* Drawer: the per-recipient history. Slides from the right because that is
+   where it comes back from - it is a detail of the row you clicked. */
+#drawer {
+  position: fixed;
+  top: 0; right: 0; bottom: 0;
+  width: min(480px, 100%);
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+  box-shadow: var(--shadow-float);
+  z-index: 90;
+  overflow-y: auto;
+  padding: var(--s5);
+}
+#drawer[hidden] { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #drawer { animation: slide-in var(--slow) var(--ease); }
+}
+@keyframes slide-in { from { transform: translateX(100%); } to { transform: none; } }
+
+/* Toasts. Transient feedback, bottom-right, never blocking. */
+#toast {
+  position: fixed;
+  right: var(--s4);
+  bottom: var(--s4);
+  z-index: 110;
+  display: grid;
+  gap: var(--s2);
+  justify-items: end;
+  max-width: min(420px, calc(100vw - 32px));
+}
+/* Severity is carried by the whole surface - border and a tinted ground - not
+   by a thick coloured strip down one edge. The strip is a well-worn generated-UI
+   signature, and it also puts the only colour cue at the extreme left of a
+   message read from a corner of the screen. */
+#toast > div {
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-control);
+  box-shadow: var(--shadow-float);
+  padding: 10px var(--s3);
+  font-size: var(--t-small);
+  color: var(--text);
+}
+#toast > div.ok { border-color: var(--ok); background: var(--ok-weak); }
+#toast > div.warn { border-color: var(--warn); background: var(--warn-weak); }
+#toast > div.bad { border-color: var(--bad); background: var(--bad-weak); }
+/* Enters from below, leaves downward the same way, so the direction says where
+   it went. Never from scale(0): nothing in the world appears out of nothing. */
+@media (prefers-reduced-motion: no-preference) {
+  #toast > div { animation: toast-in var(--base) var(--ease-out); }
+  /* Exit is faster than entry. Arriving is information; leaving is bookkeeping,
+     and slow bookkeeping is just waiting. */
+  #toast > div.leaving { animation: toast-out var(--fast) var(--ease) forwards; }
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes toast-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.97); }
+}
+

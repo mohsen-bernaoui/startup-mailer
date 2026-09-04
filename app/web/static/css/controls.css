@@ -1,0 +1,133 @@
+/* ============================================================== controls */
+
+label {
+  display: block;
+  font-size: var(--t-small);
+  color: var(--text-2);
+  margin-bottom: 5px;
+  font-weight: 500;
+}
+
+input, select, textarea, button {
+  font: inherit;
+  font-size: var(--t-body);
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  padding: 7px 10px;
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+input::placeholder, textarea::placeholder { color: var(--text-3); }
+
+/* A checkbox and its words are one control, so they are one label - not a
+   <label for=> holding &nbsp; for alignment plus a second label wrapping the
+   input. That arrangement bound the accessible name to the whitespace one, and
+   the two most consequential toggles on the campaign screen announced as
+   nothing at all. Alignment is this rule's job now. */
+label.check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  margin-bottom: 0;
+  font-weight: 400;
+  color: var(--text-2);
+  cursor: pointer;
+  line-height: 1.45;
+}
+label.check input[type="checkbox"] {
+  flex: none;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+label.check:hover { color: var(--text); }
+label.check .mono { font-size: inherit; }
+
+/* Required is stated, not implied by which fields happen to be filled in. */
+.req { color: var(--warn); font-weight: 600; margin-left: 1px; }
+
+/* Feedback belongs at the field that caused it. The toast is four hundred
+   pixels away from the input you are looking at, and it leaves after five
+   seconds whether or not you read it. */
+.field-err {
+  color: var(--bad);
+  font-size: var(--t-small);
+  margin-top: 5px;
+}
+.field-err.is-warn { color: var(--warn); }
+[aria-invalid="true"] { border-color: var(--bad); }
+[aria-invalid="true"]:focus-visible { outline-color: var(--bad); }
+
+/* A request in flight, shown on the control that started it. */
+button[data-busy] { opacity: 0.7; cursor: progress; }
+input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
+textarea { width: 100%; font-family: var(--mono); font-size: var(--t-small); line-height: 1.6; }
+
+button {
+  cursor: pointer;
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+  /* Named properties, never `all`: `all` would also animate the border-colour
+     swap on :focus-visible, which must be instant to be useful. */
+  transition: transform 140ms var(--ease-out),
+              background var(--fast) var(--ease),
+              border-color var(--fast) var(--ease);
+}
+/* Gated: a touch device fires :hover on tap, so an ungated hover state sticks
+   to whatever was last pressed. */
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--line-strong); }
+}
+/* Physical push. The press is instant and the release eases back, which is what
+   makes it read as a button rather than a delayed effect. */
+button:active:not(:disabled) { transform: scale(0.98); transition-duration: 0ms; }
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+button.primary {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: var(--accent-text);
+}
+@media (hover: hover) and (pointer: fine) {
+  /* Filled buttons darken on hover rather than brighten. Brightening a fill
+     that already carries white text walks it back toward failing contrast, so
+     the usual `brightness(1.1)` makes the label harder to read exactly when the
+     user is about to click it. */
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    filter: brightness(0.9);
+  }
+  button.danger:hover:not(:disabled) {
+    background: var(--bad-solid);
+    border-color: var(--bad-solid);
+    color: #fff;
+  }
+}
+
+button.danger { background: transparent; border-color: var(--bad); color: var(--bad); }
+
+button.ghost { background: transparent; }
+
+button.icon {
+  padding: 6px;
+  display: inline-grid;
+  place-items: center;
+  line-height: 0;
+}
+button.icon svg { width: 15px; height: 15px; }
+
+.row { display: flex; gap: var(--s3); align-items: flex-end; flex-wrap: wrap; }
+.row > div { min-width: 128px; }
+.row.tight { gap: var(--s2); }
+
+/* Vertical rhythm inside a panel, from the same scale as everything else.
+   These replaced twenty-one inline `margin-top:12px` declarations: a single
+   hardcoded value on almost every block, which is not rhythm, it is the absence
+   of one. Related things sit closer than separated things. */
+.mt-2 { margin-top: var(--s2); }   /* a control under its own label */
+.mt-3 { margin-top: var(--s3); }   /* a row under the text that introduces it */
+.mt-4 { margin-top: var(--s4); }   /* a new group inside the same panel */
+.mt-5 { margin-top: var(--s5); }   /* a distinct concern sharing a panel */
+

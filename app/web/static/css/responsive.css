@@ -1,0 +1,56 @@
+/* ============================================================== responsive */
+
+/* The sidebar becomes a horizontal scroller above the content. It stays a
+   single row of real destinations rather than collapsing into a hamburger:
+   on a phone this is checked at a glance, and one tap should reach any view. */
+@media (max-width: 860px) {
+  .app {
+    grid-template-columns: 1fr;
+    grid-template-rows: var(--header) auto 1fr;
+    grid-template-areas: "top" "side" "main";
+  }
+  .brand { display: none; }
+  .topbar { padding: 0 var(--s3); }
+  .side {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: var(--s2) var(--s3);
+    display: flex;
+    gap: var(--s1);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .side::-webkit-scrollbar { display: none; }
+  .side-group { display: contents; }
+  .side-group > h2 { display: none; }
+  .side a { white-space: nowrap; padding: 7px 10px; }
+  .side a.active::before { display: none; }
+  .side a.active { background: var(--accent-weak); color: var(--accent); }
+  .side .count { display: none; }
+  .main { padding: var(--s4) var(--s3) var(--s6); }
+  .panel { padding: var(--s3) var(--s4) var(--s4); }
+  .dash-lead, .dash-row { grid-template-columns: 1fr; }
+  .big { font-size: var(--t-display); }
+  .row > div { min-width: 100%; }
+  .row > button, .row > .row { width: 100%; }
+  #toast { left: var(--s3); right: var(--s3); max-width: none; justify-items: stretch; }
+  .overlay { padding: var(--s4); align-items: start; }
+}
+
+@media (max-width: 520px) {
+  .crumb-sub { display: none; }
+  .livedot span { display: none; }
+  .kbd { display: none; }
+}
+
+/* Print: the send list and the readiness report are the two things worth
+   putting on paper before approving a live campaign. */
+@media print {
+  .side, .topbar, .brand, #toast, .overlay, button { display: none !important; }
+  .app { display: block; }
+  .panel { break-inside: avoid; border-color: #999; }
+  body { background: #fff; color: #000; }
+}
+

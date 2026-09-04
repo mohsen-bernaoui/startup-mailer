@@ -8,14 +8,12 @@ test here does exactly that.
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-
-STATIC = Path(__file__).resolve().parent.parent / "app" / "web" / "static"
+from tests.ui_source import HTML, JS
 
 
 @pytest.fixture
@@ -316,7 +314,7 @@ class TestUiContract:
     exists should be reachable from somewhere."""
 
     def _ui_paths(self) -> set[str]:
-        source = (STATIC / "app.js").read_text(encoding="utf-8")
+        source = JS
         paths = set()
         for raw in re.findall(r"api\(\s*[`'\"]([^`'\"]+)", source):
             path = raw.split("?")[0]
@@ -348,7 +346,7 @@ class TestUiContract:
 
     def test_the_features_that_had_no_ui_now_have_one(self, client) -> None:  # type: ignore[no-untyped-def]
         """These all worked and were unreachable from the browser."""
-        source = (STATIC / "app.js").read_text(encoding="utf-8")
+        source = JS
         for path in (
             "/recipients/bulk",
             "/blocklist",
@@ -358,15 +356,15 @@ class TestUiContract:
         ):
             assert path in source, f"{path} is still unreachable from the UI"
         assert "/clone" in source
-        assert "export.csv" in (STATIC / "index.html").read_text(encoding="utf-8")
+        assert "export.csv" in HTML
 
     def test_the_approval_controls_are_wired_up(self, client) -> None:  # type: ignore[no-untyped-def]
-        source = (STATIC / "app.js").read_text(encoding="utf-8")
+        source = JS
         for fragment in ("/test", "/approve", "/revoke"):
             assert fragment in source, f"template {fragment} has no button"
 
     def test_every_chart_has_somewhere_to_render(self, client) -> None:  # type: ignore[no-untyped-def]
         """A chart function with no container silently draws nothing."""
-        markup = (STATIC / "index.html").read_text(encoding="utf-8")
+        markup = HTML
         for container in ("chart-daily", "chart-statuses", "chart-variants", "t-approval"):
             assert f'id="{container}"' in markup, f"{container} is missing from the page"

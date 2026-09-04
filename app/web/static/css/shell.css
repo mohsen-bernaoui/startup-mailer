@@ -1,0 +1,191 @@
+/* ============================================================== app shell */
+
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar) 1fr;
+  grid-template-rows: var(--header) 1fr;
+  grid-template-areas: "brand top" "side main";
+  min-height: 100dvh;
+}
+
+.brand {
+  grid-area: brand;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.brand-mark {
+  width: 22px; height: 22px;
+  border-radius: var(--r-chip);
+  background: var(--accent);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.brand-mark svg { width: 13px; height: 13px; display: block; }
+
+.brand h1 {
+  font-size: var(--t-body);
+  font-weight: 600;
+  margin: 0;
+  letter-spacing: -0.011em;
+  white-space: nowrap;
+}
+
+/* --- top bar --- */
+
+.topbar {
+  grid-area: top;
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.crumb {
+  font-size: var(--t-body);
+  font-weight: 600;
+  letter-spacing: -0.008em;
+}
+.crumb-sub { color: var(--text-3); font-size: var(--t-small); font-weight: 400; }
+
+.spacer { flex: 1; }
+
+/* Worker state. The dot is semantic - it reports whether the sender is alive -
+   which is the one case the anti-decoration rule allows. */
+.livedot {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  font-size: var(--t-small);
+  color: var(--text-2);
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+.livedot i {
+  width: 6px; height: 6px;
+  border-radius: 999px;
+  background: var(--text-3);
+  flex: none;
+}
+.livedot.up i { background: var(--ok); }
+.livedot.down i { background: var(--bad); }
+
+/* Breathes only while the worker is genuinely running: the animation *is* the
+   status. When it stops, the page stops. */
+@media (prefers-reduced-motion: no-preference) {
+  .livedot.up i { animation: pulse 2.4s var(--ease) infinite; }
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.kbd {
+  font: 500 var(--t-micro)/1 var(--mono);
+  color: var(--text-3);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: var(--r-chip);
+  padding: 4px 5px;
+  background: var(--surface-2);
+}
+
+/* --- sidebar --- */
+
+.side {
+  grid-area: side;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  padding: var(--s4) var(--s2) var(--s5);
+  overflow-y: auto;
+  position: sticky;
+  top: var(--header);
+  height: calc(100dvh - var(--header));
+}
+
+.side-group + .side-group { margin-top: var(--s5); }
+
+.side-group > h2 {
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin: 0 0 var(--s2);
+  padding: 0 var(--s3);
+}
+
+.side a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px var(--s3);
+  border-radius: var(--r-control);
+  color: var(--text-2);
+  text-decoration: none;
+  font-size: var(--t-body);
+  cursor: pointer;
+  position: relative;
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.side a svg { width: 15px; height: 15px; flex: none; opacity: 0.75; }
+.side a:hover { background: var(--surface-2); color: var(--text); }
+.side a.active { background: var(--surface-3); color: var(--text); font-weight: 500; }
+.side a.active svg { opacity: 1; color: var(--accent); }
+
+/* Deliberately not animated. Navigation is clicked dozens of times a day, and
+   animation on a high-frequency action reads as lag rather than polish. The
+   marker appears instantly with the view. */
+.side a.active::before {
+  content: "";
+  position: absolute;
+  left: -8px; top: 50%;
+  translate: 0 -50%;
+  width: 3px; height: 17px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+/* A count that means "you have work here". Zero is never rendered. */
+.side .count {
+  margin-left: auto;
+  font: 500 var(--t-micro)/1 var(--mono);
+  color: var(--text-3);
+  background: var(--surface-3);
+  border-radius: 999px;
+  padding: 3px 6px;
+  font-variant-numeric: tabular-nums;
+}
+.side a.active .count { background: var(--surface); }
+.side .count.attn { color: var(--warn); background: var(--warn-weak); }
+
+.main {
+  grid-area: main;
+  padding: var(--s5);
+  max-width: 1360px;
+  width: 100%;
+  overflow-x: hidden;
+}
+
+section { display: none; }
+section.active { display: block; }
+
+/* Switching view is not animated, on purpose. It happens tens of times a day
+   and the destination is already named in the sidebar and the title bar, so a
+   transition adds latency to a move the user has already understood. This was
+   an entrance fade until the motion pass removed it. */
+

@@ -1,0 +1,37 @@
+/* ============================================================== tables */
+
+table { width: 100%; border-collapse: collapse; font-size: var(--t-body); }
+
+th {
+  text-align: left;
+  padding: var(--s2) var(--s3);
+  color: var(--text-3);
+  font-weight: 500;
+  font-size: var(--t-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  z-index: 1;
+  white-space: nowrap;
+}
+
+/* Rows carry a bottom hairline only - never top and bottom both. */
+td { padding: 7px var(--s3); border-bottom: 1px solid var(--line); }
+tbody tr { transition: background var(--fast) var(--ease); }
+tbody tr:hover { background: var(--surface-2); }
+tbody tr:last-child td { border-bottom: none; }
+tr.unselectable { opacity: 0.45; }
+td.mono, .mono { font-family: var(--mono); font-size: var(--t-small); }
+
+.scroll {
+  max-height: 62vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--surface);
+}
+.wide-scroll { overflow-x: auto; }
+

@@ -1,0 +1,101 @@
+    <section id="stats">
+      <!-- Every number on this screen used to be lifetime and global: `days`
+           existed in the API since it was written with nothing driving it, and
+           there was no campaign filter at all, so "how did that one do" had no
+           answer anywhere in the product. -->
+      <div class="panel">
+        <h2>Totals <span class="note" id="st-scope"></span></h2>
+        <form id="st-form" class="row" novalidate>
+          <div style="min-width:220px">
+            <label for="st-campaign">Campaign</label>
+            <select id="st-campaign" style="width:100%"></select>
+          </div>
+          <div>
+            <label for="st-period">Period</label>
+            <select id="st-period">
+              <option value="7">Last 7 days</option>
+              <option value="30" selected>Last 30 days</option>
+              <option value="90">Last 90 days</option>
+              <option value="0">All time</option>
+            </select>
+          </div>
+          <div>
+            <label for="st-step">Messages</label>
+            <select id="st-step">
+              <option value="">All</option>
+              <option value="0">Initial only</option>
+              <option value="followups">Follow-ups only</option>
+            </select>
+          </div>
+          <button type="submit" id="st-apply" class="primary">Apply</button>
+        </form>
+        <div class="grid mt-3" id="st-totals"></div>
+        <!-- The campaign's own controls, once one is selected. Reading a bad
+             bounce rate and having to navigate elsewhere to stop it is the
+             wrong shape. Same two renderers the campaign screen uses. -->
+        <div id="st-status" class="mt-3" hidden></div>
+        <div class="row mt-3" id="st-controls" hidden>
+          <button id="st-pause">Pause</button>
+          <button id="st-resume" class="primary">Resume</button>
+          <button id="st-stop" class="danger">Stop</button>
+          <span class="note" id="st-lifecycle-hint"></span>
+        </div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Where it leaks</h2>
+          <p class="note">Sent, then how many were delivered, then how many
+             answered. Each step shows what it lost.</p>
+          <div id="st-funnel" class="mt-3"></div>
+        </div>
+        <div class="panel">
+          <h2>Are the follow-ups worth it</h2>
+          <p class="note">Initial messages against follow-ups. The offsets in
+             <span class="mono">FOLLOWUP_DAYS</span> decide when they go.</p>
+          <div id="st-steps" class="mt-3"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>How far through the list</h2>
+        <p class="note">Contacted so far against everyone extracted — the
+           question the daily bars cannot answer.</p>
+        <div id="st-cumulative"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Sending over time</h2>
+        <p class="note">Volume and outcome in the same bar, so a busy week that
+           produced nothing is visibly different from a quiet one.</p>
+        <div id="st-chart"></div>
+        <details class="mt-4">
+          <summary>Show the daily numbers</summary>
+          <div id="st-days" class="wide-scroll mt-3"></div>
+        </details>
+      </div>
+
+      <div class="panel">
+        <h2>By template variant</h2>
+        <p class="note">Which pitch gets answered. Turn on A/B when creating a campaign
+           to split it across both variants.</p>
+        <div id="st-variants"></div>
+        <details class="mt-4">
+          <summary>Show the variant numbers</summary>
+          <div class="wide-scroll mt-3" id="st-templates"></div>
+        </details>
+      </div>
+
+      <div class="panel">
+        <h2>By source file</h2>
+        <p class="note">Which file actually produces replies, not just volume.
+           An address found in two files counts under whichever was read first.</p>
+        <div id="st-source-chart"></div>
+        <details class="mt-4">
+          <summary>Show every file</summary>
+          <div class="scroll mt-3" id="st-sources"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ================= SETTINGS ================= -->

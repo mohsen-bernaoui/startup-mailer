@@ -1,0 +1,18 @@
+/* ============================================================== skeletons */
+
+/* Shaped like the content that replaces them, so the page does not jump. */
+.skel {
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--surface-3) 37%, var(--surface-2) 63%);
+  background-size: 400% 100%;
+  border-radius: var(--r-chip);
+  height: 12px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .skel { animation: shimmer 1.4s linear infinite; }
+}
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+.skel + .skel { margin-top: var(--s2); }
+.skel.wide { width: 100%; }
+.skel.half { width: 52%; }
+.skel.tall { height: 30px; }
+

@@ -1,0 +1,37 @@
+    <section id="settings">
+      <div class="panel">
+        <h2>Readiness</h2>
+        <div id="set-ready"></div>
+        <div class="row mt-3">
+          <button id="set-smtp">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-shield"/></svg>
+            Verify Gmail login</button>
+          <button id="set-notify">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-mail"/></svg>
+            Send test alert</button>
+          <button id="set-extract">
+            <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-refresh"/></svg>
+            Re-scan source files</button>
+          <a id="set-export" href="/api/export.csv" download>
+            <button type="button">
+              <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-download"/></svg>
+              Export CSV</button>
+          </a>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Source files</h2>
+        <p class="note">What extraction read, and what it found in each. Re-scanning is
+           safe: decisions you have made in Triage are kept.</p>
+        <div class="scroll wide-scroll mt-3" id="set-sources"></div>
+      </div>
+      <div class="panel">
+        <h2>Suppression list</h2>
+        <p class="note">One entry per line. A line starting with <span class="mono">@</span>
+           blocks a whole domain. Applied without a restart, and imported into the
+           blacklist on save.</p>
+        <textarea id="set-suppression" rows="10"></textarea>
+        <div class="row mt-3"><button id="set-save-suppression" class="primary">Save</button></div>
+      </div>
+    </section>
+

@@ -1,0 +1,38 @@
+    <section id="blocklist">
+      <div class="panel">
+        <h2>Never contact</h2>
+        <p class="note">
+          Enforced when a selection is resolved, when addresses are imported, and
+          again at the moment of sending. A blocked address is subtracted from the
+          count <em>before</em> you approve it, and survives re-extraction.
+        </p>
+        <form id="b-form" class="mt-3" novalidate>
+          <div class="row">
+            <div style="min-width:300px;flex:1">
+              <label for="b-pattern">Address or domain <span class="req" aria-hidden="true">*</span></label>
+              <input id="b-pattern" required aria-describedby="b-pattern-err"
+                     placeholder="rh@company.tn  or  @competitor.com" style="width:100%">
+              <p class="field-err" id="b-pattern-err" hidden></p>
+            </div>
+            <div style="min-width:240px">
+              <label for="b-reason">Reason (optional)</label>
+              <input id="b-reason" placeholder="asked me not to" style="width:100%">
+            </div>
+            <button type="submit" id="b-add" class="primary">Block</button>
+            <button type="button" id="b-import">Re-read suppression.txt</button>
+          </div>
+        </form>
+        <p class="note mt-3" id="b-summary"></p>
+      </div>
+      <div class="panel">
+        <h2>Entries</h2>
+        <div class="scroll wide-scroll">
+          <table>
+            <thead><tr><th>Pattern</th><th>Kind</th><th>Reason</th><th>Added by</th><th></th></tr></thead>
+            <tbody id="b-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= RECIPIENTS ================= -->

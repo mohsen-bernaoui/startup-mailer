@@ -1,0 +1,83 @@
+/* ============================================================== charts */
+
+.chart { width: 100%; height: auto; display: block; margin-top: var(--s2); overflow: visible; }
+.chart-thin { max-height: 34px; }
+
+.c-grid { stroke: var(--line); stroke-width: 1; }
+.c-label { fill: var(--text-3); font-size: 10px; font-family: var(--mono); }
+
+/* One definition per status, shared by every chart, so a status is the same
+   colour wherever it appears. Sent-but-unanswered is deliberately quiet:
+   replies are the outcome worth looking at. */
+.c-status { stroke: var(--surface); stroke-width: 1; }
+.c-new { fill: var(--surface-3); }
+.c-queued { fill: var(--accent); opacity: 0.4; }
+.c-sent { fill: var(--accent); opacity: 0.55; }
+.c-replied { fill: var(--ok); }
+.c-bounced { fill: var(--bad); opacity: 0.8; }
+.c-blocked { fill: var(--text-3); opacity: 0.5; }
+.c-failed { fill: var(--warn); }
+
+/* Pointing at the chart dims every bar except the one under the cursor. This is
+   the only motion the charts have: they re-render every 15 seconds on the
+   dashboard's own refresh, so an entrance animation would replay for ever, and
+   scaleY on an SVG rect grows from the SVG origin rather than the bar's base
+   anyway - it looked wrong as well as being wrong. */
+@media (hover: hover) and (pointer: fine) {
+  .chart rect { transition: opacity var(--fast) var(--ease); }
+  .chart:hover rect { opacity: 0.5; }
+  .chart rect:hover { opacity: 1; }
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s4);
+  margin-top: var(--s3);
+  font-size: var(--t-small);
+  color: var(--text-3);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; background: var(--surface-3); }
+.swatch.c-sent { background: var(--accent); opacity: 0.6; }
+.swatch.c-replied { background: var(--ok); opacity: 1; }
+.swatch.c-bounced { background: var(--bad); opacity: 0.8; }
+.swatch.c-new { background: var(--surface-3); border: 1px solid var(--line); }
+.swatch.c-queued { background: var(--accent); opacity: 0.4; }
+.swatch.c-blocked { background: var(--text-3); opacity: 0.5; }
+.swatch.c-failed { background: var(--warn); }
+
+.vbars > div + div { margin-top: var(--s4); }
+
+/* The funnel. Taller bars than the reply-rate ones, because here the width
+   *is* the message rather than a comparison between rows. */
+.funnel-row + .funnel-row { margin-top: var(--s3); }
+.funnel-bar { height: 14px; }
+
+/* The one animation on this screen. Stats renders on every visit to the tab, so
+   nothing else here animates in - but the funnel's shape is what it is saying,
+   and growing the bars makes the drop between stages legible in a way three
+   static bars are not.
+   
+   scaleX, not width. The bar above this one carries a comment explaining why it
+   has no transition - width is a layout property and animating it thrashes
+   layout - and that reasoning applies here too. The span is full width and
+   scaled, so the animation is composited and the rule the rest of the file
+   follows is not broken for one chart.
+   `prefers-reduced-motion` is collapsed globally at the top of this file. */
+.funnel-bar > span {
+  width: 100%;
+  border-radius: 999px;
+  /* Set per bar from JS; the fallback keeps a full bar if it is ever absent. */
+  transform: scaleX(var(--share, 1));
+  transform-origin: left center;
+  transition: transform var(--slow) var(--ease-out);
+}
+
+/* The cumulative curve. Stroke and fill from the same accent so the area reads
+   as the line's shadow rather than as a second series. */
+.c-line { stroke: var(--accent); stroke-width: 2; }
+.c-area { fill: var(--accent); opacity: 0.14; }
+
+.approval { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+

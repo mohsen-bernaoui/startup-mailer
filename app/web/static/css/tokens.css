@@ -1,0 +1,149 @@
+/* ============================================================== tokens */
+
+:root {
+  color-scheme: dark light;
+
+  /* Neutral ramp. Off-black, never #000: pure black kills the surface steps
+     that carry hierarchy here. */
+  --bg: #0b0d11;
+  --surface: #12151b;
+  --surface-2: #181c24;
+  --surface-3: #1f242e;
+  --line: #262c37;
+  --line-strong: #333b48;
+
+  --text: #e7eaef;              /* 15.2:1 on --surface */
+  --text-2: #a8b1c0;            /*  8.5:1 */
+  /* 4.9:1. It was #6f7889 (4.1:1), which fails AA at the 12.5px this carries -
+     and it carries the note text, the checklist reasons and every axis label,
+     so the failure was on most of the words in the product. */
+  --text-3: #7b8496;
+
+  /* Two accents, because one cannot do both jobs accessibly. --accent is read
+     *as* text and as marks against a dark surface, so it has to be light
+     (5.7:1). --accent-solid is a fill that carries white text on top of it, so
+     it has to be dark (4.7:1 with white). Using the light one as a button fill
+     put white on it at 3.2:1, which is the primary CTA failing AA. */
+  --accent: #5b8def;
+  --accent-solid: #3f6fd6;
+  --accent-weak: #1b2740;
+  --accent-text: #ffffff;
+
+  --ok: #3fb27f;
+  --ok-weak: #12291f;
+  --warn: #d8a13a;
+  --warn-weak: #2a2113;
+  --bad: #e5544b;
+  --bad-solid: #cf4239;         /* same reason: white on --bad is 3.7:1 */
+  --bad-weak: #2d1817;
+
+  --r-chip: 3px;
+  --r-control: 6px;
+  --r-surface: 10px;
+
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+
+  /* Type scale, 1.2 ratio from a 15px base. Named by role, not by size, so a
+     heading cannot drift into being "the big one that looked right". */
+  --t-micro: 11px;
+  --t-small: 12.5px;
+  --t-body: 14px;
+  --t-lead: 16px;
+  --t-title: 19px;
+  --t-display: 30px;
+  --t-hero: 40px;
+
+  /* One spacing rhythm. */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+
+  --sidebar: 216px;
+  --header: 56px;
+
+  /* Motion. Two curves only: `exit` for things leaving or settling, `enter` for
+     things arriving. A third curve is how a UI starts to feel arbitrary. */
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --fast: 120ms;
+  --base: 180ms;
+  --slow: 260ms;
+
+  /* Occlusion, not glow. A 1px border paired with a 48px diffuse shadow is a
+     recurring generated-UI signature, and it says two contradictory things
+     about the same edge. The border defines the edge; the shadow only says the
+     layer is above the page, so it is short and dark rather than wide and soft. */
+  --shadow-float: 0 6px 12px rgb(0 0 0 / 0.5), 0 1px 2px rgb(0 0 0 / 0.45);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #f7f8fa;
+    --surface-3: #eef0f4;
+    --line: #dfe3ea;
+    --line-strong: #c6ccd8;
+
+    --text: #12151b;
+    --text-2: #525b6b;
+    --text-3: #5f6874;          /* 5.7:1 on white; was #7d8697 at 3.7:1 */
+
+    /* 5.6:1 on white and 4.8:1 on --accent-weak. At #2f6fe0 it cleared white
+       but only reached 4.1:1 on its own weak ground, which is where it is
+       actually read: the selected palette row and the "tested" pill. */
+    --accent: #2a63cc;
+    --accent-solid: #2a63cc;    /* dark enough to carry white at 5.6:1 */
+    --accent-weak: #e7effc;
+    --ok: #17784f;
+    --ok-weak: #e4f4ec;
+    --warn: #8a6112;
+    --warn-weak: #fbf1dc;
+    --bad: #c0362d;
+    --bad-solid: #c0362d;
+    --bad-weak: #fbeae9;
+
+    --shadow-float: 0 6px 12px rgb(15 20 30 / 0.16), 0 1px 2px rgb(15 20 30 / 0.12);
+  }
+}
+
+/* Motion is a reporting device here, so under reduced-motion it collapses to
+   instant rather than being softened. Nothing in this UI depends on animation
+   to be understood. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--t-body)/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Numbers are read in columns and compared. Proportional digits make that
+   impossible, so every numeral in the product is tabular. */
+.n, .big, td, th, .mono, input[type="number"], .stat, .kv span:last-child {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-control);
+}
+:focus:not(:focus-visible) { outline: none; }
+

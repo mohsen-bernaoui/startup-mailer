@@ -1,0 +1,95 @@
+    <section id="dashboard" class="active">
+
+      <!-- Shown only until the first campaign is running. The product could be
+           fully built, loaded with 9,222 addresses, and still have sent nothing,
+           with no screen anywhere saying what was left to do. -->
+      <div class="panel feature" id="setup-panel" hidden>
+        <h2>Before your first send
+          <span class="note" id="setup-progress"></span>
+        </h2>
+        <div class="check" id="setup-check"></div>
+      </div>
+
+      <div class="dash-lead">
+        <div class="panel">
+          <h2>Replies</h2>
+          <div id="dash-replies"></div>
+        </div>
+        <div class="panel">
+          <h2>List health</h2>
+          <div id="dash-bounces"></div>
+        </div>
+        <div class="panel">
+          <h2>Progress</h2>
+          <div id="dash-progress"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Today</h2>
+        <div class="grid" id="dash-today"></div>
+      </div>
+
+      <!-- The queue has always been ordered and was never visible. "It is nine
+           at night, the window closed at five, what is going out and when?" had
+           no answer on any screen. -->
+      <div class="panel" id="upnext-panel">
+        <h2>Up next
+          <span class="note" id="upnext-count"></span>
+        </h2>
+        <div id="upnext-state"></div>
+        <div class="wide-scroll mt-3" id="upnext-list"></div>
+        <p class="note mt-3" id="upnext-foot"></p>
+      </div>
+
+      <div class="panel">
+        <h2>Activity <span class="note">last 30 days</span></h2>
+        <div id="chart-daily"></div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Where the list stands</h2>
+          <div id="chart-statuses"></div>
+        </div>
+        <div class="panel">
+          <h2>Which pitch works</h2>
+          <div id="chart-variants"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Active campaign</h2>
+        <div id="dash-campaign" class="note">Nothing running.</div>
+        <div id="dash-queued" class="mt-3"></div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Follow-ups</h2>
+          <div class="grid" id="dash-followups"></div>
+        </div>
+        <div class="panel">
+          <h2>Health</h2>
+          <div id="dash-health"></div>
+          <div class="row mt-3">
+            <button id="dash-scan">
+              <svg viewBox="0 0 24 24" width="14" height="14" style="vertical-align:-2px"><use href="#i-inbox"/></svg>
+              Scan inbox now</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Live activity</h2>
+          <div class="log" id="live-log"><div class="note">Waiting for events.</div></div>
+        </div>
+        <div class="panel">
+          <h2>Recent events</h2>
+          <div class="log" id="event-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= MESSAGE ================= -->

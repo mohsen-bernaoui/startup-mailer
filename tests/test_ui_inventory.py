@@ -21,11 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-
-STATIC = Path(__file__).resolve().parent.parent / "app" / "web" / "static"
-HTML = (STATIC / "index.html").read_text(encoding="utf-8")
-JS = (STATIC / "app.js").read_text(encoding="utf-8")
-CSS = (STATIC / "app.css").read_text(encoding="utf-8")
+from tests.ui_source import CSS, HTML, JS
 
 
 @pytest.fixture

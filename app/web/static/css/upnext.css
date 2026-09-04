@@ -1,0 +1,25 @@
+/* ============================================================== up next */
+
+.sendstate {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  flex-wrap: wrap;
+  font-size: var(--t-body);
+}
+
+/* A row that has just been dealt with holds its outcome for a moment before
+   leaving, so the queue reads as live rather than mysteriously shortening. */
+#upnext-body tr.settled { opacity: 0.55; }
+#upnext-body tr.settled td:first-child { font-style: normal; }
+#upnext-body tr.settled.sent td:first-child { color: var(--ok); }
+#upnext-body tr.settled.failed td:first-child { color: var(--bad); }
+#upnext-body tr.settled.skipped td:first-child { color: var(--warn); }
+
+@media (prefers-reduced-motion: no-preference) {
+  #upnext-body tr.settled { transition: opacity var(--slow) var(--ease); }
+}
+
+/* The first row is the one about to go. */
+#upnext-body tr:first-child td { font-weight: 500; }
+#upnext-body tr:first-child td:first-child { color: var(--accent); }
