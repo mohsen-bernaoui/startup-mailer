@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from email.utils import parseaddr
+from datetime import UTC, datetime
+from email.message import Message
+from email.utils import parseaddr, parsedate_to_datetime
+from hashlib import sha1
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import blocklist
-from app.db.models import Recipient, RecipientStatus, Send, SendStatus
+from app.db.models import Recipient, RecipientStatus, Reply, ReplyKind, Send, SendStatus
 from app.db.repositories import record_event
 from app.inbox.bounces import BOUNCE_SENDERS
 from app.inbox.client import (
@@ -117,6 +120,104 @@ class ReplyReport:
         return "Inbox scanned: " + ", ".join(parts)
 
 
+#: What a company's answer turned out to be.
+#:
+#: Bilingual because the corpus is: template variant B and follow-up 2 already go
+#: out in French, the addresses are `.tn`, and ``AUTO_REPLY_HINTS`` above has
+#: carried `absence du bureau` and `réponse automatique` since before this. An
+#: English-only matcher would miss most of what comes back.
+#:
+#: Written as whole phrases rather than keywords, for one reason: a refusal read
+#: as interest wastes a morning, and interest read as a refusal loses the job.
+#: `entretien` alone is not here - it is also the ordinary word for maintenance,
+#: and several companies in this corpus sell exactly that.
+
+#: Either apostrophe. Outlook and most web forms produce U+2019, the curly one,
+#: so a French pattern written with the straight quote alone matches almost none
+#: of the real mail. Written as an escape rather than the character itself
+#: because the two are indistinguishable on screen.
+_APOS = "['’]"  # noqa: RUF001 - both apostrophes are the point
+
+REFUSAL_PATTERNS = (
+    re.compile(rf"candidature n{_APOS}?a pas [ée]t[ée] retenue", re.IGNORECASE),
+    re.compile(r"candidature non retenue", re.IGNORECASE),
+    re.compile(r"ne (?:pouvons|donnons) pas (?:donner )?suite", re.IGNORECASE),
+    re.compile(r"sans suite \S? ?votre candidature", re.IGNORECASE),
+    re.compile(r"ne correspond pas (?:au|\S? ?notre) profil", re.IGNORECASE),
+    re.compile(r"\bregret to inform\b", re.IGNORECASE),
+    re.compile(r"\bnot (?:able to )?(?:select|proceed)\b", re.IGNORECASE),
+    # Bounded to one sentence, and \b so it cannot match "notable" or "nothing".
+    re.compile(r"\bunfortunately\b[^.]{0,40}\bnot\b", re.IGNORECASE),
+    re.compile(r"\bunsuccessful\b", re.IGNORECASE),
+)
+
+#: Polite closure that reads like progress. An unsolicited application has no
+#: vacancy behind it, so "we will keep your CV" is usually the end of the
+#: conversation - counting it as a step forward is how a pipeline starts
+#: flattering its owner.
+ON_FILE_PATTERNS = (
+    re.compile(r"(?:conservons|garderons|gardons|conserverons) votre", re.IGNORECASE),
+    re.compile(r"\bvivier\b", re.IGNORECASE),
+    re.compile(r"dans notre base de donn[ée]es", re.IGNORECASE),
+    re.compile(r"keep your (?:cv|r[ée]sum[ée]|application|details) on file", re.IGNORECASE),
+    re.compile(r"on file for future", re.IGNORECASE),
+)
+
+#: Someone is asking for something back. These are the ones worth a morning.
+#:
+#: `entretien` never appears on its own: it is also the ordinary French word for
+#: maintenance, and this corpus contains companies that sell it.
+INTEREST_PATTERNS = (
+    re.compile(rf"entretien d{_APOS}?embauche", re.IGNORECASE),
+    re.compile(rf"(?:pour|fixer|convenir d{_APOS}?un|planifier) un entretien", re.IGNORECASE),
+    re.compile(r"vos disponibilit[ée]s", re.IGNORECASE),
+    re.compile(r"\bvous rencontrer\b", re.IGNORECASE),
+    re.compile(r"\brendez-vous\b", re.IGNORECASE),
+    re.compile(r"pouvez-vous (?:nous )?(?:envoyer|transmettre|pr[ée]ciser)", re.IGNORECASE),
+    re.compile(r"\bjob interview\b", re.IGNORECASE),
+    re.compile(r"(?:schedule|arrange|set up) a (?:call|meeting|chat|interview)", re.IGNORECASE),
+    re.compile(r"\bare you available\b", re.IGNORECASE),
+    re.compile(r"\bcould you (?:send|share|provide)\b", re.IGNORECASE),
+)
+
+
+def classify_reply(subject: str, headers: dict[str, str], text: str) -> tuple[str, str]:
+    """``(kind, why)`` for one reply.
+
+    Order is deliberate. An automatic acknowledgement can quote the whole of our
+    message back, so it must be recognised before anything looks for phrases
+    inside it. A refusal outranks interest, because a polite "we would like to
+    keep in touch, but not for this role" contains both and is a refusal.
+
+    Only the part the person actually typed is searched - the same
+    ``_strip_quoted`` the mail commands use - or our own words would classify
+    their reply for them.
+    """
+    automatic = auto_reply_reason(subject, headers, text)
+    if automatic:
+        return ReplyKind.AUTO.value, automatic
+
+    phrase = opt_out_phrase(text)
+    if phrase:
+        return ReplyKind.OPT_OUT.value, phrase
+
+    head = subject + "\n" + _strip_quoted(text)
+    for patterns, kind in (
+        (REFUSAL_PATTERNS, ReplyKind.REFUSAL),
+        (ON_FILE_PATTERNS, ReplyKind.ON_FILE),
+        (INTEREST_PATTERNS, ReplyKind.INTEREST),
+    ):
+        for pattern in patterns:
+            found = pattern.search(head)
+            if found:
+                return kind.value, found.group(0)[:255]
+
+    # Not a failure. A reply nobody can label is one a person should read, and
+    # it goes to the top of the queue rather than into a counter - which is what
+    # happened the one time this mattered.
+    return ReplyKind.UNKNOWN.value, ""
+
+
 def auto_reply_reason(subject: str, headers: dict[str, str], text: str) -> str:
     """Why this looks automatic, or ``""``.
 
@@ -182,6 +283,85 @@ def is_opt_out(text: str) -> bool:
     return bool(opt_out_phrase(text))
 
 
+def _store(
+    session: Session,
+    message: Message,
+    recipient: Recipient,
+    sender: str,
+    subject: str,
+    text: str,
+    kind: str,
+    why: str,
+) -> Reply | None:
+    """Write the reply down, or ``None`` if it is already written down.
+
+    The mailbox is re-read every fifteen minutes over the same window, so a
+    reply is seen many times. ``Message-ID`` is what makes the second and later
+    sightings recognisable; when a sender omits one - rare, but it happens with
+    web forms - a stable substitute is built from the parts that do not change,
+    so the fallback does not file the same message twice either.
+
+    Only mail from an address we actually wrote to is stored. Everything else
+    that lands in this mailbox is the owner's own correspondence, and a scan of
+    the inbox is not a licence to keep it; unmatched senders are reported by
+    address in the scan event, which is enough to notice one without copying
+    somebody's private mail into the database.
+    """
+    message_id = str(message.get("Message-ID", "")).strip()
+    if not message_id:
+        digest = sha1(f"{sender}|{subject}|{message.get('Date', '')}".encode()).hexdigest()
+        message_id = f"<no-id.{digest}@local>"
+
+    existing = session.execute(
+        select(Reply).where(Reply.message_id == message_id)
+    ).scalars().first()
+    if existing is not None:
+        return None
+
+    last_send = session.execute(
+        select(Send)
+        .where(Send.recipient_id == recipient.id, Send.status == SendStatus.SENT.value)
+        .order_by(Send.sent_at.desc())
+    ).scalars().first()
+
+    reply = Reply(
+        recipient_id=recipient.id,
+        send_id=last_send.id if last_send else None,
+        from_email=sender[:320],
+        message_id=message_id[:998],
+        in_reply_to=str(message.get("In-Reply-To", ""))[:998],
+        subject=subject[:2000],
+        # Quoted history removed: it is our own message coming back, it is the
+        # bulk of the bytes, and keeping it would mean every reply stores a copy
+        # of the mail merge.
+        body=_strip_quoted(text)[:20000],
+        kind=kind,
+        kind_reason=why[:255],
+        received_at=_received_at(message),
+    )
+    session.add(reply)
+    session.flush()
+    return reply
+
+
+def _received_at(message: Message) -> datetime:
+    """The message's own Date, falling back to now.
+
+    From the header rather than the clock, for the same reason the reconciler
+    takes it from the header: a reply read three days late did not arrive today,
+    and stamping it now would put it out of order with the send it answers.
+    """
+    raw = str(message.get("Date", "")).strip()
+    if raw:
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            return parsed.astimezone(UTC).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 def scan_replies(session: Session, settings: Settings) -> ReplyReport:
     report = ReplyReport()
     if not settings.imap_enabled:
@@ -235,13 +415,21 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
                 headers = {k.lower(): str(v) for k, v in message.items()}
                 text = body_text(message)
 
-                automatic = auto_reply_reason(subject, headers, text)
-                if automatic:
+                # Stored before it is judged. The old order classified first and
+                # dropped anything automatic on the spot, so the one message that
+                # was misread left nothing behind to disagree with - not the
+                # text, not the reason, not even the fact that it arrived.
+                kind, why = classify_reply(subject, headers, text)
+                reply = _store(session, message, recipient, sender, subject, text, kind, why)
+                if reply is None:
+                    continue        # already stored on an earlier pass
+
+                if kind == ReplyKind.AUTO.value:
                     report.auto_replies += 1
-                    report.discarded.append({"email": sender, "reason": automatic})
+                    report.discarded.append({"email": sender, "reason": why})
                     continue
 
-                phrase = opt_out_phrase(text)
+                phrase = why if kind == ReplyKind.OPT_OUT.value else ""
                 if phrase:
                     # Goes on the blacklist, not just the recipient row, so it
                     # survives re-extraction and is visible with its reason.

@@ -49,6 +49,55 @@ class RecipientStatus(StrEnum):
     BLOCKED = "blocked"
 
 
+class ReplyKind(StrEnum):
+    """What a reply turned out to be.
+
+    ``UNKNOWN`` is a real answer, not a failure to produce one. Precision beats
+    recall here: reading a refusal as interest wastes a morning, and reading
+    interest as a refusal loses the job. Anything the patterns do not clearly
+    match stays unknown *and stays in the work queue*, because the one time this
+    went wrong the message was discarded silently and there was no way to argue
+    with the decision afterwards.
+    """
+
+    UNKNOWN = "unknown"
+    INTEREST = "interest"
+    REFUSAL = "refusal"
+    ON_FILE = "on_file"
+    AUTO = "auto"
+    OPT_OUT = "opt_out"
+
+
+class ApplicationStage(StrEnum):
+    """How far a conversation with a company got."""
+
+    CONTACTED = "contacted"
+    INTERESTED = "interested"
+    MEETING = "meeting"
+    OFFER = "offer"
+
+
+class ApplicationOutcome(StrEnum):
+    """How it ended, or empty while it is still open.
+
+    Separate from the stage on purpose. Folding them into one enum loses the
+    most useful thing this can say - "refused after a meeting" and "refused
+    after the first message" become the same value, and the difference between
+    them is the whole signal.
+
+    ``ON_FILE`` is an outcome and not a stage, which is the point that took
+    knowing the domain. An unsolicited application has no vacancy behind it, so
+    "we will keep your CV on file" is the polite form of closure. Treated as
+    progress it inflates the numbers into false hope.
+    """
+
+    ON_FILE = "on_file"
+    REFUSED = "refused"
+    SILENT = "silent"
+    WITHDRAWN = "withdrawn"
+    ACCEPTED = "accepted"
+
+
 class CampaignState(StrEnum):
     DRAFT = "draft"
     QUEUED = "queued"
@@ -117,6 +166,30 @@ class Source(Base):
     recipients: Mapped[list[Recipient]] = relationship(back_populates="source")
 
 
+class Company(Base):
+    """The organisation behind one or more addresses.
+
+    ``per_domain_cap`` has always existed, which means the product already knew
+    companies were real - it was capping how many people it would write to at
+    one of them. It just had no name for the thing it was capping.
+
+    The name comes from ``company_from_domain``, the same function the mail
+    merge uses, so what the pipeline calls a company and what the message calls
+    it cannot drift apart. It is stored rather than derived on read because it
+    is editable: that function is honest about getting roughly a fifth of a
+    scraped corpus wrong, and a wrong name should be correctable once.
+    """
+
+    __tablename__ = "companies"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    domain: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    recipients: Mapped[list[Recipient]] = relationship(back_populates="company")
+
+
 class Recipient(Base):
     """One address, with where it came from and what we know about it.
 
@@ -129,6 +202,9 @@ class Recipient(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     source_id: Mapped[int | None] = mapped_column(ForeignKey("sources.id"), index=True)
+    #: Nullable because addresses arrive before the company is resolved, and a
+    #: consumer address (gmail.com) never gets one.
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), index=True)
     domain: Mapped[str] = mapped_column(String(255), index=True)
     local_part: Mapped[str] = mapped_column(String(64), index=True)
     quality: Mapped[str] = mapped_column(String(16), index=True)
@@ -157,6 +233,7 @@ class Recipient(Base):
     #: First file this address was seen in, kept for display.  Membership is in
     #: ``recipient_sources`` - see the note there.
     source: Mapped[Source | None] = relationship(back_populates="recipients")
+    company: Mapped[Company | None] = relationship(back_populates="recipients")
     sources: Mapped[list[RecipientSource]] = relationship(
         back_populates="recipient", cascade="all, delete-orphan"
     )
@@ -402,6 +479,108 @@ class Send(Base):
             sqlite_where=(status == SendStatus.SENT.value),
         ),
     )
+
+
+class Reply(Base):
+    """What a company actually said back.
+
+    Until now a reply set ``Recipient.status`` and wrote one event reading
+    "Reply from {address} - check your inbox", which is the product handing the
+    job back to Gmail at the exact moment it gets interesting. Nothing recorded
+    what was said, so nothing could tell a refusal from an invitation, and a
+    misclassification left no trace to argue with.
+
+    The body is kept because the classifier needs it and because answering well
+    a week later needs it. ``message_id`` is unique so re-reading the mailbox -
+    which happens every fifteen minutes - recognises a reply it has already
+    stored instead of filing it twice.
+    """
+
+    __tablename__ = "replies"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: Nullable: a reply can arrive from an address that is in nobody's list -
+    #: forwarded internally, or sent from a personal account. Those are kept and
+    #: surfaced rather than dropped, because dropping one is the failure that
+    #: already happened.
+    recipient_id: Mapped[int | None] = mapped_column(ForeignKey("recipients.id"), index=True)
+    send_id: Mapped[int | None] = mapped_column(ForeignKey("sends.id"), index=True)
+    from_email: Mapped[str] = mapped_column(String(320), index=True)
+    message_id: Mapped[str] = mapped_column(String(998), unique=True, index=True)
+    in_reply_to: Mapped[str] = mapped_column(String(998), default="")
+    subject: Mapped[str] = mapped_column(Text, default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    kind: Mapped[str] = mapped_column(
+        String(16), default=ReplyKind.UNKNOWN.value, index=True
+    )
+    #: The phrase that decided it, kept for the same reason ``optout_phrase`` is
+    #: kept: a verdict you cannot see the reason for is one you cannot overrule.
+    kind_reason: Mapped[str] = mapped_column(String(255), default="")
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
+    #: Cleared when the reply has been dealt with, so the work queue empties.
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+
+    recipient: Mapped[Recipient | None] = relationship()
+
+
+class Application(Base):
+    """One conversation with one company.
+
+    Not one per address: writing to ``rh@`` and ``contact@`` at the same firm is
+    one application, and treating it as two is how a careful sender starts
+    looking like a mass mailer.
+
+    ``stage`` and ``outcome`` are deliberately separate columns - see
+    :class:`ApplicationOutcome`.
+
+    There is no ``campaign_id``. A second campaign touching the same company
+    does not open a second application, so the campaign is a fact about the
+    messages, not about the conversation, and it is reached through them.
+    """
+
+    __tablename__ = "applications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), unique=True, index=True
+    )
+    stage: Mapped[str] = mapped_column(
+        String(16), default=ApplicationStage.CONTACTED.value, index=True
+    )
+    #: Empty while the conversation is open.
+    outcome: Mapped[str] = mapped_column(String(16), default="", index=True)
+    #: ``inferred`` | ``manual``. A pipeline whose stages are typed by hand goes
+    #: stale and then lies; this is what lets us check later whether inference
+    #: actually carried it.
+    stage_source: Mapped[str] = mapped_column(String(8), default="inferred")
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
+    #: Drives the silence sweep. Touched by a send, a reply, or a decision.
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    notes: Mapped[str] = mapped_column(Text, default="")
+
+    company: Mapped[Company] = relationship()
+
+
+class StageChange(Base):
+    """Every move an application made, and who moved it.
+
+    Only stage changes get rows. The full history of a conversation is the sends
+    and the replies, which are already stored - copying them here would be a
+    third account of the same events, free to disagree with the other two.
+    """
+
+    __tablename__ = "stage_changes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    application_id: Mapped[int] = mapped_column(ForeignKey("applications.id"), index=True)
+    from_stage: Mapped[str] = mapped_column(String(16), default="")
+    to_stage: Mapped[str] = mapped_column(String(16))
+    outcome: Mapped[str] = mapped_column(String(16), default="")
+    source: Mapped[str] = mapped_column(String(8), default="inferred")
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    reply_id: Mapped[int | None] = mapped_column(ForeignKey("replies.id"), index=True)
+    changed_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
 
 
 class Followup(Base):
