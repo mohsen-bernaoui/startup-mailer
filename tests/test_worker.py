@@ -29,6 +29,7 @@ from app.db.models import (
     SendStatus,
     Source,
     Template,
+    _now,
 )
 from app.notify import NotificationDispatcher
 from app.notify.null import NullNotifier
@@ -476,7 +477,13 @@ class TestANotificationIsNotRepeated:
     """Three notifications fired on a condition that persists, and each re-sent
     on every wake: the daily cap every hour until midnight, a worker fault every
     sixty seconds, and a failing maintenance job on every run. A channel that
-    repeats itself is one you stop reading."""
+    repeats itself is one you stop reading.
+
+    The clock here is `_now()`, the one the events are actually stamped with,
+    not `datetime.now()`. They agree for most of the day and name different
+    dates for one hour of it - between midnight in Africa/Tunis and midnight in
+    the process timezone - during which "was this announced today?" compared two
+    different days and answered no."""
 
     def test_the_daily_cap_is_announced_once_a_day(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
         """`_seconds_until_tomorrow` caps the sleep at an hour so a config change
@@ -484,7 +491,7 @@ class TestANotificationIsNotRepeated:
         sent: list[str] = []
         worker._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
 
-        now = datetime.now()
+        now = _now()
         with app_db.session_scope() as session:
             worker._announce_cap(session, now, "10/10")
             worker._announce_cap(session, now, "10/10")
@@ -496,20 +503,20 @@ class TestANotificationIsNotRepeated:
         worker._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
 
         with app_db.session_scope() as session:
-            worker._announce_cap(session, datetime.now(), "10/10")
+            worker._announce_cap(session, _now(), "10/10")
         with app_db.session_scope() as session:
-            worker._announce_cap(session, datetime.now() + timedelta(days=1), "10/10")
+            worker._announce_cap(session, _now() + timedelta(days=1), "10/10")
         assert sent == ["cap.reached", "cap.reached"]
 
     def test_it_survives_a_restart(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
         """The date is read from the events table rather than held in memory, so
         a restart does not start the sequence again."""
         with app_db.session_scope() as session:
-            worker._announce_cap(session, datetime.now(), "10/10")
+            worker._announce_cap(session, _now(), "10/10")
 
         fresh = Worker(worker.settings, NotificationDispatcher(NullNotifier()))
         sent: list[str] = []
         fresh._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
         with app_db.session_scope() as session:
-            fresh._announce_cap(session, datetime.now(), "10/10")
+            fresh._announce_cap(session, _now(), "10/10")
         assert sent == []
