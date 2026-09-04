@@ -1009,6 +1009,36 @@ button.small {
 
 .vbars > div + div { margin-top: var(--s4); }
 
+/* The funnel. Taller bars than the reply-rate ones, because here the width
+   *is* the message rather than a comparison between rows. */
+.funnel-row + .funnel-row { margin-top: var(--s3); }
+.funnel-bar { height: 14px; }
+
+/* The one animation on this screen. Stats renders on every visit to the tab, so
+   nothing else here animates in - but the funnel's shape is what it is saying,
+   and growing the bars makes the drop between stages legible in a way three
+   static bars are not.
+   
+   scaleX, not width. The bar above this one carries a comment explaining why it
+   has no transition - width is a layout property and animating it thrashes
+   layout - and that reasoning applies here too. The span is full width and
+   scaled, so the animation is composited and the rule the rest of the file
+   follows is not broken for one chart.
+   `prefers-reduced-motion` is collapsed globally at the top of this file. */
+.funnel-bar > span {
+  width: 100%;
+  border-radius: 999px;
+  /* Set per bar from JS; the fallback keeps a full bar if it is ever absent. */
+  transform: scaleX(var(--share, 1));
+  transform-origin: left center;
+  transition: transform var(--slow) var(--ease-out);
+}
+
+/* The cumulative curve. Stroke and fill from the same accent so the area reads
+   as the line's shadow rather than as a second series. */
+.c-line { stroke: var(--accent); stroke-width: 2; }
+.c-area { fill: var(--accent); opacity: 0.14; }
+
 .approval { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 
 /* ============================================================== overlays */

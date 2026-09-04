@@ -702,6 +702,140 @@ function variantChart(rows) {
       : '')));
 }
 
+/* Four charts, each answering a question the screen could not answer before.
+   None is here because it looks good.
+
+   No entrance animation on any of them: Stats renders on every visit to the
+   tab, and a chart that animates itself in several times a day stops being
+   information. The funnel is the one exception and it earns it - its shape is
+   the message, so the bars grow once on first paint and never again. */
+
+/** Where the list leaks: sent -> delivered -> replied.
+    Three numbers that were on the page separately and never in a line, so it
+    was impossible to see which step lost people. */
+function funnelChart(stats) {
+  const sent = stats.sent_total || 0;
+  if (!sent) return empty('Nothing sent yet — no funnel to draw.');
+  const delivered = Math.max(0, sent - (stats.bounced || 0));
+  const replied = stats.replied || 0;
+
+  const stages = [
+    { label: 'Sent', value: sent, cls: 'c-sent' },
+    { label: 'Delivered', value: delivered, cls: 'c-status c-sent' },
+    { label: 'Replied', value: replied, cls: 'c-replied' },
+  ];
+
+  return el('div', { className: 'funnel' }, ...stages.map((stage, i) => {
+    const share = stage.value / sent;
+    const previous = i === 0 ? stage.value : stages[i - 1].value;
+    const lost = previous - stage.value;
+    return el('div', { className: 'funnel-row' },
+      el('div', { className: 'kv' },
+        el('span', {}, stage.label),
+        el('span', { className: 'note' },
+          `${stage.value.toLocaleString()} · ${pct(share)}`
+          + (i && lost ? `  (−${lost.toLocaleString()})` : ''))),
+      el('div', { className: 'bar funnel-bar' },
+        // scaleX rather than width: see the note in app.css. A hair of scale is
+        // kept at zero so an empty stage is still visibly a bar.
+        el('span', {
+          className: stage.cls,
+          style: `--share:${Math.max(share, 0.006)}`,
+        })));
+  }));
+}
+
+/** Am I on pace? Cumulative contacted against the size of the list.
+    The daily bars answer "what happened each day" and never answered this. */
+function cumulativeChart(days, total) {
+  if (!days || !days.length) return empty('No sends yet.');
+  const W = 720, H = 180, PAD_L = 44, PAD_B = 24, PAD_T = 10;
+  const plotH = H - PAD_B - PAD_T;
+
+  let running = 0;
+  const points = days.map((d, i) => {
+    running += d.sent;
+    return { x: PAD_L + (i / Math.max(1, days.length - 1)) * (W - PAD_L), y: running, day: d.day };
+  });
+  // Scaled against the list, not against the highest bar: the question is how
+  // much of the list is done, and a curve rescaled to its own maximum always
+  // looks finished.
+  const peak = Math.max(total || 0, running, 1);
+
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img',
+    'aria-label': `Cumulative contacted, ${running} of ${peak}`,
+  });
+  for (let i = 0; i <= 2; i += 1) {
+    const value = Math.round((peak / 2) * i);
+    const y = PAD_T + plotH - (value / peak) * plotH;
+    node.append(svg('line', { x1: PAD_L, y1: y, x2: W, y2: y, class: 'c-grid' }));
+    node.append(svgText(PAD_L - 6, y + 4, value.toLocaleString(), 'c-label', 'end'));
+  }
+
+  const at = (p) => `${p.x},${PAD_T + plotH - (p.y / peak) * plotH}`;
+  node.append(svg('polyline', {
+    points: points.map(at).join(' '), class: 'c-line', fill: 'none',
+  }));
+  node.append(svg('polygon', {
+    points: `${PAD_L},${PAD_T + plotH} ${points.map(at).join(' ')} ${W},${PAD_T + plotH}`,
+    class: 'c-area',
+  }));
+
+  const done = total ? running / total : 0;
+  return el('div', {},
+    node,
+    el('p', { className: 'note' },
+      `${running.toLocaleString()} contacted`
+      + (total ? ` of ${total.toLocaleString()} in the list — ${pct(done)}` : '')));
+}
+
+/** Which of the 36 files is worth re-scraping.
+    The table under it showed sends only: how many you chose to write, not how
+    many answered. */
+function sourceChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet — no files to compare.');
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...withSends.slice(0, 12).map((row) =>
+    el('div', {},
+      el('div', { className: 'kv' },
+        el('span', { className: 'mono' }, row.source),
+        el('span', { className: 'note' },
+          `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+      el('div', { className: 'bar' },
+        el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+      // The same honesty the variant chart already applies: a rate on nine
+      // sends is noise, and showing it bare invites acting on it.
+      row.sent < 30
+        ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
+        : '')));
+}
+
+/** Are the follow-ups earning their keep?
+    Send.step carried this all along and nothing read it. */
+function stepChart(rows) {
+  const withSends = (rows || []).filter((r) => r.sent > 0);
+  if (!withSends.length) return empty('Nothing sent yet.');
+  if (withSends.length === 1) {
+    const only = withSends[0];
+    return el('p', { className: 'note' },
+      `Only ${only.group} sent so far — ${only.sent} message(s), `
+      + `${only.replied} repl${only.replied === 1 ? 'y' : 'ies'}. `
+      + 'The comparison appears once follow-ups start going out.');
+  }
+  const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+  return el('div', { className: 'vbars' }, ...withSends.map((row) =>
+    el('div', {},
+      el('div', { className: 'kv' },
+        el('span', {}, row.group === 'initial' ? 'Initial message' : 'Follow-ups'),
+        el('span', { className: 'note' },
+          `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
+      el('div', { className: 'bar' },
+        el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })))));
+}
+
 onClick('dash-scan', async () => {
   toast('Scanning the inbox…', 'warn', 3000);
   const result = await api('/inbox/scan', { method: 'POST' });
@@ -2794,6 +2928,12 @@ async function loadStats() {
   $('st-scope').textContent = statsScope();
   $('st-chart').replaceChildren(dailyChart(data.daily));
   $('st-variants').replaceChildren(variantChart(data.variants));
+  $('st-funnel').replaceChildren(funnelChart(data));
+  $('st-steps').replaceChildren(stepChart(data.by_step));
+  $('st-source-chart').replaceChildren(sourceChart(data.by_source));
+  $('st-cumulative').replaceChildren(
+    cumulativeChart(data.daily, data.list_total));
+  await showStatsCampaign();
 
   $('st-totals').replaceChildren(
     stat(data.sent_total, 'sent'),
@@ -2825,9 +2965,62 @@ async function loadStats() {
     `${d.day}  ${'█'.repeat(Math.round((d.count / max) * 40))} ${d.count}`)));
 
   $('st-sources').replaceChildren(el('table', {},
-    el('thead', {}, el('tr', {}, el('th', {}, 'Source'), el('th', {}, 'Sent'))),
+    el('thead', {}, el('tr', {},
+      el('th', {}, 'Source'), el('th', {}, 'Sent'),
+      el('th', {}, 'Replies'), el('th', {}, 'Rate'))),
     el('tbody', {}, ...data.by_source.map((s) => el('tr', {},
-      el('td', { className: 'note' }, s.source), el('td', {}, s.sent))))));
+      el('td', { className: 'note' }, s.source),
+      el('td', {}, s.sent),
+      el('td', {}, s.replied),
+      el('td', {}, pct(s.reply_rate)))))));
+}
+
+/* The campaign's own status and controls, on the screen that reports on it.
+   Rendered by the same two functions the campaign screen uses, so the two can
+   never describe the same campaign differently. */
+async function showStatsCampaign() {
+  const id = Number($('st-campaign').value) || null;
+  const status = $('st-status');
+  const controls = $('st-controls');
+  if (!id) {
+    status.hidden = true;
+    controls.hidden = true;
+    return;
+  }
+  const campaign = await api(`/campaigns/${id}`);
+  status.hidden = false;
+  controls.hidden = false;
+
+  // renderStatus writes into #c-status by id, so the markup is built here and
+  // moved: one renderer, two places, no second copy of the rules.
+  renderStatus(campaign);
+  const built = $('c-status');
+  status.className = built.className;
+  status.replaceChildren(...built.cloneNode(true).childNodes);
+
+  const gates = {
+    'st-pause': ['running', 'queued'].includes(campaign.state),
+    'st-resume': campaign.state === 'paused',
+    'st-stop': !['done', 'stopped', 'draft'].includes(campaign.state),
+  };
+  for (const [control, on] of Object.entries(gates)) {
+    $(control).disabled = !on;
+    $(control).title = on ? '' : `A ${campaign.state} campaign cannot be ${
+      control.split('-')[1]}d`;
+  }
+  $('st-lifecycle-hint').textContent = campaign.state === 'paused'
+    ? 'Resume re-checks every message before sending starts again.'
+    : `Campaign #${campaign.id} is ${campaign.state}.`;
+}
+
+for (const [id, action] of [['st-pause', 'pause'], ['st-resume', 'resume'], ['st-stop', 'stop']]) {
+  onClick(id, async () => {
+    const campaign = Number($('st-campaign').value) || null;
+    if (!campaign) return;
+    const result = await api(`/campaigns/${campaign}/${action}`, { method: 'POST' });
+    toast(`Campaign is now ${result.state}`);
+    return loadStats();
+  }, { busy: '…' });
 }
 
 /* Filled from the campaign list rather than a second endpoint, and only once -

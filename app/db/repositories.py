@@ -359,6 +359,11 @@ def recent_events(session: Session, limit: int = 50) -> list[Event]:
 # --- statistics ------------------------------------------------------------
 
 
+#: 0 for the initial message, 1 for any follow-up. Built once and reused, so
+#: SELECT, GROUP BY and ORDER BY are the identical expression.
+_STEP_GROUP = case((Send.step == 0, 0), else_=1).label("step_group")
+
+
 def send_filters(
     *,
     days: int | None = None,
@@ -476,7 +481,7 @@ def send_stats(
         }
         for step_group, sent, replied_here in session.execute(
             select(
-                case((Send.step == 0, 0), else_=1).label("step_group"),
+                _STEP_GROUP,
                 func.count(Send.id),
                 func.coalesce(
                     func.sum(
@@ -487,8 +492,13 @@ def send_stats(
             )
             .join(Recipient, Send.recipient_id == Recipient.id)
             .where(*sent_only)
-            .group_by(case((Send.step == 0, 0), else_=1))
-            .order_by(case((Send.step == 0, 0), else_=1))
+            # The same expression *object*, not three copies of it. Written out
+            # three times, SQLAlchemy binds a fresh set of parameters for each,
+            # and Postgres then sees the GROUP BY as a different expression from
+            # the SELECT and refuses. SQLite accepts it, so the tests passed and
+            # only the real database complained.
+            .group_by(_STEP_GROUP)
+            .order_by(_STEP_GROUP)
         ).all()
     ]
 
@@ -527,6 +537,14 @@ def send_stats(
         "variants": by_template,
         "daily": daily_activity(session, days=days or 30, campaign_id=campaign_id, step=step),
         "sent_total": sent_total,
+        # How big the list is, so "how far through am I" can be answered from
+        # this one payload. Deliberately not narrowed by the filters: the size
+        # of the list is not a property of a campaign or a date range, and
+        # scaling the curve against itself would make any progress look
+        # finished.
+        "list_total": int(
+            session.execute(select(func.count(Recipient.id))).scalar_one()
+        ),
         "replied": replied,
         "bounced": bounced,
         # Both rates over the same denominator. `bounce_rate` used to divide a

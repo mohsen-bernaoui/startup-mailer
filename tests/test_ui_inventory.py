@@ -75,7 +75,9 @@ CONTROLS = {
     ],
     "suspects": ["sus-reason", "sus-prev", "sus-next"],
     "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
-    "stats": ["st-campaign", "st-period", "st-step", "st-apply", "st-scope"],
+    "stats": ["st-campaign", "st-period", "st-step", "st-apply", "st-scope",
+              "st-funnel", "st-cumulative", "st-source-chart", "st-steps",
+              "st-status", "st-controls", "st-pause", "st-resume", "st-stop"],
     "settings": ["set-smtp", "set-notify", "set-extract", "set-export", "set-suppression",
                  "set-save-suppression"],
     "global": ["kill", "health", "palette-open"],
@@ -169,7 +171,10 @@ class TestDesignSystemHolds:
         `--r-surface` does not warn, it just applies nothing, and a panel loses
         its corners in a way nobody notices in review."""
         declared = set(re.findall(r"(--[a-z0-9-]+)\s*:", CSS))
-        used = set(re.findall(r"var\((--[a-z0-9-]+)", CSS))
+        # A token read with a fallback - `var(--x, 1)` - is explicitly allowed to
+        # be absent from the stylesheet, because something else supplies it. The
+        # funnel's `--share` comes from JS, one value per bar.
+        used = set(re.findall(r"var\((--[a-z0-9-]+)\s*\)", CSS))
         missing = sorted(used - declared)
         assert not missing, f"CSS uses tokens that are never declared: {missing}"
 
@@ -670,3 +675,69 @@ class TestTheCampaignReport:
         day it finished is not the rate it earned."""
         body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
         assert "not final" in body
+
+
+class TestTheFourCharts:
+    """Two charts answered "what happened each day" and "which variant wins".
+    Nothing showed the shape of the pipeline, progress against the list, which
+    file is worth re-scraping, or whether follow-ups earn their keep."""
+
+    CHARTS: ClassVar[dict[str, str]] = {
+        "funnelChart": "st-funnel",
+        "cumulativeChart": "st-cumulative",
+        "sourceChart": "st-source-chart",
+        "stepChart": "st-steps",
+    }
+
+    @pytest.mark.parametrize(("fn", "slot"), sorted(CHARTS.items()))
+    def test_each_chart_exists_and_has_somewhere_to_render(self, fn: str, slot: str) -> None:
+        assert f"function {fn}(" in JS, f"{fn} is missing"
+        assert f'id="{slot}"' in HTML, f"{slot} has no slot in the markup"
+        assert f"$('{slot}').replaceChildren(" in JS, f"{slot} is never filled"
+
+    def test_they_read_the_filtered_payload(self) -> None:
+        """Anything reading /dashboard here would ignore the filters and
+        contradict the tables underneath."""
+        body = JS.split("async function loadStats(", 1)[1].split("\n}\n", 1)[0]
+        for source in ("data.by_step", "data.by_source", "data.daily", "data.list_total"):
+            assert source in body, f"a chart does not read {source}"
+
+    def test_nothing_animates_its_own_arrival_except_the_funnel(self) -> None:
+        """Stats renders on every visit to the tab. A chart that animates in
+        several times a day stops being information."""
+        assert "funnel-bar > span" in CSS
+        assert "transition: transform" in CSS
+
+    def test_the_funnel_does_not_animate_a_layout_property(self) -> None:
+        """The bar above it carries a comment explaining why it has no
+        transition: width is layout, and animating it thrashes."""
+        block = CSS.split(".funnel-bar > span {", 1)[1].split("}", 1)[0]
+        assert "transition: width" not in block
+        assert "scaleX" in block
+
+    def test_a_thin_sample_says_so(self) -> None:
+        """A reply rate on nine sends is noise, and showing it bare invites
+        acting on it - the variant chart already says this and the new ones
+        must not be less honest."""
+        body = JS.split("function sourceChart(", 1)[1].split("\n}\n", 1)[0]
+        assert "too few to trust" in body
+
+
+class TestStatsCanActOnTheCampaign:
+    def test_the_controls_are_there(self) -> None:
+        for control in ("st-status", "st-controls", "st-pause", "st-resume", "st-stop"):
+            assert f'id="{control}"' in HTML, f"{control} is missing"
+
+    def test_they_reuse_the_campaign_screen_renderer(self) -> None:
+        """Two copies of "what state is this campaign in" would drift."""
+        body = JS.split("async function showStatsCampaign(", 1)[1].split("\n}\n", 1)[0]
+        assert "renderStatus(campaign)" in body
+
+    def test_they_are_hidden_until_a_campaign_is_chosen(self) -> None:
+        body = JS.split("async function showStatsCampaign(", 1)[1].split("\n}\n", 1)[0]
+        assert "status.hidden = true" in body and "controls.hidden = true" in body
+
+    def test_each_control_is_gated_for_the_state(self) -> None:
+        body = JS.split("async function showStatsCampaign(", 1)[1].split("\n}\n", 1)[0]
+        assert "'st-resume': campaign.state === 'paused'" in body
+        assert "['running', 'queued'].includes(campaign.state)" in body

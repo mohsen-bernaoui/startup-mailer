@@ -13,6 +13,7 @@ fails it, rather than passing until somebody notices the number looks wrong.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -243,3 +244,37 @@ class TestTheFrontendContract:
         with app_db.session_scope() as session:
             stats = send_stats(session, days=None)
         assert stats["variants"] == stats["by_template"]
+
+
+class TestTheQueriesRunOnPostgresToo:
+    """The suite runs on SQLite; production is Postgres. `by_step` grouped by a
+    CASE written out three times, so SQLAlchemy bound a fresh parameter set for
+    each and Postgres refused it as "column sends.step must appear in the GROUP
+    BY clause" - while SQLite accepted it and every test passed.
+    """
+
+    def test_the_step_grouping_is_one_shared_expression(self) -> None:
+        """Structural, because the failure is server-side and a SQLite test
+        cannot reproduce it: the same object must reach SELECT, GROUP BY and
+        ORDER BY, or Postgres sees three different expressions."""
+        from app.db import repositories
+
+        source = Path(repositories.__file__).read_text(encoding="utf-8")
+        body = source.split("    by_step = [", 1)[1].split("\n    ]", 1)[0]
+        assert body.count("_STEP_GROUP") == 3, (
+            "the step grouping must reuse one expression object in all three clauses"
+        )
+        assert "case((Send.step == 0" not in body, (
+            "the CASE is written inline again - that is the shape Postgres rejects"
+        )
+
+    def test_it_compiles_for_postgres(self) -> None:
+        """Not a substitute for the check above, but it catches anything the
+        dialect cannot render at all."""
+        from sqlalchemy import select
+        from sqlalchemy.dialects import postgresql
+
+        from app.db.repositories import _STEP_GROUP
+
+        compiled = select(_STEP_GROUP).compile(dialect=postgresql.dialect())
+        assert "CASE" in str(compiled)

@@ -388,6 +388,41 @@ the status strip says which. A campaign you paused yourself says so instead.
 
 ---
 
+### Controlling a campaign by email
+
+Reply **`pause`** or **`stop`** to the "campaign started" message and the
+campaign does that within two minutes. The console is bound to loopback, so away
+from the machine that email was the only thing that reached you and it was a
+dead end.
+
+Only those two, and that asymmetry is the security design rather than an
+oversight. Both are fail-safe: the worst a forged command can do is stop your
+mail going out. `resume`, `start` and `approve` put mail on the wire and re-run
+the approval gates, so they are refused with a reason and stay in the console
+where those gates live.
+
+A command is obeyed only if the reply answers the exact message that was sent —
+matched on its `Message-ID`, a random token the worker chooses and records. A
+forger would have to guess it, not merely spoof a `From` header. Refusals are
+recorded as events, because a command that silently does nothing looks the same
+as one that never arrived, and this is used from a phone where there is nothing
+else to look at.
+
+### When a message is delivered but not recorded
+
+Run **`docker compose exec app mailer reconcile`**. It compares your Gmail Sent
+folder against the send log and reports anything that left without being
+recorded — someone who would otherwise be written to a second time.
+
+It reports only. `--apply` writes the missing rows, dated from each message's own
+`Date` header, and marks those people contacted so they drop out of every future
+selection.
+
+Worth running after any ungraceful restart. Nothing inside the database can find
+these: the failure rolls its transaction back atomically, so the database stays
+perfectly self-consistent and simply lacks a message that was delivered. The
+mailbox is the only place the truth survives.
+
 ### Reading the Stats screen
 
 Three filters, and the heading says which are applied so a filtered screenshot
@@ -399,7 +434,24 @@ cannot be mistaken for lifetime totals:
 | **Period** | Last 7, 30 or 90 days, or all time. |
 | **Messages** | Initial messages against follow-ups — whether the follow-ups are earning their keep. |
 
-Every number on the screen obeys all three, charts included. That was not
+Six charts, each answering a question the numbers alone do not:
+
+| Chart | Answers |
+|---|---|
+| **Sending over time** | What happened each day, and how much of it bounced. |
+| **Where it leaks** | Sent → delivered → replied, with what each step lost. |
+| **How far through the list** | Contacted against all 9,222 — am I on pace? |
+| **By template variant** | Which pitch gets answered. |
+| **Are the follow-ups worth it** | Initial messages against follow-ups. |
+| **By source file** | Which file produces *replies*, not just volume. |
+
+A reply rate on a handful of sends says so underneath itself, because a rate on
+nine messages is noise and showing it bare invites acting on it.
+
+Selecting a campaign also puts its own controls above the numbers, so a bad
+bounce rate can be acted on where it is read.
+
+Every number on the screen obeys all three filters, charts included. That was not
 previously true even of the period: `days` reached two of the six figures, so
 `bounce_rate` divided a windowed count by a lifetime one and the daily digest
 printed lifetime totals under the word "Yesterday".

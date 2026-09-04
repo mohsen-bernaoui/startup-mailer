@@ -691,6 +691,38 @@
           <button type="submit" id="st-apply" class="primary">Apply</button>
         </form>
         <div class="grid mt-3" id="st-totals"></div>
+        <!-- The campaign's own controls, once one is selected. Reading a bad
+             bounce rate and having to navigate elsewhere to stop it is the
+             wrong shape. Same two renderers the campaign screen uses. -->
+        <div id="st-status" class="mt-3" hidden></div>
+        <div class="row mt-3" id="st-controls" hidden>
+          <button id="st-pause">Pause</button>
+          <button id="st-resume" class="primary">Resume</button>
+          <button id="st-stop" class="danger">Stop</button>
+          <span class="note" id="st-lifecycle-hint"></span>
+        </div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Where it leaks</h2>
+          <p class="note">Sent, then how many were delivered, then how many
+             answered. Each step shows what it lost.</p>
+          <div id="st-funnel" class="mt-3"></div>
+        </div>
+        <div class="panel">
+          <h2>Are the follow-ups worth it</h2>
+          <p class="note">Initial messages against follow-ups. The offsets in
+             <span class="mono">FOLLOWUP_DAYS</span> decide when they go.</p>
+          <div id="st-steps" class="mt-3"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>How far through the list</h2>
+        <p class="note">Contacted so far against everyone extracted — the
+           question the daily bars cannot answer.</p>
+        <div id="st-cumulative"></div>
       </div>
 
       <div class="panel">
@@ -717,8 +749,13 @@
 
       <div class="panel">
         <h2>By source file</h2>
-        <p class="note">Which of your 36 files is actually producing contacts.</p>
-        <div class="scroll mt-3" id="st-sources"></div>
+        <p class="note">Which file actually produces replies, not just volume.
+           An address found in two files counts under whichever was read first.</p>
+        <div id="st-source-chart"></div>
+        <details class="mt-4">
+          <summary>Show every file</summary>
+          <div class="scroll mt-3" id="st-sources"></div>
+        </details>
       </div>
     </section>
 
