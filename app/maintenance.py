@@ -60,6 +60,9 @@ class Maintenance:
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._last_digest: date | None = None
+        #: The fault already announced for each job, so one that keeps failing
+        #: is reported once rather than on every run.
+        self._notified_faults: dict[str, str] = {}
 
     async def start(self) -> None:
         if self._task is None:
@@ -124,9 +127,21 @@ class Maintenance:
                     await job.run()
                 except Exception as exc:
                     log.exception("maintenance.job_failed", job=job.name)
-                    await self.dispatcher.notify(
-                        "maintenance.error", f"{job.name} failed: {exc}", Severity.HIGH
-                    )
+                    # Once per distinct fault per job. `event-alerts` runs every
+                    # sixty seconds, so a job failing persistently sent the same
+                    # message every minute until somebody noticed - and the way
+                    # anyone notices a channel like that is by muting it.
+                    fault = f"{type(exc).__name__}: {exc}"
+                    if self._notified_faults.get(job.name) != fault:
+                        self._notified_faults[job.name] = fault
+                        await self.dispatcher.notify(
+                            "maintenance.error", f"{job.name} failed: {exc}", Severity.HIGH
+                        )
+                else:
+                    if self._notified_faults.pop(job.name, None):
+                        await self.dispatcher.notify(
+                            "maintenance.recovered", f"{job.name} is working again", Severity.HIGH
+                        )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=30)
 

@@ -50,6 +50,7 @@ from app.db.repositories import (
     campaign_progress,
     domain_sends,
     due_followups,
+    last_event,
     next_pending_entry,
     next_queued_campaign,
     next_send_step,
@@ -95,6 +96,10 @@ class Worker:
         # loop reference to hand work back to the event loop safely.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._consecutive_failures = 0
+        #: The fault already announced, so a repeating one is not re-sent every
+        #: sixty seconds.  In memory on purpose: a restart is itself news, and
+        #: re-announcing a fault that survived one is correct.
+        self._notified_error = ""
 
         #: How far into the current batch the worker is, and when the batch
         #: pause ends.  Public because they were invisible: `_sent_in_batch` was
@@ -148,13 +153,26 @@ class Worker:
             try:
                 delay = await asyncio.to_thread(self._tick)
                 self.next_send_at = datetime.now() + timedelta(seconds=delay)
+                # Recovery is worth exactly one message, and it re-arms the
+                # fault notification for the next distinct error.
+                if self._notified_error:
+                    await self.dispatcher.notify(
+                        "worker.recovered", "Send worker is working again", Severity.HIGH
+                    )
+                    self._notified_error = ""
                 self.last_error = ""
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 log.exception("worker.tick_failed")
-                await self.dispatcher.notify(
-                    "worker.error", f"Send worker error: {self.last_error}", Severity.HIGH
-                )
+                # Once per distinct fault, not once per retry. The backoff is 60
+                # seconds, so a worker stuck on one error sent the same message
+                # every minute for as long as it lasted - which is how a channel
+                # stops being read.
+                if self.last_error != self._notified_error:
+                    self._notified_error = self.last_error
+                    await self.dispatcher.notify(
+                        "worker.error", f"Send worker error: {self.last_error}", Severity.HIGH
+                    )
                 delay = ERROR_BACKOFF_SECONDS
             await self._sleep(delay)
         log.info("worker.stopped")
@@ -236,9 +254,7 @@ class Worker:
                 warmup_enabled=self.settings.warmup_enabled,
             )
             if not allowance:
-                self._notify_soon(
-                    "cap.reached", f"Daily allowance reached - {allowance.reason}", Severity.INFO
-                )
+                self._announce_cap(session, now, allowance.reason)
                 return _seconds_until_tomorrow(now)
 
             entry = next_pending_entry(session, campaign.id)
@@ -757,6 +773,29 @@ class Worker:
         return policy.next_delay_seconds(schedule.delay_seconds, schedule.jitter, self.rng)
 
     # --- helpers -----------------------------------------------------------
+
+    def _announce_cap(self, session: Session, now: datetime, reason: str) -> None:
+        """Say the day's allowance is used up - once, not on every wake.
+
+        `_seconds_until_tomorrow` deliberately caps the sleep at an hour so a
+        config change is noticed, which means this branch is reached again every
+        hour until midnight. It notified each time, so hitting the cap at ten in
+        the morning produced a dozen identical messages over the rest of the day.
+
+        The date of the last announcement is read from the events table rather
+        than held in memory, so a restart does not start the sequence again.
+        """
+        already = last_event(session, "cap.reached")
+        if already is not None and already.date() == now.date():
+            return
+        record_event(
+            session,
+            "cap.reached",
+            f"Daily allowance reached - {reason}",
+            payload={"reason": reason},
+        )
+        session.flush()
+        self._notify_soon("cap.reached", f"Daily allowance reached - {reason}", Severity.INFO)
 
     def _notify_soon(self, kind: str, text: str, severity: Severity = Severity.INFO) -> None:
         """Queue a notification from the worker thread onto the event loop."""

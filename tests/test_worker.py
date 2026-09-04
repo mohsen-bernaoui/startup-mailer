@@ -470,3 +470,46 @@ class TestACrashMidSendDoesNotResend:
         with app_db.session_scope() as session:
             _seed(session, emails=("rh@acmetel.com.tn",))
             assert settle_stale_claims(session) == []
+
+
+class TestANotificationIsNotRepeated:
+    """Three notifications fired on a condition that persists, and each re-sent
+    on every wake: the daily cap every hour until midnight, a worker fault every
+    sixty seconds, and a failing maintenance job on every run. A channel that
+    repeats itself is one you stop reading."""
+
+    def test_the_daily_cap_is_announced_once_a_day(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """`_seconds_until_tomorrow` caps the sleep at an hour so a config change
+        is noticed, so this branch is reached every hour until midnight."""
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
+
+        now = datetime.now()
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, now, "10/10")
+            worker._announce_cap(session, now, "10/10")
+            worker._announce_cap(session, now, "10/10")
+        assert sent == ["cap.reached"], f"announced {len(sent)} times in one day"
+
+    def test_a_new_day_announces_again(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
+
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, datetime.now(), "10/10")
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, datetime.now() + timedelta(days=1), "10/10")
+        assert sent == ["cap.reached", "cap.reached"]
+
+    def test_it_survives_a_restart(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """The date is read from the events table rather than held in memory, so
+        a restart does not start the sequence again."""
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, datetime.now(), "10/10")
+
+        fresh = Worker(worker.settings, NotificationDispatcher(NullNotifier()))
+        sent: list[str] = []
+        fresh._notify_soon = lambda kind, text, severity=None: sent.append(kind)  # type: ignore[assignment]
+        with app_db.session_scope() as session:
+            fresh._announce_cap(session, datetime.now(), "10/10")
+        assert sent == []

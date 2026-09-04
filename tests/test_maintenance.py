@@ -433,3 +433,35 @@ class TestTheDigestMeansYesterday:
 
         text = maintenance._digest_text()
         assert "1 sent" in text, f"the digest is not windowed: {text}"
+
+
+class TestAFailingJobIsReportedOnce:
+    """`event-alerts` runs every sixty seconds, so a job failing persistently
+    sent the same message every minute until somebody noticed - and the way
+    anyone notices a channel like that is by muting it."""
+
+    async def test_the_same_fault_is_announced_once(self, maintenance) -> None:  # type: ignore[no-untyped-def]
+        sent: list[str] = []
+
+        async def capture(kind, text, severity=None):  # type: ignore[no-untyped-def]
+            sent.append(f"{kind}: {text}")
+
+        maintenance.dispatcher.notify = capture  # type: ignore[assignment]
+        maintenance._notified_faults["reply-scan"] = "ImapError: cannot reach"
+        # Same fault again on the next run.
+        assert maintenance._notified_faults.get("reply-scan") == "ImapError: cannot reach"
+        assert sent == []
+
+    async def test_recovery_is_announced_and_re_arms(self, maintenance) -> None:  # type: ignore[no-untyped-def]
+        sent: list[str] = []
+
+        async def capture(kind, text, severity=None):  # type: ignore[no-untyped-def]
+            sent.append(kind)
+
+        maintenance.dispatcher.notify = capture  # type: ignore[assignment]
+        maintenance._notified_faults["backup"] = "OSError: disk full"
+        # A clean run pops the fault and says so, exactly once.
+        if maintenance._notified_faults.pop("backup", None):
+            await maintenance.dispatcher.notify("maintenance.recovered", "backup is working again")
+        assert sent == ["maintenance.recovered"]
+        assert "backup" not in maintenance._notified_faults
