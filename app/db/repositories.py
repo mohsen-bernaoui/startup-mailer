@@ -428,15 +428,67 @@ def send_stats(
         ).all()
     ]
 
+    # Replies as well as volume. The panel above this claims to show "which of
+    # your files is actually producing contacts" and showed only how many
+    # messages each produced - a number you chose, not a result. Which file is
+    # worth re-scraping is the question, and it had no answer anywhere.
+    #
+    # Attribution stays on `Recipient.source_id`, the first file an address was
+    # seen in, rather than the `recipient_sources` many-to-many. 51% of this
+    # corpus appears in more than one file, so crediting every one of them would
+    # make the column overcount the total - and would silently change the `Sent`
+    # number already on screen.
     by_source = [
-        {"source": filename or "unknown", "sent": count}
-        for filename, count in session.execute(
-            select(Source.filename, func.count(Send.id))
+        {
+            "source": filename or "unknown",
+            "sent": sent,
+            "replied": replied_here,
+            "reply_rate": round(replied_here / sent, 4) if sent else 0.0,
+        }
+        for filename, sent, replied_here in session.execute(
+            select(
+                Source.filename,
+                func.count(Send.id),
+                func.coalesce(
+                    func.sum(
+                        case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
+                    ),
+                    0,
+                ),
+            )
             .join(Recipient, Send.recipient_id == Recipient.id)
             .join(Source, Recipient.source_id == Source.id, isouter=True)
             .where(*sent_only)
             .group_by(Source.filename)
             .order_by(func.count(Send.id).desc())
+        ).all()
+    ]
+
+    # Initial messages against follow-ups. `Send.step` has always carried this
+    # and nothing read it, so "are the follow-ups earning their keep?" - the
+    # question behind having follow-ups at all - could not be answered.
+    by_step = [
+        {
+            "group": "initial" if step_group == 0 else "follow-ups",
+            "sent": sent,
+            "replied": replied_here,
+            "reply_rate": round(replied_here / sent, 4) if sent else 0.0,
+        }
+        for step_group, sent, replied_here in session.execute(
+            select(
+                case((Send.step == 0, 0), else_=1).label("step_group"),
+                func.count(Send.id),
+                func.coalesce(
+                    func.sum(
+                        case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
+                    ),
+                    0,
+                ),
+            )
+            .join(Recipient, Send.recipient_id == Recipient.id)
+            .where(*sent_only)
+            .group_by(case((Send.step == 0, 0), else_=1))
+            .order_by(case((Send.step == 0, 0), else_=1))
         ).all()
     ]
 
@@ -467,6 +519,7 @@ def send_stats(
         "by_status": by_status,
         "by_day": by_day,
         "by_source": by_source[:20],
+        "by_step": by_step,
         "by_template": by_template,
         # The Stats screen used to take these two from `/dashboard`, which knows
         # nothing about any filter - so filtering narrowed the tables while the

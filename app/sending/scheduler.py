@@ -95,7 +95,16 @@ class Worker:
         # loop reference to hand work back to the event loop safely.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._consecutive_failures = 0
-        self._sent_in_batch = 0
+
+        #: How far into the current batch the worker is, and when the batch
+        #: pause ends.  Public because they were invisible: `_sent_in_batch` was
+        #: private and never exposed, so a fifteen-minute wait between batches
+        #: showed as a countdown with no explanation - and the "up next"
+        #: projection, which models batch pacing correctly, started from zero
+        #: every time and predicted the next send ninety seconds away while the
+        #: worker was fifteen minutes from moving.
+        self.sent_in_batch = 0
+        self.batch_pause_until: datetime | None = None
 
         self.last_tick: datetime | None = None
         self.last_error: str = ""
@@ -671,7 +680,7 @@ class Worker:
         recipient.status = RecipientStatus.SENT.value
         bump_daily_counter(session, datetime.now(self.settings.timezone).date())
         followups.schedule_for(session, recipient.id, campaign.id, self.settings)
-        self._sent_in_batch += 1
+        self.sent_in_batch += 1
         self._publish(
             {"type": "sent", "email": recipient.email, "campaign_id": campaign.id,
              "at": datetime.now().isoformat(timespec="seconds")}
@@ -738,10 +747,13 @@ class Worker:
 
     def _pace(self, schedule: Any) -> float:
         """Delay before the next message, including the batch pause."""
-        if self._sent_in_batch >= schedule.batch_size:
-            self._sent_in_batch = 0
+        if self.sent_in_batch >= schedule.batch_size:
+            self.sent_in_batch = 0
+            pause = float(schedule.batch_pause_minutes * 60)
+            self.batch_pause_until = datetime.now() + timedelta(seconds=pause)
             self._notify_soon("run.batch_done", f"Batch of {schedule.batch_size} sent")
-            return float(schedule.batch_pause_minutes * 60)
+            return pause
+        self.batch_pause_until = None
         return policy.next_delay_seconds(schedule.delay_seconds, schedule.jitter, self.rng)
 
     # --- helpers -----------------------------------------------------------

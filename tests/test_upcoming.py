@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.campaigns import upcoming as up
 from app.campaigns.upcoming import (
     Pacing,
     advance,
@@ -249,3 +250,52 @@ class TestFinishEstimate:
                         days_already_sending=9, warmup_enabled=False, daily_cap=200)
         elapsed_ms = (time.perf_counter() - started) * 1000
         assert elapsed_ms < 5, f"took {elapsed_ms:.1f} ms; the walk it replaced took ~33 ms"
+
+
+class TestTheBatchPositionIsRespected:
+    """`_sent_in_batch` lived only in memory on the Worker, private and never
+    exposed, and this projection started from zero every time - so mid-pause it
+    predicted the next send ninety seconds out while the worker was fifteen
+    minutes from moving. The screen contradicted the thing it described."""
+
+    def test_starting_mid_batch_brings_the_pause_forward(self) -> None:
+        pacing = up.Pacing(
+            window_start="00:00", window_end="23:59",
+            weekdays="mon,tue,wed,thu,fri,sat,sun",
+            delay_seconds=90, batch_size=5, batch_pause_minutes=15, daily_quota=50,
+        )
+        now = datetime(2026, 9, 4, 10, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+        common = {
+            "now": now, "sent_today": 0, "days_already_sending": 9,
+            "warmup_enabled": False, "daily_cap": 200,
+        }
+        fresh = up.start_projection(pacing, **common)
+        mid = up.start_projection(pacing, **common, sent_in_batch=4)
+
+        assert fresh.sent_in_batch == 0
+        assert mid.sent_in_batch == 4, "the worker's real position was ignored"
+
+    def test_a_projection_that_ignores_it_underestimates_the_wait(self) -> None:
+        """One more send fills the batch, so the message after it waits fifteen
+        minutes rather than ninety seconds."""
+        pacing = up.Pacing(
+            window_start="00:00", window_end="23:59",
+            weekdays="mon,tue,wed,thu,fri,sat,sun",
+            delay_seconds=90, batch_size=5, batch_pause_minutes=15, daily_quota=50,
+        )
+        now = datetime(2026, 9, 4, 10, 0, tzinfo=ZoneInfo("Africa/Tunis"))
+        common = {
+            "now": now, "sent_today": 0, "days_already_sending": 9,
+            "warmup_enabled": False, "daily_cap": 200,
+        }
+        fresh = up.start_projection(pacing, **common)
+        mid = up.start_projection(pacing, **common, sent_in_batch=4)
+
+        # Place two messages on each and compare where the clock ends up.
+        step = {"warmup_enabled": False, "daily_cap": 200}
+        for _ in range(2):
+            up.advance(fresh, pacing, **step)
+            up.advance(mid, pacing, **step)
+        assert mid.cursor > fresh.cursor, (
+            "starting mid-batch must reach the pause sooner, not later"
+        )

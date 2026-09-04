@@ -99,6 +99,35 @@ def start_projection(
     days_already_sending: int,
     warmup_enabled: bool,
     daily_cap: int,
+    sent_in_batch: int = 0,
+) -> Projection:
+    """Where the next message lands, before any of them are placed.
+
+    ``sent_in_batch`` is how far into its current batch the worker already is.
+    It defaults to zero, which is what this always assumed - and assuming it
+    made the projection promise the next send ninety seconds away while the
+    worker was fifteen minutes into a batch pause.
+    """
+    projection = _start_projection(
+        pacing,
+        now=now,
+        sent_today=sent_today,
+        days_already_sending=days_already_sending,
+        warmup_enabled=warmup_enabled,
+        daily_cap=daily_cap,
+    )
+    projection.sent_in_batch = sent_in_batch
+    return projection
+
+
+def _start_projection(
+    pacing: Pacing,
+    *,
+    now: datetime,
+    sent_today: int,
+    days_already_sending: int,
+    warmup_enabled: bool,
+    daily_cap: int,
 ) -> Projection:
     """Where the next message lands, before any of them are placed.
 
@@ -263,6 +292,7 @@ def upcoming(
     *,
     limit: int = 25,
     now: datetime | None = None,
+    worker: Any = None,
 ) -> Upcoming:
     """The next ``limit`` messages, in the order the worker will send them."""
     now = now or datetime.now(settings.timezone)
@@ -285,6 +315,12 @@ def upcoming(
         daily_quota=schedule.daily_quota if schedule else settings.default_daily_quota,
         start_date=schedule.start_date if schedule else None,
     )
+
+    # Where the worker actually is in its batch, not zero. Starting from zero
+    # made the projection promise the next send ninety seconds away while the
+    # worker was fifteen minutes into a batch pause - the screen contradicting
+    # the thing it was describing.
+    started_batch_at = int(getattr(worker, "sent_in_batch", 0) or 0)
 
     # Follow-ups are taken before campaign entries, so they head the list. A
     # queue view that showed only campaign rows would be wrong about what is
@@ -345,6 +381,7 @@ def upcoming(
         days_already_sending=sending_days_before(session, now.date()),
         warmup_enabled=settings.warmup_enabled,
         daily_cap=settings.daily_cap,
+        sent_in_batch=started_batch_at,
     )
     for item in result.items:
         item.projected_at = projection.cursor
@@ -471,15 +508,22 @@ def why_not_sending(
         return {"sending": False, "reason": problems[0], "resumes_at": None, "blocking": True}
 
     if campaign is None:
+        # `active_campaign` returns running-or-queued, so a paused campaign
+        # arrives here as None and used to be described as "no campaign is
+        # approved and waiting" - which is not what a paused campaign is, and
+        # sent you looking for a campaign you had just paused yourself.
+        paused = session.execute(
+            select(Campaign).where(Campaign.state == CampaignState.PAUSED.value)
+        ).scalars().first()
+        if paused is not None:
+            return {
+                "sending": False,
+                "reason": f"Campaign #{paused.id} '{paused.name}' is paused"
+                          + (f": {paused.last_error}" if paused.last_error else "."),
+                "resumes_at": None, "blocking": True,
+            }
         return {"sending": False, "reason": "No campaign is approved and waiting.",
                 "resumes_at": None, "blocking": True}
-    if campaign.state == CampaignState.PAUSED.value:
-        return {
-            "sending": False,
-            "reason": f"Campaign #{campaign.id} is paused"
-                      + (f": {campaign.last_error}" if campaign.last_error else "."),
-            "resumes_at": None, "blocking": True,
-        }
 
     schedule = campaign.schedule
     if schedule is None:
@@ -516,6 +560,19 @@ def why_not_sending(
             "sending": False,
             "reason": f"Outside the send window ({schedule.window_start}-{schedule.window_end}, "
                       f"{schedule.weekdays}).",
+            "resumes_at": resumes.isoformat(timespec="seconds"), "blocking": False,
+        }
+
+    # A batch pause is the one reason for a long wait that had no words at all:
+    # five messages go out ninety seconds apart, then nothing for fifteen
+    # minutes, and the screen showed a countdown with no explanation.
+    paused_until = getattr(worker, "batch_pause_until", None)
+    if paused_until is not None and paused_until > now.replace(tzinfo=None):
+        resumes = paused_until.replace(tzinfo=now.tzinfo)
+        return {
+            "sending": False,
+            "reason": f"Pausing between batches - {schedule.batch_size} sent, "
+                      f"next batch at {resumes:%H:%M}.",
             "resumes_at": resumes.isoformat(timespec="seconds"), "blocking": False,
         }
 

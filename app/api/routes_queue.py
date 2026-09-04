@@ -33,7 +33,10 @@ def list_upcoming(
     Follow-ups are included and come first, because that is the order the worker
     takes them - a list of campaign rows alone would be wrong at the head.
     """
-    plan = up.upcoming(session, settings, limit=limit)
+    # The worker is passed so the projection starts from its real batch
+    # position rather than from zero, which is what made it predict a send
+    # ninety seconds away during a fifteen-minute batch pause.
+    plan = up.upcoming(session, settings, limit=limit, worker=runtime.worker)
     state = up.why_not_sending(session, settings, worker=runtime.worker)
     campaign = up.active_campaign(session)
 
