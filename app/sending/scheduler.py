@@ -520,8 +520,10 @@ class Worker:
         if outcome in ("auth-failed", "template-error"):
             return IDLE_SECONDS
 
-        bounced, sent = recent_bounce_rate(session)
-        pause_reason = policy.should_auto_pause(self._consecutive_failures, bounced, sent)
+        bounced, contacted = recent_bounce_rate(session)
+        pause_reason = policy.should_auto_pause(
+            self._consecutive_failures, bounced, contacted
+        )
         if pause_reason:
             # Recorded at high level; the maintenance bridge raises the alert.
             service.pause(session, campaign, pause_reason)

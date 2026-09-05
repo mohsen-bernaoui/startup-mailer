@@ -220,14 +220,14 @@ class TestAutoPause:
         assert "consecutive send failures" in should_auto_pause(5, 0, 0)
 
     def test_pauses_on_a_high_bounce_rate(self) -> None:
-        assert "bounce rate" in should_auto_pause(0, 5, 10)
+        assert "bounce rate" in should_auto_pause(0, 5, 15)
 
     def test_ignores_bounce_rate_on_a_tiny_sample(self) -> None:
-        # One bounce out of two is 50%, but two sends prove nothing.
-        assert should_auto_pause(0, 1, 1) == ""
+        # One bounce out of two is 50%, but two attempts prove nothing.
+        assert should_auto_pause(0, 1, 2) == ""
 
     def test_healthy_run_continues(self) -> None:
-        assert should_auto_pause(1, 1, 100) == ""
+        assert should_auto_pause(1, 1, 101) == ""
 
     def test_limits_are_configurable(self) -> None:
         limits = HealthLimits(max_consecutive_failures=2)

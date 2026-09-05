@@ -391,3 +391,56 @@ class TestABounceBelongsToACampaign:
                 .one()
             )
             assert row.campaign_id is None
+
+
+class TestOneBounceRateEverywhere:
+    """The product showed three different bounce rates under one name.
+
+    Stats divided bounced people by sent *messages*, the dashboard divided by
+    people but counted blocked addresses among them, and the auto-pause check
+    counted send rows over the last hour. All three now divide bounced people by
+    people actually written to.
+    """
+
+    def test_the_dashboard_and_stats_agree(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import overall_progress, recipients_by_status
+
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            stats = send_stats(session, days=None)
+            progress = overall_progress(session, recipients_by_status(session))
+        assert progress["contacted"] == stats["contacted"]
+        dashboard_rate = progress["bounced"] / progress["contacted"]
+        assert dashboard_rate == pytest.approx(stats["bounce_rate"], abs=1e-4)
+
+    def test_a_blocked_address_was_never_contacted(self, corpus) -> None:
+        """Blocked means "I decided never to write to them", which is the
+        opposite of having written to them. Counted as contacted it inflated the
+        denominator and quietly shrank the bounce rate."""
+        from app.db.models import Recipient, RecipientStatus
+        from app.db.repositories import overall_progress, recipients_by_status
+
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            before = overall_progress(session, recipients_by_status(session))
+            session.add(
+                Recipient(
+                    email="never@blocked.tn", domain="blocked.tn", local_part="never",
+                    quality="clean", status=RecipientStatus.BLOCKED.value,
+                )
+            )
+            session.flush()
+            after = overall_progress(session, recipients_by_status(session))
+
+        assert after["contacted"] == before["contacted"], "blocking counted as contact"
+        assert after["blocked"] == before["blocked"] + 1
+
+    def test_the_three_buckets_partition_the_list(self, corpus) -> None:
+        """Work done, work refused, work left. If these stop summing, one of the
+        numbers on the dashboard is describing a different list from the others."""
+        from app.db.repositories import overall_progress, recipients_by_status
+
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            p = overall_progress(session, recipients_by_status(session))
+        assert p["contacted"] + p["blocked"] + p["remaining"] == p["total"]

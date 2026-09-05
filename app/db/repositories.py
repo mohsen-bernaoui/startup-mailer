@@ -532,9 +532,17 @@ def send_stats(
     # initial and two follow-ups is three of them - and that is the right
     # denominator for "how much mail went out" and the wrong one for every rate
     # about what happened to a person.
+    #
+    # Bounced counts as contacted: the message left, and the bounce is what came
+    # back. Counting only `sent` rows would put a bounced address in the
+    # numerator of the bounce rate and leave it out of the denominator, which is
+    # the shape of error this whole change exists to remove.
     contacted = int(
         session.execute(
-            select(func.count(func.distinct(Send.recipient_id))).where(*sent_only)
+            select(func.count(func.distinct(Send.recipient_id))).where(
+                *where,
+                Send.status.in_((SendStatus.SENT.value, SendStatus.BOUNCED.value)),
+            )
         ).scalar_one()
     )
     # Bounced addresses, counted the same way, so the numerator and denominator
@@ -678,16 +686,18 @@ def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
     """
     since = datetime.now() - timedelta(hours=hours)
 
-    def people(status: str) -> int:
+    def people(*statuses: str) -> int:
         return int(
             session.execute(
                 select(func.count(func.distinct(Send.recipient_id))).where(
-                    Send.sent_at >= since, Send.status == status
+                    Send.sent_at >= since, Send.status.in_(statuses)
                 )
             ).scalar_one()
         )
 
-    return people(SendStatus.BOUNCED.value), people(SendStatus.SENT.value)
+    bounced = people(SendStatus.BOUNCED.value)
+    contacted = people(SendStatus.SENT.value, SendStatus.BOUNCED.value)
+    return bounced, contacted
 
 
 # --- dashboard -------------------------------------------------------------
@@ -870,7 +880,18 @@ def overall_progress(
     """
     by_status = by_status if by_status is not None else recipients_by_status(session)
     total = sum(by_status.values())
-    contacted = sum(by_status.get(s, 0) for s in UNREACHABLE)
+    blocked = by_status.get(RecipientStatus.BLOCKED.value, 0)
+    # Blocked addresses are unreachable but they were never written to, and
+    # counting them as contacted is a mistake `source_summary` already refuses
+    # to make a few hundred lines up: "one means they have heard from me and the
+    # other means I decided never to write to them".
+    #
+    # Folded in here, it made the dashboard's bounce rate disagree with the same
+    # rate on Stats - a smaller number over a larger denominator - which is how
+    # one product came to show two different bounce rates under one name.
+    contacted = sum(
+        by_status.get(s, 0) for s in UNREACHABLE if s != RecipientStatus.BLOCKED.value
+    )
     triage = int(
         session.execute(
             select(func.count(Recipient.id)).where(
@@ -886,8 +907,13 @@ def overall_progress(
         "sent": by_status.get(RecipientStatus.SENT.value, 0),
         "replied": by_status.get(RecipientStatus.REPLIED.value, 0),
         "bounced": by_status.get(RecipientStatus.BOUNCED.value, 0),
-        "blocked": by_status.get(RecipientStatus.BLOCKED.value, 0),
-        "remaining": total - contacted,
+        "blocked": blocked,
+        # The three partition the list: contacted + blocked + remaining == total.
+        # Blocked comes out of what is left as well, because it is work that will
+        # never be done rather than work still to do - leaving it in made the
+        # "days left at current pace" estimate count addresses that will never
+        # be sent to.
+        "remaining": total - contacted - blocked,
         "awaiting_triage": triage,
     }
 

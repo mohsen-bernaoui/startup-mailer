@@ -210,16 +210,22 @@ class HealthLimits:
 def should_auto_pause(
     consecutive_failures: int,
     bounced: int,
-    sent: int,
+    contacted: int,
     limits: HealthLimits | None = None,
 ) -> str:
-    """Return a reason to pause, or ``""`` to carry on."""
+    """Return a reason to pause, or ``""`` to carry on.
+
+    ``contacted`` is people written to, bounced ones included, and it is the same
+    denominator the dashboard and the Stats screen divide by. It used to be
+    ``sent`` with the bounces added on here, which made this check read a lower
+    rate than the screens for the same hour - the guard was more relaxed than the
+    number it was guarding.
+    """
     limits = limits or HealthLimits()
     if consecutive_failures >= limits.max_consecutive_failures:
         return f"{consecutive_failures} consecutive send failures"
-    total = bounced + sent
-    if total >= limits.min_sends_for_bounce_check:
-        rate = bounced / total
+    if contacted >= limits.min_sends_for_bounce_check:
+        rate = bounced / contacted
         if rate > limits.max_bounce_rate:
-            return f"bounce rate {rate:.0%} over the last hour ({bounced}/{total})"
+            return f"bounce rate {rate:.0%} over the last hour ({bounced}/{contacted})"
     return ""
