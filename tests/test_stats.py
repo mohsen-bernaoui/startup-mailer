@@ -259,7 +259,7 @@ class TestTheFrontendContract:
         js = JS
 
         for key in ("sent_total", "replied", "reply_rate", "bounced", "bounce_rate",
-                    "by_template", "by_day", "by_source", "variants", "daily"):
+                    "by_template", "by_source", "variants", "daily"):
             assert key in stats, f"the payload lost {key}"
             assert f".{key}" in js or f"'{key}'" in js, f"nothing reads {key}"
 

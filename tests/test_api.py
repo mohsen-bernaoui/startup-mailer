@@ -364,7 +364,19 @@ class TestUiContract:
             assert fragment in source, f"template {fragment} has no button"
 
     def test_every_chart_has_somewhere_to_render(self, client) -> None:  # type: ignore[no-untyped-def]
-        """A chart function with no container silently draws nothing."""
+        """A chart function with no container silently draws nothing.
+
+        `chart-variants` is deliberately absent. It drew the same variantChart
+        as `st-variants` on Stats, and only the Stats one narrows with the
+        filters, so the pair could report different numbers for one campaign.
+        The dashboard keeps `chart-statuses`, which is not a duplicate: it covers
+        the whole corpus including addresses never contacted, and no chart on
+        Stats describes that.
+        """
         markup = HTML
-        for container in ("chart-daily", "chart-statuses", "chart-variants", "t-approval"):
+        for container in (
+            "chart-daily", "chart-statuses", "t-approval",
+            # Bounces were counted globally and nowhere else.
+            "st-bounce-source", "st-deliverability",
+        ):
             assert f'id="{container}"' in markup, f"{container} is missing from the page"

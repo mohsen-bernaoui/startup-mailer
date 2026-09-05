@@ -57,6 +57,7 @@ from app.db.repositories import (
     recent_bounce_rate,
     record_event,
     running_campaign,
+    send_stats,
     sending_days_before,
     sends_today,
 )
@@ -254,7 +255,7 @@ class Worker:
                 warmup_enabled=self.settings.warmup_enabled,
             )
             if not allowance:
-                self._announce_cap(session, now, allowance.reason)
+                self._announce_cap(session, now, allowance.reason, campaign)
                 return _seconds_until_tomorrow(now)
 
             entry = next_pending_entry(session, campaign.id)
@@ -774,7 +775,13 @@ class Worker:
 
     # --- helpers -----------------------------------------------------------
 
-    def _announce_cap(self, session: Session, now: datetime, reason: str) -> None:
+    def _announce_cap(
+        self,
+        session: Session,
+        now: datetime,
+        reason: str,
+        campaign: Campaign | None = None,
+    ) -> None:
         """Say the day's allowance is used up - once, not on every wake.
 
         `_seconds_until_tomorrow` deliberately caps the sleep at an hour so a
@@ -788,14 +795,47 @@ class Worker:
         already = last_event(session, "cap.reached")
         if already is not None and already.date() == now.date():
             return
+
+        text = self._cap_text(session, now, reason, campaign)
         record_event(
-            session,
-            "cap.reached",
-            f"Daily allowance reached - {reason}",
-            payload={"reason": reason},
+            session, "cap.reached", text, payload={"reason": reason}
         )
         session.flush()
-        self._notify_soon("cap.reached", f"Daily allowance reached - {reason}", Severity.INFO)
+        self._notify_soon("cap.reached", text, Severity.INFO)
+
+    def _cap_text(
+        self,
+        session: Session,
+        now: datetime,
+        reason: str,
+        campaign: Campaign | None = None,
+    ) -> str:
+        """What the day produced, and how far the campaign has left to go.
+
+        "Daily allowance reached - 10/10" said only that sending had stopped. It
+        arrives once a day, at the moment there is nothing more to do until
+        tomorrow, which makes it the natural place for the day's figures - and it
+        was the one notification carrying none.
+
+        The reply count is deliberately here even when it is zero. Replies take
+        days, and a line that reports the number honestly every evening is what
+        stops a zero on day three reading as failure.
+        """
+        day = send_stats(session, days=1)
+        lines = [f"Daily allowance reached - {reason}"]
+        lines.append(
+            f"Today: {day['sent_total']} sent, {day['bounced']} bounced, "
+            f"{day['replied']} repl{'y' if day['replied'] == 1 else 'ies'}"
+        )
+        if campaign is not None:
+            progress = campaign_progress(session, campaign.id)
+            done = progress["sent"]
+            total = progress["total"]
+            lines.append(
+                f"Campaign #{campaign.id} '{campaign.name}': {done} of {total} sent, "
+                f"{progress['pending']} to go"
+            )
+        return ". ".join(lines) + "."
 
     def _notify_soon(self, kind: str, text: str, severity: Severity = Severity.INFO) -> None:
         """Queue a notification from the worker thread onto the event loop."""

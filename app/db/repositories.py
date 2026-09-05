@@ -423,16 +423,6 @@ def send_stats(
         .all()
     )
 
-    by_day = [
-        {"day": str(day), "count": count}
-        for day, count in session.execute(
-            select(func.date(Send.sent_at), func.count(Send.id))
-            .where(*sent_only)
-            .group_by(func.date(Send.sent_at))
-            .order_by(func.date(Send.sent_at))
-        ).all()
-    ]
-
     # Replies as well as volume. The panel above this claims to show "which of
     # your files is actually producing contacts" and showed only how many
     # messages each produced - a number you chose, not a result. Which file is
@@ -562,7 +552,6 @@ def send_stats(
 
     return {
         "by_status": by_status,
-        "by_day": by_day,
         "by_source": by_source[:20],
         "by_step": by_step,
         "by_template": by_template,
@@ -803,6 +792,18 @@ def daily_activity(
         tally.setdefault(key(day), {})[str(status)] = int(count)
     reply_by_day = {key(day): int(count) for day, count in replies}
 
+    # Which days stopped because the allowance ran out, rather than because
+    # there was nothing left to send. Read from the `cap.reached` events the
+    # worker already records once a day - a short day means one thing if the cap
+    # was hit and quite another if it was not, and the chart could not tell them
+    # apart. Not narrowed by campaign: the cap is a property of the account.
+    capped = {
+        str(ts)[:10]
+        for (ts,) in session.execute(
+            select(Event.ts).where(Event.kind == "cap.reached", Event.ts >= start_dt)
+        ).all()
+    }
+
     series = []
     for offset in range(days):
         day = start + timedelta(days=offset)
@@ -816,6 +817,7 @@ def daily_activity(
                 "bounced": counts.get(SendStatus.BOUNCED.value, 0),
                 "failed": counts.get(SendStatus.FAILED.value, 0),
                 "replied": reply_by_day.get(stamp, 0),
+                "capped": stamp in capped,
             }
         )
     return series

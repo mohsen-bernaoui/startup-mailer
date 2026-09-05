@@ -81,3 +81,12 @@
 
 .approval { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 
+
+/* The line a campaign pauses at. Dashed and in the warning colour: it is a limit
+   rather than a measurement, and drawing it like another data series would make
+   the chart look as though it carried two. */
+.c-threshold {
+  stroke: var(--warn);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}

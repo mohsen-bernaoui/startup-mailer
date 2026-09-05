@@ -272,3 +272,86 @@ export function stepChart(rows) {
         el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })))));
 }
 
+
+/** Which scraped file is poisoning the list.
+
+    `sourceChart` above answers "which file earns replies". This is the same
+    question with the other sign, and it was unanswerable: a file full of dead
+    addresses is the most likely way this account gets suspended, and nothing
+    counted bounces per file. On this corpus every bounce so far came from one
+    of the three files in play.
+
+    Scaled against the pause threshold rather than against the worst row, so a
+    file at 2% looks like 2% instead of filling the bar for being the worst of a
+    healthy set. */
+export function bounceSourceChart(rows, threshold = 0.05) {
+  const withSends = (rows || []).filter((r) => r.contacted > 0);
+  if (!withSends.length) return empty('Nothing sent yet — no files to compare.');
+
+  const ranked = [...withSends].sort((a, b) => b.bounce_rate - a.bounce_rate).slice(0, 12);
+  const ceiling = Math.max(threshold * 2, ...ranked.map((r) => r.bounce_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...ranked.map((row) => {
+    const over = row.bounce_rate >= threshold;
+    return el('div', {},
+      el('div', { className: 'kv' },
+        el('span', { className: 'mono' }, row.source),
+        el('span', { className: over ? 'warn' : 'note' },
+          `${row.bounced}/${row.contacted} · ${pct(row.bounce_rate)}`)),
+      el('div', { className: 'bar' },
+        el('span', {
+          className: over ? 'c-bounced' : '',
+          style: `width:${Math.round((row.bounce_rate / ceiling) * 100)}%`,
+        })),
+      // The same restraint the reply chart uses. A 50% bounce rate on two
+      // addresses is one bad address, not a bad file.
+      row.contacted < 30
+        ? el('div', { className: 'note' }, `only ${row.contacted} contacted — too few to trust yet`)
+        : '');
+  }));
+}
+
+/** The number that can get the account suspended, before it fires.
+
+    A bounce rate crossing the threshold pauses every campaign automatically.
+    Until now the first anyone heard of it was that pause; the trend was
+    nowhere, so there was no way to watch it climbing. The threshold is drawn as
+    a line for the same reason: a percentage means nothing without the number it
+    is being measured against. */
+export function deliverabilityChart(days, threshold = 0.05) {
+  const active = (days || []).filter((d) => d.sent > 0 || d.bounced > 0);
+  if (!active.length) return empty('Nothing sent yet — no deliverability to plot.');
+
+  const W = 720, H = 150, PAD_L = 44, PAD_B = 22, PAD_T = 10;
+  const plotH = H - PAD_B - PAD_T;
+  const rate = (d) => (d.sent + d.bounced ? d.bounced / (d.sent + d.bounced) : 0);
+  // Never below the threshold, so the line stays on the chart even on a clean
+  // run - a plot rescaled to its own maximum makes 0.4% look alarming.
+  const peak = Math.max(threshold * 1.4, ...active.map(rate), 0.0001);
+  const y = (v) => PAD_T + plotH - (v / peak) * plotH;
+
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img',
+    'aria-label': `Bounce rate per day against a ${pct(threshold)} threshold`,
+  });
+  for (let i = 0; i <= 2; i += 1) {
+    const value = (peak / 2) * i;
+    node.append(svg('line', { x1: PAD_L, y1: y(value), x2: W, y2: y(value), class: 'c-grid' }));
+    node.append(svgText(PAD_L - 6, y(value) + 4, pct(value), 'c-label', 'end'));
+  }
+  node.append(svg('line', {
+    x1: PAD_L, y1: y(threshold), x2: W, y2: y(threshold), class: 'c-threshold',
+  }));
+  node.append(svgText(W - 4, y(threshold) - 5, `pauses at ${pct(threshold)}`, 'c-label', 'end'));
+
+  const step = (W - PAD_L) / Math.max(1, active.length - 1);
+  const points = active.map((d, i) => `${PAD_L + i * step},${y(rate(d))}`).join(' ');
+  node.append(svg('polyline', { points, class: 'c-line', fill: 'none' }));
+
+  const worst = active.reduce((a, b) => (rate(b) > rate(a) ? b : a));
+  return el('div', {},
+    node,
+    el('p', { className: 'note' },
+      `Worst day ${worst.day} at ${pct(rate(worst))}.`
+      + ` The send worker pauses everything above ${pct(threshold)}.`));
+}

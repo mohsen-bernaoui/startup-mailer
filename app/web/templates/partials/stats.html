@@ -69,6 +69,13 @@
         <p class="note">Volume and outcome in the same bar, so a busy week that
            produced nothing is visibly different from a quiet one.</p>
         <div id="st-chart"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Deliverability</h2>
+        <p class="note">The number that pauses every campaign, before it fires. Until
+           now the first you heard of a bounce spike was the pause itself.</p>
+        <div id="st-deliverability"></div>
         <details class="mt-4">
           <summary>Show the daily numbers</summary>
           <div id="st-days" class="wide-scroll mt-3"></div>
@@ -91,6 +98,14 @@
         <p class="note">Which file actually produces replies, not just volume.
            An address found in two files counts under whichever was read first.</p>
         <div id="st-source-chart"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Which file is poisoning the list</h2>
+        <p class="note">The same question with the other sign. A scraped file full of
+           dead addresses is the most likely way this account gets suspended, and
+           bounces were never counted per file.</p>
+        <div id="st-bounce-source"></div>
         <details class="mt-4">
           <summary>Show every file</summary>
           <div class="scroll mt-3" id="st-sources"></div>

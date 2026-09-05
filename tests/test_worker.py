@@ -520,3 +520,50 @@ class TestANotificationIsNotRepeated:
         with app_db.session_scope() as session:
             fresh._announce_cap(session, _now(), "10/10")
         assert sent == []
+
+
+class TestTheCapSaysWhatTheDayProduced:
+    """"Daily allowance reached - 10/10" said only that sending had stopped.
+
+    It arrives once a day, at the moment there is nothing left to do until
+    tomorrow, which makes it the one notification that should carry the day's
+    figures - and it was the one carrying none.
+    """
+
+    def test_it_reports_the_day(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(text)  # type: ignore[assignment]
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, _now(), "10/10")
+        assert "Daily allowance reached - 10/10" in sent[0]
+        assert "Today:" in sent[0] and "sent" in sent[0] and "bounced" in sent[0]
+
+    def test_it_reports_the_replies_even_at_zero(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """Replies take days. A line that states the number honestly every
+        evening is what stops a zero on day three reading as failure."""
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(text)  # type: ignore[assignment]
+        with app_db.session_scope() as session:
+            worker._announce_cap(session, _now(), "10/10")
+        assert "0 replies" in sent[0]
+
+    def test_it_reports_how_far_through_the_campaign_is(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(text)  # type: ignore[assignment]
+        with app_db.session_scope() as session:
+            campaign = Campaign(name="JAGOS", state="running")
+            session.add(campaign)
+            session.flush()
+            worker._announce_cap(session, _now(), "10/10", campaign)
+        assert "JAGOS" in sent[0] and "to go" in sent[0]
+
+    def test_it_is_still_announced_only_once_a_day(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
+        """The longer message must not have cost the dedup."""
+        sent: list[str] = []
+        worker._notify_soon = lambda kind, text, severity=None: sent.append(text)  # type: ignore[assignment]
+        with app_db.session_scope() as session:
+            for _ in range(3):
+                worker._announce_cap(session, _now(), "10/10")
+        assert len(sent) == 1

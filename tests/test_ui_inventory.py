@@ -818,3 +818,48 @@ class TestTheAccessibilityFixesHold:
         which defeats the point of having it."""
         block = CSS.split(".sr-only {")[1].split("}")[0]
         assert "clip-path" in block and "display: none" not in block
+
+
+class TestTheBounceChartsExist:
+    """Bounces were counted globally and nowhere else.
+
+    Which scraped file produces dead addresses, and whether the rate is climbing
+    toward the one that pauses everything, were both unanswerable - and a bad
+    file is the most likely way this account gets suspended.
+    """
+
+    @pytest.mark.parametrize("container", ["st-bounce-source", "st-deliverability"])
+    def test_each_new_chart_has_somewhere_to_render(self, container: str) -> None:
+        assert f'id="{container}"' in HTML
+        assert f"$('{container}')" in JS
+
+    def test_the_threshold_comes_from_the_server(self) -> None:
+        """A limit typed twice is a chart that can disagree with the worker that
+        enforces it."""
+        assert "bounce_threshold" in JS
+
+    def test_the_per_file_table_reports_bounces(self) -> None:
+        assert "row.bounce_rate" in JS and "row.bounced" in JS
+
+    def test_the_daily_panel_shows_numbers_not_blocks(self) -> None:
+        """It was a row of block characters scaled to the busiest day, directly
+        under a real chart of the same series - so the one thing it could add,
+        the figures, was the one thing it did not show."""
+        assert "'█'.repeat" not in JS
+        assert "Sending by day" in JS
+
+    def test_the_daily_panel_marks_the_capped_days(self) -> None:
+        """A short day means one thing if the allowance ran out and quite
+        another if the queue did."""
+        assert "daily cap reached" in JS and "d.capped" in JS
+
+    def test_the_variant_chart_is_not_drawn_twice(self) -> None:
+        """It was on the dashboard and on Stats. Only the Stats one narrows with
+        the filters, so the pair could disagree about the same campaign."""
+        assert 'id="chart-variants"' not in HTML
+        assert 'id="st-variants"' in HTML
+
+    def test_where_the_list_stands_is_kept_on_the_dashboard(self) -> None:
+        """Not a duplicate: it covers the whole corpus, including the addresses
+        never contacted, which the funnel does not describe."""
+        assert 'id="chart-statuses"' in HTML

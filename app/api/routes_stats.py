@@ -34,6 +34,7 @@ from app.db.repositories import (
     variant_performance,
 )
 from app.sending import policy
+from app.sending.policy import HealthLimits
 
 router = APIRouter(tags=["stats"])
 
@@ -61,9 +62,16 @@ def stats(
     fetch those from ``/dashboard``, which knows nothing about any filter, so
     narrowing the tables left the charts above them showing everything.
     """
-    return send_stats(
-        session, days=days or None, campaign_id=campaign_id, step=step
-    )
+    limits = HealthLimits()
+    return {
+        **send_stats(session, days=days or None, campaign_id=campaign_id, step=step),
+        # The rate that pauses every campaign, and the sample it needs before it
+        # will act. A deliverability chart without them draws a percentage
+        # against nothing; the threshold is the only reason the number matters,
+        # and it lived in a dataclass no screen could reach.
+        "bounce_threshold": limits.max_bounce_rate,
+        "bounce_check_minimum": limits.min_sends_for_bounce_check,
+    }
 
 
 @router.get("/defaults")

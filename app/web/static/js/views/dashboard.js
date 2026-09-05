@@ -3,7 +3,7 @@ import { api } from '../core/api.js';
 import { $, el, showSkeletons, toast } from '../core/dom.js';
 import { ago, bar, countdown, emptyState, line, pct, stat } from '../core/format.js';
 import { connectStream } from '../core/stream.js';
-import { dailyChart, statusChart, variantChart } from '../lib/charts.js';
+import { dailyChart, statusChart } from '../lib/charts.js';
 import { renderSetup } from './setup.js';
 import { loadUpNext } from './upnext.js';
 
@@ -110,7 +110,6 @@ export async function loadDashboard() {
   const charts = data.charts || {};
   $('chart-daily').replaceChildren(dailyChart(charts.daily));
   $('chart-statuses').replaceChildren(statusChart(charts.statuses));
-  $('chart-variants').replaceChildren(variantChart(charts.variants));
 
   // --- follow-ups and health ----------------------------------------------
   $('dash-followups').replaceChildren(

@@ -77,6 +77,11 @@
   border-radius: 999px;
 }
 
+/* A file over the pause threshold. `.c-bounced` in charts.css sets `fill`, which
+   is the SVG property and does nothing to a span - this bar is HTML. */
+.bar > span.c-bounced { background: var(--bad); }
+
+
 .steps { display: flex; gap: var(--s2); margin-bottom: var(--s4); flex-wrap: wrap; }
 .steps span {
   padding: 4px 11px;

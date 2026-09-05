@@ -2,7 +2,16 @@ import { guard, onClick, submitting } from '../core/actions.js';
 import { api } from '../core/api.js';
 import { $, el, toast } from '../core/dom.js';
 import { pct, stat } from '../core/format.js';
-import { cumulativeChart, dailyChart, funnelChart, sourceChart, stepChart, variantChart } from '../lib/charts.js';
+import {
+  bounceSourceChart,
+  cumulativeChart,
+  dailyChart,
+  deliverabilityChart,
+  funnelChart,
+  sourceChart,
+  stepChart,
+  variantChart,
+} from '../lib/charts.js';
 import { renderStatus } from './campaign/index.js';
 
 /* ------------------------------------------------------------------ stats */
@@ -36,12 +45,20 @@ export async function loadStats() {
   // would have left the charts above them showing everything, and the chart is
   // the more prominent of the two.
   const data = await api(`/stats?${statsQuery()}`);
+  // The rate that pauses every campaign, from the server rather than a
+  // number typed twice: a threshold the chart disagrees with is worse
+  // than no threshold drawn at all.
+  const threshold = data.bounce_threshold ?? 0.2;
   $('st-scope').textContent = statsScope();
   $('st-chart').replaceChildren(dailyChart(data.daily));
   $('st-variants').replaceChildren(variantChart(data.variants));
   $('st-funnel').replaceChildren(funnelChart(data));
   $('st-steps').replaceChildren(stepChart(data.by_step));
   $('st-source-chart').replaceChildren(sourceChart(data.by_source));
+  $('st-bounce-source').replaceChildren(
+    bounceSourceChart(data.by_source, threshold));
+  $('st-deliverability').replaceChildren(
+    deliverabilityChart(data.daily, threshold));
   $('st-cumulative').replaceChildren(
     cumulativeChart(data.daily, data.list_total));
   await showStatsCampaign();
@@ -71,19 +88,38 @@ export async function loadStats() {
            'Nothing sent yet. Enable A/B on a campaign to compare two variants.'),
   );
 
-  const max = Math.max(1, ...data.by_day.map((d) => d.count));
-  $('st-days').replaceChildren(...data.by_day.map((d) => el('div', { className: 'mono' },
-    `${d.day}  ${'█'.repeat(Math.round((d.count / max) * 40))} ${d.count}`)));
+  // The numbers, not a second drawing of them. This was a row of block
+  // characters scaled to the busiest day, sitting directly under a real chart
+  // of the same series - so the one thing the panel could add, the actual
+  // figures, was the one thing it did not show. `capped` marks the days that
+  // stopped because the allowance ran out rather than because the queue did,
+  // which is the difference between a short day and a finished one.
+  $('st-days').replaceChildren(el('table', { 'aria-label': 'Sending by day' },
+    el('thead', {}, el('tr', {},
+      el('th', {}, 'Day'), el('th', {}, 'Sent'), el('th', {}, 'Bounced'),
+      el('th', {}, 'Replies'), el('th', {}, ''))),
+    el('tbody', {}, ...(data.daily || [])
+      .filter((d) => d.sent || d.bounced || d.replied)
+      .reverse()
+      .map((d) => el('tr', {},
+        el('td', { className: 'mono' }, d.day),
+        el('td', {}, d.sent),
+        el('td', { className: d.bounced ? 'warn' : '' }, d.bounced || '-'),
+        el('td', {}, d.replied || '-'),
+        el('td', { className: 'note' }, d.capped ? 'daily cap reached' : ''))))));
 
   $('st-sources').replaceChildren(el('table', { 'aria-label': 'Results by source file' },
     el('thead', {}, el('tr', {},
-      el('th', {}, 'Source'), el('th', {}, 'Sent'),
-      el('th', {}, 'Replies'), el('th', {}, 'Rate'))),
-    el('tbody', {}, ...data.by_source.map((s) => el('tr', {},
-      el('td', { className: 'note' }, s.source),
-      el('td', {}, s.sent),
-      el('td', {}, s.replied),
-      el('td', {}, pct(s.reply_rate)))))));
+      el('th', {}, 'Source'), el('th', {}, 'Sent'), el('th', {}, 'Replies'),
+      el('th', {}, 'Reply rate'), el('th', {}, 'Bounced'), el('th', {}, 'Bounce rate'))),
+    el('tbody', {}, ...data.by_source.map((row) => el('tr', {},
+      el('td', { className: 'note' }, row.source),
+      el('td', {}, row.sent),
+      el('td', {}, row.replied),
+      el('td', {}, pct(row.reply_rate)),
+      el('td', { className: row.bounced ? 'warn' : '' }, row.bounced || '-'),
+      el('td', { className: row.bounce_rate >= threshold ? 'warn' : '' },
+         pct(row.bounce_rate)))))));
 }
 
 /* The campaign's own status and controls, on the screen that reports on it.
