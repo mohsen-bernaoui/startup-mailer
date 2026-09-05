@@ -32,7 +32,14 @@ from sqlalchemy.orm import Session
 
 from app.db.models import QueueEntry, QueueState, Recipient, RecipientStatus, Send, SendStatus
 from app.db.repositories import next_send_step, record_event
-from app.inbox.client import ImapError, fetch, mailbox, search_since, sent_folder
+from app.inbox.client import (
+    ImapError,
+    fetch,
+    mailbox,
+    search_since,
+    sent_folder,
+    subject_of,
+)
 from app.logging import get_logger
 from app.settings import NOTIFICATION_HEADER, Settings
 
@@ -162,7 +169,7 @@ def reconcile(session: Session, settings: Settings, *, apply: bool = False) -> R
                     Unrecorded(
                         email=address,
                         sent_at=_sent_at(message),
-                        subject=str(message.get("Subject", ""))[:120],
+                        subject=subject_of(message)[:120],
                     )
                 )
                 if apply:

@@ -26,12 +26,17 @@ from app.db.models import (
     Source,
     Template,
 )
-from app.db.repositories import daily_activity, send_stats, variant_performance
+from app.db.repositories import (
+    daily_activity,
+    recent_bounce_rate,
+    send_stats,
+    variant_performance,
+)
 from tests.ui_source import JS
 
 #: Every key of the payload that carries a number narrowed by the filters. A new
 #: one added here without wiring the filter through fails `test_every_number`.
-NARROWED = ("sent_total", "replied", "bounced")
+NARROWED = ("sent_total", "contacted", "replied", "bounced")
 
 
 @pytest.fixture
@@ -177,9 +182,15 @@ class TestEveryOutputRespectsEveryFilter:
 
 
 class TestTheRatesShareADenominator:
-    def test_both_rates_are_over_the_filtered_sent_total(self, corpus) -> None:  # type: ignore[no-untyped-def]
-        """`bounce_rate` used to be a windowed numerator over a lifetime
-        denominator - a ratio of two different populations."""
+    def test_both_rates_are_over_the_people_contacted(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """`bounce_rate` was a windowed numerator over a lifetime denominator,
+        and then a count of people over a count of *messages*.
+
+        Both rates now divide by `contacted`. A recipient with an initial and two
+        follow-ups is three send rows and one person; dividing bounced people by
+        sent messages made the same bad list look better the longer it had been
+        followed up.
+        """
         app_db, _ = corpus
         with app_db.session_scope() as session:
             for stats in (
@@ -187,11 +198,29 @@ class TestTheRatesShareADenominator:
                 send_stats(session, days=30),
                 send_stats(session, days=None, step=0),
             ):
-                total = stats["sent_total"]
-                if not total:
+                people = stats["contacted"]
+                if not people:
                     continue
-                assert stats["reply_rate"] == pytest.approx(stats["replied"] / total, abs=1e-4)
-                assert stats["bounce_rate"] == pytest.approx(stats["bounced"] / total, abs=1e-4)
+                assert stats["reply_rate"] == pytest.approx(stats["replied"] / people, abs=1e-4)
+                assert stats["bounce_rate"] == pytest.approx(stats["bounced"] / people, abs=1e-4)
+
+    def test_contacted_never_exceeds_messages_sent(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """One person can receive several messages; nobody receives less than
+        one. If this inverts, the two counts have been swapped somewhere."""
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            stats = send_stats(session, days=None)
+            assert 0 < stats["contacted"] <= stats["sent_total"]
+
+    def test_the_auto_pause_check_counts_the_same_way(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """The threshold that pauses a campaign has to mean the number on the
+        screen. It counted send rows while the screens counted people, so the
+        same list read safer to the guard than to the operator."""
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            bounced, contacted = recent_bounce_rate(session, hours=24 * 3650)
+            stats = send_stats(session, days=None)
+            assert (bounced, contacted) == (stats["bounced"], stats["contacted"])
 
 
 class TestTheChartsNarrowWithTheTables:
@@ -275,3 +304,90 @@ class TestTheQueriesRunOnPostgresToo:
 
         compiled = select(_STEP_GROUP).compile(dialect=postgresql.dialect())
         assert "CASE" in str(compiled)
+
+
+class TestABounceBelongsToACampaign:
+    """A bounce was recorded with no campaign, so every per-campaign figure
+    excluded it: the rate read 0.0% however many addresses had died, and the
+    funnel - which draws Delivered as sent minus bounced - showed no leak."""
+
+    def _bounced(self, session, campaign_id: int, email: str = "dead@gone.tn"):  # type: ignore[no-untyped-def]
+        from app.db.models import Recipient, RecipientStatus, Send, SendStatus
+        from app.inbox.bounces import BounceReport, _apply
+
+        local, domain = email.split("@")
+        recipient = Recipient(
+            email=email, domain=domain, local_part=local,
+            quality="clean", status=RecipientStatus.SENT.value,
+        )
+        session.add(recipient)
+        session.flush()
+        session.add(
+            Send(
+                recipient_id=recipient.id, campaign_id=campaign_id, step=0,
+                status=SendStatus.SENT.value, sent_at=datetime.now(),
+            )
+        )
+        session.flush()
+        _apply(session, email, permanent=True, report=BounceReport())
+        session.flush()
+        return recipient
+
+    def test_the_bounce_carries_the_campaign_of_the_message_that_bounced(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Send, SendStatus
+
+        app_db, ids = corpus
+        with app_db.session_scope() as session:
+            recipient = self._bounced(session, ids["new"])
+            row = (
+                session.query(Send)
+                .filter(Send.recipient_id == recipient.id,
+                        Send.status == SendStatus.BOUNCED.value)
+                .one()
+            )
+            assert row.campaign_id == ids["new"], "the bounce has no campaign"
+
+    def test_the_campaign_bounce_rate_is_no_longer_zero(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        app_db, ids = corpus
+        with app_db.session_scope() as session:
+            self._bounced(session, ids["new"])
+            stats = send_stats(session, days=None, campaign_id=ids["new"])
+        assert stats["bounced"] == 1
+        assert stats["bounce_rate"] > 0
+
+    def test_the_funnel_can_show_a_leak(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """`funnelChart` computes delivered as sent minus bounced. With the
+        bounce unattributed that subtraction was always zero, so the one chart
+        whose whole purpose is showing where the list leaks drew a straight
+        line."""
+        app_db, ids = corpus
+        with app_db.session_scope() as session:
+            self._bounced(session, ids["new"])
+            stats = send_stats(session, days=None, campaign_id=ids["new"])
+        delivered = stats["contacted"] - stats["bounced"]
+        assert delivered < stats["contacted"]
+
+    def test_a_bounce_with_no_prior_send_is_left_alone(self, corpus) -> None:  # type: ignore[no-untyped-def]
+        """Attribution guesses nothing. An address that bounced without a send
+        row to point at keeps a null campaign rather than being attached to
+        whichever campaign happens to be running."""
+        from app.db.models import Recipient, RecipientStatus, Send, SendStatus
+        from app.inbox.bounces import BounceReport, _apply
+
+        app_db, _ = corpus
+        with app_db.session_scope() as session:
+            orphan = Recipient(
+                email="never@sent.tn", domain="sent.tn", local_part="never",
+                quality="clean", status=RecipientStatus.SENT.value,
+            )
+            session.add(orphan)
+            session.flush()
+            _apply(session, "never@sent.tn", permanent=True, report=BounceReport())
+            session.flush()
+            row = (
+                session.query(Send)
+                .filter(Send.recipient_id == orphan.id,
+                        Send.status == SendStatus.BOUNCED.value)
+                .one()
+            )
+            assert row.campaign_id is None

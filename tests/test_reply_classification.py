@@ -151,3 +151,49 @@ class TestOrderOfJudgement:
                 "> Objet: Candidature - opportunités\n"
                 "> Nous ne donnons pas suite\n")
         assert kind(body) == ReplyKind.UNKNOWN.value
+
+
+class TestTheSubjectIsReadable:
+    """Headers carry non-ASCII as RFC 2047 encoded words, so every accented
+    subject in this corpus arrived as `=?Windows-1252?Q?R=E9ponse...`.
+
+    Read raw it matches nothing, which meant the classifier searched the subject
+    and could never see a French one. The out-of-office that started all this was
+    caught only because it also carried an `Auto-Submitted` header; a refusal
+    whose phrase sits in the subject would have been missed entirely.
+    """
+
+    def _message(self, raw_subject: str):  # type: ignore[no-untyped-def]
+        from email import message_from_string
+
+        return message_from_string(f"Subject: {raw_subject}\n\nCordialement.")
+
+    def test_an_encoded_subject_is_decoded(self) -> None:
+        from app.inbox.client import subject_of
+
+        got = subject_of(self._message("=?Windows-1252?Q?R=E9ponse_automatique?="))
+        assert got.startswith("R") and "=?" not in got
+
+    def test_a_refusal_in_the_subject_alone_is_found(self) -> None:
+        """The body says only "Cordialement." - everything that decides this is
+        in the subject."""
+        from app.inbox.client import subject_of
+
+        raw = "=?UTF-8?Q?Votre_candidature_n=27a_pas_=C3=A9t=C3=A9_retenue?="
+        assert kind("Cordialement.", subject=raw) == ReplyKind.UNKNOWN.value
+        assert kind("Cordialement.", subject=subject_of(self._message(raw))) == \
+            ReplyKind.REFUSAL.value
+
+    def test_a_malformed_encoding_falls_back_rather_than_dropping_it(self) -> None:
+        """A subject that will not decode is a nuisance; a message discarded
+        because its subject would not decode is a lost reply."""
+        from app.inbox.client import subject_of
+
+        assert subject_of(self._message("=?BROKEN?X?zzz?=")) == "=?BROKEN?X?zzz?="
+
+    def test_a_missing_subject_is_empty_not_an_error(self) -> None:
+        from email import message_from_string
+
+        from app.inbox.client import subject_of
+
+        assert subject_of(message_from_string("body only")) == ""

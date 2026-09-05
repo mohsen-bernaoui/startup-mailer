@@ -443,22 +443,37 @@ def send_stats(
     # corpus appears in more than one file, so crediting every one of them would
     # make the column overcount the total - and would silently change the `Sent`
     # number already on screen.
+    # Bounces per file as well as replies. Which file is worth re-scraping and
+    # which one is poisoning the list are the same question asked twice, and only
+    # half of it could be answered: a scraped file full of dead addresses is the
+    # single most likely way this account gets suspended, and nothing counted
+    # them per file.
+    #
+    # Counted over people rather than send rows, matching `bounce_rate` above.
     by_source = [
         {
             "source": filename or "unknown",
             "sent": sent,
+            "contacted": people,
             "replied": replied_here,
-            "reply_rate": round(replied_here / sent, 4) if sent else 0.0,
+            "bounced": bounced_here,
+            "reply_rate": round(replied_here / people, 4) if people else 0.0,
+            "bounce_rate": round(bounced_here / people, 4) if people else 0.0,
         }
-        for filename, sent, replied_here in session.execute(
+        for filename, sent, people, replied_here, bounced_here in session.execute(
             select(
                 Source.filename,
                 func.count(Send.id),
-                func.coalesce(
-                    func.sum(
-                        case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
-                    ),
-                    0,
+                func.count(func.distinct(Send.recipient_id)),
+                func.count(
+                    func.distinct(
+                        case((Recipient.status == RecipientStatus.REPLIED.value, Recipient.id))
+                    )
+                ),
+                func.count(
+                    func.distinct(
+                        case((Recipient.status == RecipientStatus.BOUNCED.value, Recipient.id))
+                    )
                 ),
             )
             .join(Recipient, Send.recipient_id == Recipient.id)
@@ -523,7 +538,27 @@ def send_stats(
     sent_total = int(
         session.execute(select(func.count(Send.id)).where(*sent_only)).scalar_one()
     )
-    bounced = by_status.get(SendStatus.BOUNCED.value, 0)
+    # People, not send rows. `sent_total` counts messages - a recipient with an
+    # initial and two follow-ups is three of them - and that is the right
+    # denominator for "how much mail went out" and the wrong one for every rate
+    # about what happened to a person.
+    contacted = int(
+        session.execute(
+            select(func.count(func.distinct(Send.recipient_id))).where(*sent_only)
+        ).scalar_one()
+    )
+    # Bounced addresses, counted the same way, so the numerator and denominator
+    # are the same kind of thing. Three surfaces used to divide three different
+    # numerators by three different denominators and print all of them as "bounce
+    # rate": send rows here, people on the dashboard, and the last hour's send
+    # rows in the auto-pause check.
+    bounced = int(
+        session.execute(
+            select(func.count(func.distinct(Send.recipient_id))).where(
+                *where, Send.status == SendStatus.BOUNCED.value
+            )
+        ).scalar_one()
+    )
 
     return {
         "by_status": by_status,
@@ -547,10 +582,15 @@ def send_stats(
         ),
         "replied": replied,
         "bounced": bounced,
-        # Both rates over the same denominator. `bounce_rate` used to divide a
-        # windowed numerator by a lifetime one.
-        "reply_rate": round(replied / sent_total, 4) if sent_total else 0.0,
-        "bounce_rate": round(bounced / sent_total, 4) if sent_total else 0.0,
+        #: People written to, which is what both rates below divide by.
+        "contacted": contacted,
+        # Both rates over people, not send rows. `bounce_rate` used to divide a
+        # windowed numerator by a lifetime one; then it divided bounced people by
+        # sent *messages*, so a list that got two follow-ups each looked half as
+        # bad as the same list with none. A bounce is a property of an address:
+        # someone who bounces bounces once however often they were written to.
+        "reply_rate": round(replied / contacted, 4) if contacted else 0.0,
+        "bounce_rate": round(bounced / contacted, 4) if contacted else 0.0,
         "filters": {"days": days, "campaign_id": campaign_id, "step": step},
     }
 
@@ -639,18 +679,26 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
 
 
 def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
-    """``(bounced, sent)`` in the last ``hours``, for the auto-pause check."""
+    """``(bounced, contacted)`` in the last ``hours``, for the auto-pause check.
+
+    People, not send rows, and the same pair `send_stats` divides - so the
+    threshold that pauses a campaign means the number the screens show. It used
+    to count send rows, which made the check read lower than the dashboard by
+    exactly the follow-up ratio: the same bad list looked safer the longer it had
+    been running.
+    """
     since = datetime.now() - timedelta(hours=hours)
-    rows: dict[str, int] = dict(
-        session.execute(
-            select(Send.status, func.count(Send.id))
-            .where(Send.sent_at >= since)
-            .group_by(Send.status)
+
+    def people(status: str) -> int:
+        return int(
+            session.execute(
+                select(func.count(func.distinct(Send.recipient_id))).where(
+                    Send.sent_at >= since, Send.status == status
+                )
+            ).scalar_one()
         )
-        .tuples()
-        .all()
-    )
-    return rows.get(SendStatus.BOUNCED.value, 0), rows.get(SendStatus.SENT.value, 0)
+
+    return people(SendStatus.BOUNCED.value), people(SendStatus.SENT.value)
 
 
 # --- dashboard -------------------------------------------------------------

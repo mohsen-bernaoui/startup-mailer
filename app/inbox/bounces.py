@@ -198,9 +198,31 @@ def _apply(session: Session, address: str, permanent: bool, report: BounceReport
 
     recipient.status = RecipientStatus.BOUNCED.value
     followups.cancel_for(session, recipient.id, "bounced")
+
+    # A bounce belongs to the message that bounced. Written without one, the row
+    # had no campaign, so `send_filters(campaign_id=...)` excluded every bounce
+    # from every per-campaign figure - a campaign's bounce rate was always 0.0%,
+    # and the funnel chart, which draws Delivered as sent minus bounced, showed
+    # no leak at all. The step and the template come along for the same reason:
+    # a bounce on a follow-up is a fact about that follow-up.
+    origin = (
+        session.execute(
+            select(Send)
+            .where(
+                Send.recipient_id == recipient.id,
+                Send.status == SendStatus.SENT.value,
+            )
+            .order_by(Send.sent_at.desc())
+        )
+        .scalars()
+        .first()
+    )
     session.add(
         Send(
             recipient_id=recipient.id,
+            campaign_id=origin.campaign_id if origin else None,
+            template_id=origin.template_id if origin else None,
+            step=origin.step if origin else 0,
             status=SendStatus.BOUNCED.value,
             smtp_response="bounce detected via IMAP",
         )

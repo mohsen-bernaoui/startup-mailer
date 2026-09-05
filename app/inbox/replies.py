@@ -32,6 +32,7 @@ from app.inbox.client import (
     is_own_mail,
     mailbox,
     search_since,
+    subject_of,
 )
 from app.logging import get_logger
 from app.sending import followups
@@ -411,7 +412,7 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
                     report.unmatched.append(sender)
                     continue
 
-                subject = str(message.get("Subject", ""))
+                subject = subject_of(message)
                 headers = {k.lower(): str(v) for k, v in message.items()}
                 text = body_text(message)
 

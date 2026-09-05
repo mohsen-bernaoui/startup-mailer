@@ -8,6 +8,7 @@ import imaplib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import parseaddr
 
@@ -125,6 +126,28 @@ def is_own_mail(message: Message, settings: Settings) -> bool:
         return False
     own = {a.strip().lower() for a in (settings.gmail_user, settings.reply_to) if a.strip()}
     return sender in own
+
+
+def subject_of(message: Message) -> str:
+    """The Subject header as text a person - or a regex - can read.
+
+    Mail headers carry non-ASCII in RFC 2047 encoded words, so a French subject
+    arrives as `=?Windows-1252?Q?R=E9ponse_automatique...`. Read raw, every
+    accented subject in this corpus is invisible: the reply classifier searches
+    the subject and matched none of them, and an out-of-office was only ever
+    caught because it also carried an `Auto-Submitted` header. The stored
+    subject was unreadable for the same reason.
+
+    Decoding cannot be allowed to fail. A malformed encoded word is a reason to
+    fall back to the raw header, not to abandon a message that may be a reply.
+    """
+    raw = message.get("Subject")
+    if not raw:
+        return ""
+    try:
+        return str(make_header(decode_header(str(raw)))).strip()
+    except (UnicodeDecodeError, LookupError, ValueError):
+        return str(raw).strip()
 
 
 def body_text(message: Message, limit: int = 20000) -> str:
