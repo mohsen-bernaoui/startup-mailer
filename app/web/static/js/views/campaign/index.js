@@ -277,7 +277,7 @@ async function renderReport(c) {
           + `${r.followups.sent} sent, ${r.followups.cancelled} cancelled.`)
       : '',
     rows.length > 1
-      ? el('div', { className: 'wide-scroll mt-3' }, el('table', { 'aria-label': 'Send list' },
+      ? el('div', { className: 'wide-scroll mt-3' }, el('table', { 'aria-label': 'Reply rate by message variant' },
           el('thead', {}, el('tr', {},
             ...['Message', 'Variant', 'Sent', 'Replies', 'Rate'].map((h) => el('th', {}, h)))),
           el('tbody', {}, ...rows.map((v) => el('tr', {},

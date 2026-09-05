@@ -145,7 +145,7 @@ onClick('q-show', async () => {
   const result = await api(`/campaigns/${state.campaignId}/queue`);
   const box = $('q-out');
   box.style.display = 'block';
-  box.replaceChildren(el('table', { 'aria-label': 'Reply rate by message' },
+  box.replaceChildren(el('table', { 'aria-label': 'Send list in order' },
     el('thead', {}, el('tr', {},
       el('th', {}, '#'), el('th', {}, 'Email'), el('th', {}, 'Quality'), el('th', {}, 'State'))),
     el('tbody', {}, ...result.queue.map((q) => el('tr', {},

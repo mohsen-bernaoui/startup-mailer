@@ -863,3 +863,63 @@ class TestTheBounceChartsExist:
         """Not a duplicate: it covers the whole corpus, including the addresses
         never contacted, which the funnel does not describe."""
         assert 'id="chart-statuses"' in HTML
+
+
+#: Each table's accessible name, paired with a column heading only that table
+#: has. A name is checked against its own contents rather than merely existing,
+#: because the failure this catches is not a missing label but a wrong one.
+TABLE_LABELS = (
+    ("Reply rate by message variant", "Rate"),
+    ("Messages in rotation", "Approval"),
+    ("Send list in order", "Quality"),
+    ("Source files", "Will send"),
+    ("Addresses in this file", "What was in the file"),
+    ("Source files and extraction status", "Last read"),
+    ("Reply rate by template variant", "Reply rate"),
+    ("Sending by day", "Bounced"),
+    ("Results by source file", "Bounce rate"),
+    ("Message approval status", "Last tested"),
+    ("Messages going out next", "Address"),
+)
+
+
+class TestEveryTableIsNamedForWhatItHolds:
+    """A bulk pass named thirteen tables and put three of the names on the wrong
+    ones - two of them swapped, so the queue announced itself as reply rates and
+    the reply-rate table as the queue.
+
+    That is worse than leaving them unnamed. An unlabelled table makes a screen
+    reader user read the columns; a mislabelled one tells them not to bother.
+    Checking that a name exists would have passed on all thirteen, so each name
+    is tied here to a heading only its own table carries.
+    """
+
+    @pytest.mark.parametrize(("label", "column"), TABLE_LABELS)
+    def test_the_name_matches_the_contents(self, label: str, column: str) -> None:
+        marker = f"'aria-label': '{label}'"
+        assert marker in JS, f"no table is named {label!r}"
+        after = JS.split(marker, 1)[1][:600]
+        assert f"'{column}'" in after, (
+            f"{label!r} is not on the table with a {column!r} column"
+        )
+
+    def test_no_two_tables_share_a_name(self) -> None:
+        """Two tables with one name is the shape the swap left behind."""
+        names = re.findall(r"el\('table', \{ 'aria-label': '([^']+)' \}", JS)
+        duplicates = {n for n in names if names.count(n) > 1}
+        assert not duplicates, f"tables sharing a name: {sorted(duplicates)}"
+
+    def test_every_table_built_in_js_is_named(self) -> None:
+        built = JS.count("el('table'")
+        named = JS.count("el('table', { 'aria-label'")
+        assert named == built, f"{built - named} unnamed tables"
+
+
+class TestTheStatsControlsExplainThemselves:
+    def test_they_use_the_same_gate_as_the_campaign_screen(self) -> None:
+        """These were left on `disabled` plus `title` when the campaign screen
+        moved to `setGate`, so the same three controls answered on one screen and
+        stayed silent on the other."""
+        block = JS.split("async function showStatsCampaign(", 1)[1].split("\n}", 1)[0]
+        assert "setGate(" in block
+        assert ".disabled = " not in block and ".title = " not in block

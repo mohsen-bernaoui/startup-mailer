@@ -277,6 +277,22 @@ def create_app() -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
+        # `no-cache` means "revalidate before use", not "do not store". Without
+        # it a browser applies heuristic freshness and may serve a stored copy
+        # without asking - which is how a deploy left one running the previous
+        # version of the console against the current API, calling for a payload
+        # key that had been removed and an element that no longer existed.
+        #
+        # The console is twenty-six ES modules, each cached on its own, so the
+        # failure is worse than a stale bundle: a browser can end up running some
+        # new modules and some old ones, a state that matches no commit and
+        # reproduces nowhere.
+        #
+        # Nothing served here benefits from being used unchecked - the API is
+        # live data, the page is composed per request, and the modules change
+        # whenever the product does. StaticFiles already sends an ETag, so
+        # revalidation is a 304 with no body.
+        response.headers["Cache-Control"] = "no-cache"
         return response
 
     app.include_router(api_router)

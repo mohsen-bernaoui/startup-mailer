@@ -1,6 +1,6 @@
 import { guard, onClick, submitting } from '../core/actions.js';
 import { api } from '../core/api.js';
-import { $, el, toast } from '../core/dom.js';
+import { $, el, setGate, toast } from '../core/dom.js';
 import { pct, stat } from '../core/format.js';
 import {
   bounceSourceChart,
@@ -74,7 +74,7 @@ export async function loadStats() {
   // Which pitch actually works. Without this the variant column was decoration.
   $('st-templates').replaceChildren(
     (data.by_template || []).length
-      ? el('table', { 'aria-label': 'Sends per day' },
+      ? el('table', { 'aria-label': 'Reply rate by template variant' },
           el('thead', {}, el('tr', {},
             el('th', {}, 'Template'), el('th', {}, 'Variant'),
             el('th', {}, 'Sent'), el('th', {}, 'Replies'), el('th', {}, 'Reply rate'))),
@@ -150,10 +150,14 @@ async function showStatsCampaign() {
     'st-resume': campaign.state === 'paused',
     'st-stop': !['done', 'stopped', 'draft'].includes(campaign.state),
   };
+  // `setGate`, not `disabled` plus a `title`. A disabled element is out of the
+  // tab order and `title` never appears on touch, so the reason was unreachable
+  // for exactly the people who most need it. The campaign screen was corrected
+  // and this copy was missed, which left the same three controls explaining
+  // themselves on one screen and silent on the other.
   for (const [control, on] of Object.entries(gates)) {
-    $(control).disabled = !on;
-    $(control).title = on ? '' : `A ${campaign.state} campaign cannot be ${
-      control.split('-')[1]}d`;
+    setGate($(control), on, `A ${campaign.state} campaign cannot be ${
+      control.split('-')[1]}d`);
   }
   $('st-lifecycle-hint').textContent = campaign.state === 'paused'
     ? 'Resume re-checks every message before sending starts again.'

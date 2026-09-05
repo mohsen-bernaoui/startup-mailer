@@ -76,7 +76,12 @@ class TestDashboardShape:
         """Served with the page rather than from their own endpoint, so the
         numbers and the picture can never be a poll apart."""
         charts = client.get("/api/dashboard").json()["charts"]
-        assert {"daily", "statuses", "variants"} <= set(charts)
+        # `variants` is deliberately not here. The dashboard's copy of that chart
+        # was removed - only the Stats one narrows with the filters, so the pair
+        # could report different numbers for one campaign - and the endpoint went
+        # on building the series for every fifteen second poll with nothing to
+        # draw it. The series the dashboard actually draws is the whole set.
+        assert set(charts) == {"daily", "statuses"}
         # Every day in the window, including the empty ones: charting only the
         # days with rows draws an axis that silently skips quiet weeks.
         assert len(charts["daily"]) == 30

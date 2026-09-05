@@ -118,7 +118,37 @@ class TestSecurityHeaders:
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "no-referrer"),
             ("x-frame-options", "DENY"),
+            # Without this a browser applies heuristic freshness and may serve a
+            # stored copy without asking. The console is twenty-six separately
+            # cached ES modules, so a deploy could leave one running a mix of new
+            # and old - a state that matches no commit.
+            ("cache-control", "no-cache"),
         ],
     )
     def test_headers_are_set(self, client, header: str, value: str) -> None:  # type: ignore[no-untyped-def]
         assert client.get("/").headers[header] == value
+
+
+class TestTheBrowserRevalidates:
+    """A deploy once left a browser running the previous version of the console
+    against the current API: it called for a payload key that had been removed
+    and an element that no longer existed, and neither failure existed in any
+    commit. The modules are cached separately, so the stale state need not even
+    be self-consistent."""
+
+    @pytest.mark.parametrize(
+        "path", ["/", "/static/app.js", "/static/js/core/dom.js", "/api/stats"]
+    )
+    def test_nothing_may_be_used_without_checking(self, client, path: str) -> None:  # type: ignore[no-untyped-def]
+        assert client.get(path).headers["cache-control"] == "no-cache"
+
+    def test_revalidation_is_cheap(self, client) -> None:  # type: ignore[no-untyped-def]
+        """`no-cache` means "ask first", not "send it again". With the ETag that
+        StaticFiles already emits, the answer is a 304 with no body - which is
+        what makes this affordable on every request."""
+        first = client.get("/static/app.js")
+        etag = first.headers.get("etag")
+        assert etag, "no ETag, so revalidation would cost a full body every time"
+        again = client.get("/static/app.js", headers={"If-None-Match": etag})
+        assert again.status_code == 304
+        assert not again.content

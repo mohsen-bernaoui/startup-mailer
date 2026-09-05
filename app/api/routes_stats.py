@@ -259,10 +259,16 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         # Served with the rest of the page rather than from their own endpoint:
         # they are read on every refresh, and a second round trip would let the
         # numbers above and the picture below disagree by one poll interval.
+        #
+        # No `variants` here any more. The dashboard's copy of that chart was
+        # removed - only the one on Stats narrows with the filters, so the pair
+        # could report different numbers for one campaign - and this was left
+        # building it anyway, running `variant_performance` on every fifteen
+        # second poll for a series nothing drew. The active campaign's own
+        # variants, further down, are still read.
         "charts": {
             "daily": daily_activity(session, days=30),
             "statuses": status_breakdown(session, by_status),
-            "variants": variant_performance(session),
         },
         # --- follow-ups and health ------------------------------------------
         "followups": followup_counts(session, datetime.now()),
