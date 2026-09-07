@@ -1012,11 +1012,19 @@ def queued_campaigns(session: Session, limit: int = 5) -> list[dict[str, Any]]:
     ]
 
 
-def last_event(session: Session, kind: str) -> datetime | None:
-    """When something last happened - used for "last inbox scan"."""
-    return session.execute(
-        select(func.max(Event.ts)).where(Event.kind == kind)
-    ).scalar_one_or_none()
+def last_event(session: Session, kind: str, *, level: str | None = None) -> datetime | None:
+    """When something last happened - used for "last inbox scan".
+
+    ``level`` narrows it to scans that *worked*: a failed inbox scan records the
+    same kind at ``high``, and "when did this last succeed" is a different
+    question from "when did this last run". The reply scanner asks the first to
+    decide how far back to search; the dashboard asks the second, because a job
+    that runs and fails is still a job that ran.
+    """
+    stmt = select(func.max(Event.ts)).where(Event.kind == kind)
+    if level is not None:
+        stmt = stmt.where(Event.level == level)
+    return session.execute(stmt).scalar_one_or_none()
 
 
 def due_followups(session: Session, now: datetime, limit: int = 50) -> list[Followup]:

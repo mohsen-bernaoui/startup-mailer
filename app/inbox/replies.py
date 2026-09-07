@@ -28,9 +28,11 @@ from sqlalchemy.orm import Session
 
 from app import blocklist
 from app.db.models import Recipient, RecipientStatus, Reply, ReplyKind, Send, SendStatus
-from app.db.repositories import record_event
+from app.db.repositories import last_event, record_event
+from app.extract.tlds import is_consumer_domain
 from app.inbox.bounces import BOUNCE_SENDERS
 from app.inbox.client import (
+    LOOKBACK_DAYS,
     ImapError,
     body_text,
     fetch,
@@ -98,6 +100,10 @@ class ReplyReport:
     #: reply from a different address than the one written to - which is
     #: unanswerable unless it is recorded.
     unmatched: list[str] = field(default_factory=list)
+    #: Replies from a different person at a company we did write to. Kept
+    #: separate only so the scan event can say where they came from; they are
+    #: ordinary replies in every other respect.
+    from_colleagues: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -107,6 +113,7 @@ class ReplyReport:
             "auto_replies": self.auto_replies,
             "discarded": self.discarded,
             "unmatched": self.unmatched[:20],
+            "from_colleagues": self.from_colleagues,
             "error": self.error,
         }
 
@@ -121,6 +128,8 @@ class ReplyReport:
             parts.append(f"{len(self.opt_outs)} opt-out(s)")
         if self.auto_replies:
             parts.append(f"{self.auto_replies} automatic")
+        if self.from_colleagues:
+            parts.append(f"{len(self.from_colleagues)} from a colleague's address")
         if self.unmatched:
             parts.append(f"{len(self.unmatched)} from senders never written to")
         return "Inbox scanned: " + ", ".join(parts)
@@ -368,6 +377,62 @@ def _received_at(message: Message) -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+#: Nothing older than this is searched, however long the gap.  A database whose
+#: events have been pruned would otherwise ask Gmail for every message since the
+#: account was opened, and the answer to that is not worth the wait.
+MAX_LOOKBACK_DAYS = 90
+
+
+def _lookback_days(session: Session, settings: Settings) -> int:
+    """How far back to search, widened to cover the gap since the last good scan.
+
+    ``search_since`` always looked back exactly seven days from now, which is
+    right while the scanner is running and wrong the moment it stops. IMAP has
+    already been unreachable once here; if it stays unreachable for eight days,
+    day one is never searched by anything, ever, and a reply that arrived in it
+    is lost rather than late.
+
+    Widening is cheap because ``_store`` deduplicates on ``Message-ID``: a bigger
+    window costs some IMAP time and cannot produce a second notification for a
+    message already seen.
+    """
+    last = last_event(session, "inbox.scanned", level="info")
+    if last is None:
+        # Never scanned successfully. On a fresh install there is nothing older
+        # to find - no sends means no replies - so the default window is right,
+        # and reaching back three months to prove it is not.
+        return LOOKBACK_DAYS
+    now = datetime.now(settings.timezone).replace(tzinfo=None)
+    gap = (now - last).days + 1        # +1: IMAP's SEARCH has day granularity
+    return max(LOOKBACK_DAYS, min(gap, MAX_LOOKBACK_DAYS))
+
+
+def _colleague_at_same_domain(session: Session, sender: str) -> Recipient | None:
+    """The recipient we wrote to at this sender's company, if there is one.
+
+    We write to ``job@`` and a person answers from their own address. That reply
+    used to be dropped on the floor: no row, no notification, nothing but an
+    address in an event payload - and ``Reply.recipient_id`` is nullable
+    precisely because the model already said these must be kept.
+
+    Guarded by ``is_consumer_domain`` because the extracted list contains
+    consumer addresses. Without it, one scraped ``gmail.com`` recipient would
+    turn every personal message in this mailbox into a company reply.
+    """
+    domain = sender.rpartition("@")[2]
+    if not domain or is_consumer_domain(domain):
+        return None
+    return (
+        session.execute(
+            select(Recipient)
+            .join(Send, Send.recipient_id == Recipient.id)
+            .where(Recipient.domain == domain, Send.status == SendStatus.SENT.value)
+        )
+        .scalars()
+        .first()
+    )
+
+
 def scan_replies(session: Session, settings: Settings) -> ReplyReport:
     report = ReplyReport()
     if not settings.imap_enabled:
@@ -377,7 +442,7 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
 
     try:
         with mailbox(settings) as connection:
-            for uid in search_since(connection, "ALL"):
+            for uid in search_since(connection, "ALL", days=_lookback_days(session, settings)):
                 message = fetch(connection, uid)
                 if message is None:
                     continue
@@ -409,6 +474,13 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
                     .scalars()
                     .first()
                 )
+                if recipient is None:
+                    # Somebody else at a company we did write to. We mail `job@`
+                    # or `rh@` and a person answers from their own address; the
+                    # exact-address join called that a stranger and dropped it.
+                    recipient = _colleague_at_same_domain(session, sender)
+                    if recipient is not None:
+                        report.from_colleagues.append(sender)
                 if recipient is None:
                     # Recorded, not dropped: a reply from an address we never
                     # wrote to is usually ordinary mail, but occasionally it is

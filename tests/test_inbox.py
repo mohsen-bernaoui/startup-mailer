@@ -10,15 +10,22 @@ from __future__ import annotations
 
 import contextlib
 import email
+from datetime import datetime, timedelta
 from email.message import Message
 
 import pytest
 from sqlalchemy import select
 
-from app.db.models import Event, Recipient, RecipientStatus, Send, SendStatus
+from app.db.models import Event, Recipient, RecipientStatus, Reply, Send, SendStatus
 from app.inbox.bounces import failed_recipient
-from app.inbox.client import ImapError, body_text, is_own_mail
-from app.inbox.replies import is_auto_reply, is_opt_out, opt_out_phrase, scan_replies
+from app.inbox.client import LOOKBACK_DAYS, ImapError, body_text, is_own_mail
+from app.inbox.replies import (
+    MAX_LOOKBACK_DAYS,
+    is_auto_reply,
+    is_opt_out,
+    opt_out_phrase,
+    scan_replies,
+)
 from app.settings import NOTIFICATION_HEADER, Settings, get_settings
 
 OWN = "owner@gmail.com"
@@ -362,15 +369,16 @@ class TestTheScanIsObservable:
             assert session.get(Recipient, recipient).status == RecipientStatus.SENT.value
 
     def test_a_sender_never_written_to_is_recorded(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-        """Occasionally somebody answers from a different address than the one
-        written to, which is unanswerable unless it is written down."""
+        """Mail from a company nobody applied to is ordinary correspondence. It
+        is counted so an unexpected one can be noticed, and not stored: a scan of
+        the inbox is not a licence to copy the owner's private mail."""
         _contacted(app_db, "rh@acmetel.com.tn")
         _fake_mailbox(monkeypatch, [
-            _message("someone.else@acmetel.com.tn", "Re: application", "Thanks, interested."),
+            _message("someone.else@othercompany.tn", "Re: application", "Thanks, interested."),
         ])
         with app_db.session_scope() as session:
             report = scan_replies(session, get_settings())
-            assert report.unmatched == ["someone.else@acmetel.com.tn"]
+            assert report.unmatched == ["someone.else@othercompany.tn"]
             assert report.replies == []
 
     def test_a_real_reply_still_registers(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -464,6 +472,138 @@ class TestEveryReplyIsAnnounced:
             report = scan_replies(session, get_settings())
             assert report.opt_outs == ["rh@acmetel.com.tn"]
             assert report.replies == []
+
+
+class TestAReplyFromAnyoneAtTheCompany:
+    """We write to `job@` and a person answers from their own address.
+
+    The join was on the exact address, so that answer was a stranger: no row, no
+    notification, an entry in `unmatched` and nothing else - even though
+    `Reply.recipient_id` is nullable precisely because the model already said
+    these must be kept.
+    """
+
+    def test_a_colleague_at_the_same_company_is_a_reply(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        recipient = _contacted(app_db, "job@sampleapps.com")
+        _fake_mailbox(monkeypatch, [
+            _message("sarah@sampleapps.com", "Re: Candidature", "Etes-vous disponible jeudi ?"),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.replies == ["sarah@sampleapps.com"], "the address you would answer"
+            assert report.from_colleagues == ["sarah@sampleapps.com"]
+            assert report.unmatched == []
+            # The company answered, so the address we wrote to stops being chased.
+            assert session.get(Recipient, recipient).status == RecipientStatus.REPLIED.value
+
+    def test_it_is_stored_against_the_address_we_wrote_to(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Kept, and traceable to the application it answers."""
+        recipient = _contacted(app_db, "job@sampleapps.com")
+        _fake_mailbox(monkeypatch, [
+            _message("sarah@sampleapps.com", "Re: Candidature", "Merci, nous revenons vers vous."),
+        ])
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+            reply = session.execute(select(Reply)).scalars().one()
+            assert reply.from_email == "sarah@sampleapps.com"
+            assert reply.recipient_id == recipient
+
+    def test_a_consumer_domain_does_not_open_the_floodgates(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The extracted list contains consumer addresses. Matching on domain
+        without this would make every personal message in the mailbox a reply
+        from `gmail.com`."""
+        _contacted(app_db, "someone@gmail.com")
+        _fake_mailbox(monkeypatch, [
+            _message("mum@gmail.com", "dinner", "Are you coming on Sunday?"),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.replies == []
+            assert report.unmatched == ["mum@gmail.com"]
+            assert session.execute(select(Reply)).scalars().all() == []
+
+
+class TestTheSearchWindowCoversTheGap:
+    """`search_since` looked back exactly seven days from now, which is right
+    while the scanner runs and wrong the moment it stops. IMAP has been
+    unreachable here once already; eight days of it and day one is never searched
+    by anything, ever."""
+
+    def _days_asked_for(self, monkeypatch, messages: list[Message]) -> list[int]:  # type: ignore[no-untyped-def]
+        asked: list[int] = []
+
+        @contextlib.contextmanager
+        def fake_mailbox(_settings, folder="INBOX"):  # type: ignore[no-untyped-def]
+            yield object()
+
+        def fake_search(_c, _criteria, days=7):  # type: ignore[no-untyped-def]
+            asked.append(days)
+            return [str(i).encode() for i in range(len(messages))]
+
+        monkeypatch.setattr("app.inbox.replies.mailbox", fake_mailbox)
+        monkeypatch.setattr("app.inbox.replies.search_since", fake_search)
+        monkeypatch.setattr(
+            "app.inbox.replies.fetch", lambda _c, uid: messages[int(uid.decode())]
+        )
+        return asked
+
+    def test_the_usual_case_is_the_usual_window(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        asked = self._days_asked_for(monkeypatch, [])
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())        # records the first scan
+            scan_replies(session, get_settings())
+        assert asked == [LOOKBACK_DAYS, LOOKBACK_DAYS]
+
+    def test_a_fortnight_of_silence_is_swept_up(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        asked = self._days_asked_for(monkeypatch, [])
+        with app_db.session_scope() as session:
+            session.add(Event(
+                kind="inbox.scanned", level="info", message="ran",
+                ts=datetime.now(get_settings().timezone).replace(tzinfo=None)
+                - timedelta(days=14),
+            ))
+            session.flush()
+            scan_replies(session, get_settings())
+        assert asked == [15], "the eight days the outage hid would never be searched"
+
+    def test_a_failed_scan_does_not_count_as_covering_anything(  # type: ignore[no-untyped-def]
+        self, app_db, monkeypatch
+    ) -> None:
+        """A scanner failing every fifteen minutes writes `inbox.scanned` every
+        fifteen minutes. Reading those as progress would hold the window at seven
+        days for exactly as long as the outage lasts."""
+        asked = self._days_asked_for(monkeypatch, [])
+        now = datetime.now(get_settings().timezone).replace(tzinfo=None)
+        with app_db.session_scope() as session:
+            session.add(Event(kind="inbox.scanned", level="info", message="ok",
+                              ts=now - timedelta(days=20)))
+            session.add(Event(kind="inbox.scanned", level="high", message="failed",
+                              ts=now - timedelta(minutes=15)))
+            session.flush()
+            scan_replies(session, get_settings())
+        assert asked == [21]
+
+    def test_it_is_capped(self, app_db, monkeypatch) -> None:
+        """A database whose events were pruned should not ask Gmail for every
+        message since the account was opened."""
+        asked = self._days_asked_for(monkeypatch, [])
+        with app_db.session_scope() as session:
+            session.add(Event(
+                kind="inbox.scanned", level="info", message="ran",
+                ts=datetime.now(get_settings().timezone).replace(tzinfo=None)
+                - timedelta(days=900),
+            ))
+            session.flush()
+            scan_replies(session, get_settings())
+        assert asked == [MAX_LOOKBACK_DAYS]
+
+    def test_never_scanned_uses_the_default(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A fresh install has no sends, so it has no replies to find - reaching
+        back three months to prove that is waste, not safety."""
+        asked = self._days_asked_for(monkeypatch, [])
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+        assert asked == [LOOKBACK_DAYS]
 
 
 class TestLastInboxScanMeansWhatItSays:
