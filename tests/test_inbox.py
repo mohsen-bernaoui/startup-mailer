@@ -91,6 +91,102 @@ Content-Disposition: attachment; filename="cv.pdf"
         assert "PDF-binary-noise" not in text
 
 
+def html_message(markup: str, charset: str = "utf-8") -> Message:
+    return email.message_from_bytes(
+        f"Content-Type: text/html; charset={charset}\n\n{markup}".encode(charset)
+    )
+
+
+class TestAnHtmlBodyIsReadable:
+    """Most corporate mail is HTML, and the matchers were being handed markup.
+
+    `Votre <b>candidature</b> n'a pas été retenue.` classified as `unknown`; the
+    same sentence in plain text classified as `refusal`. One tag between two
+    words was enough. The stored body was 2,850 characters of `<div style=…>`
+    around about four hundred characters of French.
+    """
+
+    def test_the_tags_come_out(self) -> None:
+        text = body_text(html_message("<div>Bonjour,</div><div>Merci beaucoup.</div>"))
+        assert "<div" not in text
+        assert "Bonjour," in text and "Merci beaucoup." in text
+
+    def test_a_phrase_split_by_a_tag_is_whole_again(self) -> None:
+        """The specific defect: markup inside a sentence defeated every
+        pattern."""
+        from app.db.models import ReplyKind
+        from app.inbox.replies import classify_reply
+
+        text = body_text(html_message("<p>Votre <b>candidature</b> n'a pas été retenue.</p>"))
+        assert classify_reply("Re: Candidature", {}, text)[0] == ReplyKind.REFUSAL.value
+
+    def test_an_opt_out_survives_html(self) -> None:
+        """This is the part that is a promise, not a nicety. The templates say
+        replying to stop works, and it quietly depended on the sender not using
+        HTML."""
+        from app.inbox.replies import opt_out_phrase
+
+        entity = body_text(html_message("<p>Merci de nous d&eacute;sabonner.</p>"))
+        tagged = body_text(html_message("<p>Merci de nous <b>désabonner</b>.</p>"))
+        assert opt_out_phrase(entity)
+        assert opt_out_phrase(tagged)
+
+    def test_entities_become_the_characters_they_stand_for(self) -> None:
+        """`l&#39;ensemble` is what Outlook and every web form send, and an
+        apostrophe the patterns cannot see is an apostrophe that stops them
+        matching."""
+        assert "l'ensemble" in body_text(html_message("<p>l&#39;ensemble</p>"))
+
+    def test_a_stylesheet_is_not_the_message(self) -> None:
+        markup = "<head><style>.x{color:red;font-family:Arial}</style></head><p>Bonjour.</p>"
+        text = body_text(html_message(markup))
+        assert "Bonjour." in text
+        assert "color" not in text and "Arial" not in text
+
+    def test_lines_survive_so_the_quoted_history_can_be_cut(self) -> None:
+        """`_strip_quoted` works line by line. Collapsing the body to one line
+        would put our own quoted template back into every reply."""
+        text = body_text(html_message("<div>Bonjour</div><div>Merci</div>"))
+        assert text.splitlines()[0].strip() == "Bonjour"
+
+    def test_plain_text_wins_when_the_message_carries_both(self) -> None:
+        """Both parts used to be concatenated, so the body was stored twice -
+        once as prose and once as the markup saying the same thing."""
+        message = email.message_from_bytes(
+            b"""Content-Type: multipart/alternative; boundary="X"
+
+--X
+Content-Type: text/plain; charset=utf-8
+
+Bonjour, merci.
+--X
+Content-Type: text/html; charset=utf-8
+
+<div>Bonjour, merci.</div>
+--X--
+"""
+        )
+        assert body_text(message).strip() == "Bonjour, merci."
+
+    def test_a_declared_charset_is_honoured(self) -> None:
+        """A French body sent as Windows-1252 decodes to mojibake under UTF-8,
+        and mojibake matches none of the accented patterns."""
+        text = body_text(html_message("<p>Votre candidature a été reçue.</p>", "cp1252"))
+        assert "été reçue" in text
+
+    def test_markup_that_will_not_parse_is_kept_not_dropped(self) -> None:
+        """A message that will not parse may still be a reply."""
+        from app.inbox.client import html_to_text
+
+        assert "retenue" in html_to_text("<p>candidature non retenue<<<>")
+
+    def test_the_delivery_status_headers_survive_an_html_bounce(self) -> None:
+        """Bounces read this too, and the machine-readable verdict must not be
+        lost because the human half happened to be HTML."""
+        text = body_text(dsn("Address not found"))
+        assert "Status: 5.1.1" in text and "Address not found" in text
+
+
 class TestFailedRecipient:
     @pytest.mark.parametrize(
         ("name", "human"),

@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import email
 import imaplib
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import parseaddr
+from html.parser import HTMLParser
 
 from app.logging import get_logger
 from app.settings import NOTIFICATION_HEADER, Settings
@@ -150,28 +152,118 @@ def subject_of(message: Message) -> str:
         return str(raw).strip()
 
 
+class _TextExtractor(HTMLParser):
+    """Markup in, readable text out.
+
+    ``convert_charrefs`` is left on, which is what turns ``l&#39;ensemble`` back
+    into ``l'ensemble`` - and an apostrophe the matchers cannot see is an
+    apostrophe that stops them matching.
+    """
+
+    #: Content that is not the message.  A stylesheet inlined into the body is
+    #: several kilobytes of words that are not words.
+    _SILENT = frozenset({"script", "style", "head", "title"})
+    #: Tags that end a line of prose.  Without these the whole message collapses
+    #: into one line and every sentence runs into the next.
+    _BREAKS = frozenset({
+        "br", "p", "div", "tr", "li", "td", "table", "blockquote",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._silent = 0
+
+    def handle_starttag(self, tag: str, attrs: object) -> None:
+        if tag in self._SILENT:
+            self._silent += 1
+        elif tag in self._BREAKS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SILENT:
+            self._silent = max(0, self._silent - 1)
+        elif tag in self._BREAKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._silent:
+            self.parts.append(data)
+
+
+def html_to_text(markup: str) -> str:
+    """The words out of an HTML body, or the markup back if it will not parse.
+
+    Falling back to the raw document matters more than the tidy result: a
+    message that will not parse may still be a reply, and the matchers have
+    always had to cope with markup anyway.
+    """
+    parser = _TextExtractor()
+    try:
+        parser.feed(markup)
+        parser.close()
+    # Broad on purpose: a parse failure must never cost a reply.
+    except Exception as exc:
+        log.warning("inbox.html_unreadable", error=str(exc))
+        return markup
+
+    lines = [
+        # \xa0 is what `&nbsp;` becomes, and it is not a space to `\s` in every
+        # position that matters.
+        _RUNS_OF_SPACE.sub(" ", line).strip()
+        for line in "".join(parser.parts).splitlines()
+    ]
+    kept: list[str] = []
+    for line in lines:
+        if line or (kept and kept[-1]):     # at most one blank line in a row
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+_RUNS_OF_SPACE = re.compile(r"[ \t\xa0]+")
+
+#: Raw bytes read before the walk gives up.  Larger than the text budget because
+#: markup is mostly not text: an eight-kilobyte HTML mail can be four hundred
+#: characters of prose, and stopping at the text limit would cut it in half.
+#: This exists only so a pathological message cannot be walked forever.
+_RAW_CEILING = 8
+
+
 def body_text(message: Message, limit: int = 20000) -> str:
     """Flatten a message to searchable text, attachments excluded.
 
-    The ``message/delivery-status`` case is the one that matters and the one that
-    was missing.  That part holds the machine-readable verdict of a bounce -
-    ``Status: 5.1.1``, ``Final-Recipient:`` - but it is a container whose
-    sub-parts carry everything in *headers* with empty bodies, so
-    ``get_payload(decode=True)`` returns nothing for all of them.  Reading it as
-    a body silently produced a bounce report with no status and no recipient,
-    leaving the parser to guess from prose.  Its headers are rendered explicitly.
-    """
-    chunks: list[str] = []
+    Plain text is preferred and HTML is converted when there is none. Both used
+    to be concatenated raw, which is merely wasteful for a message carrying both
+    - the plain part is there, so the matchers see it - and blinding for an
+    HTML-only one, where every pattern met markup instead of prose. That is most
+    corporate mail: 2,850 characters of ``<div style=…>`` around four hundred
+    characters of French, with a refusal split in half by a ``<b>``.
 
-    def total() -> int:
-        return sum(len(c) for c in chunks)
+    It is not only about classifying. ``d[ée]sabonn?(er|ez)`` cannot match across
+    a tag either, and the templates promise that replying to stop works - a
+    promise that quietly depended on the sender not using HTML.
+
+    The ``message/delivery-status`` case is the one that matters for bounces.
+    That part holds the machine-readable verdict - ``Status: 5.1.1``,
+    ``Final-Recipient:`` - but it is a container whose sub-parts carry everything
+    in *headers* with empty bodies, so ``get_payload(decode=True)`` returns
+    nothing for all of them. Reading it as a body silently produced a bounce
+    report with no status and no recipient, leaving the parser to guess from
+    prose. Its headers are rendered explicitly, and kept whichever body wins.
+    """
+    status: list[str] = []
+    plain: list[str] = []
+    markup: list[str] = []
+    read = 0
 
     for part in message.walk():
         if part.get_content_type() == "message/delivery-status":
             for block in part.get_payload():
                 if isinstance(block, Message):
-                    chunks.append("\n".join(f"{key}: {value}" for key, value in block.items()))
-            if total() > limit:
+                    status.append("\n".join(f"{key}: {value}" for key, value in block.items()))
+            read = sum(len(c) for c in (*status, *plain, *markup))
+            if read > limit * _RAW_CEILING:
                 break
             continue
 
@@ -179,15 +271,30 @@ def body_text(message: Message, limit: int = 20000) -> str:
             continue
         if part.get_filename():
             continue
-        if part.get_content_type() not in ("text/plain", "text/html"):
+        content_type = part.get_content_type()
+        if content_type not in ("text/plain", "text/html"):
             continue
 
         payload = part.get_payload(decode=True)
         if isinstance(payload, bytes):
-            chunks.append(payload.decode("utf-8", errors="replace"))
+            # The declared charset, not a guess: a French body sent as
+            # Windows-1252 decodes to mojibake under UTF-8, and mojibake matches
+            # none of the accented patterns. An unknown charset name falls back
+            # rather than losing the message.
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                text = payload.decode(charset, errors="replace")
+            except LookupError:
+                text = payload.decode("utf-8", errors="replace")
         elif isinstance(payload, str):
-            chunks.append(payload)
-        if total() > limit:
+            text = payload
+        else:
+            continue
+
+        (plain if content_type == "text/plain" else markup).append(text)
+        read += len(text)
+        if read > limit * _RAW_CEILING:
             break
 
-    return "\n".join(chunks)[:limit]
+    body = plain if plain else [html_to_text("\n".join(markup))] if markup else []
+    return "\n".join([*status, *body])[:limit]
