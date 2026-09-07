@@ -444,3 +444,141 @@ class TestOneBounceRateEverywhere:
         with app_db.session_scope() as session:
             p = overall_progress(session, recipients_by_status(session))
         assert p["contacted"] + p["blocked"] + p["remaining"] == p["total"]
+
+
+class TestTheRepliesPanelShowsReplies:
+    """It read recipient *status*, so it could only ever show a reply the
+    scanner had treated as a person answering.
+
+    An automatic one - an out-of-office, a company acknowledging an application -
+    was stored with its subject and its body and appeared nowhere at all. That is
+    the reported symptom: a reply arrived and the screen that exists to show
+    replies did not know about it.
+    """
+
+    def _reply(self, session, address: str, kind: str, when: datetime):  # type: ignore[no-untyped-def]
+        from app.db.models import Reply
+
+        session.add(Reply(
+            from_email=address, message_id=f"<{address}-{kind}-{when.isoformat()}>",
+            subject="Re: Candidature", body="...", kind=kind, received_at=when,
+        ))
+        session.flush()
+
+    def test_an_automatic_reply_is_listed(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import recent_replies
+
+        now = datetime.now()
+        with app_db.session_scope() as session:
+            self._reply(session, "job@sampleapps.com", "auto", now)
+            listed = recent_replies(session)
+        assert [r["email"] for r in listed] == ["job@sampleapps.com"]
+
+    def test_it_is_dated_when_they_wrote_not_when_we_did(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The old query reported `max(sends.sent_at)`, which is a different
+        fact and the wrong one on a list of replies."""
+        from app.db.repositories import recent_replies
+
+        arrived = datetime.now() - timedelta(hours=3)
+        with app_db.session_scope() as session:
+            self._reply(session, "rh@acmetel.com.tn", "interest", arrived)
+            listed = recent_replies(session)
+        assert listed[0]["received_at"].startswith(arrived.isoformat()[:16])
+
+    def test_the_newest_is_first(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import recent_replies
+
+        now = datetime.now()
+        with app_db.session_scope() as session:
+            self._reply(session, "old@a.tn", "unknown", now - timedelta(days=2))
+            self._reply(session, "new@b.tn", "unknown", now)
+            listed = recent_replies(session)
+        assert [r["email"] for r in listed] == ["new@b.tn", "old@a.tn"]
+
+    def test_a_reply_with_no_recipient_row_still_lists(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """`recipient_id` is nullable, and an inner join would silently drop
+        exactly the replies that are hardest to account for."""
+        from app.db.repositories import recent_replies
+
+        with app_db.session_scope() as session:
+            self._reply(session, "sarah@sampleapps.com", "unknown", datetime.now())
+            listed = recent_replies(session)
+        assert listed[0]["domain"] == "sampleapps.com"
+
+
+class TestTheFeedKeepsWhatHappened:
+    """Fifteen rows, and the inbox scanner writes one every fifteen minutes -
+    four an hour, forever. A reply notice was pushed off the bottom within four
+    hours, which is how a recorded reply became one nobody could find."""
+
+    def _scan(self, app_db, monkeypatch, messages: list) -> None:  # type: ignore[no-untyped-def]
+        import contextlib as _contextlib
+
+        from app.inbox.replies import scan_replies
+        from app.settings import get_settings
+
+        @_contextlib.contextmanager
+        def fake_mailbox(_settings, folder="INBOX"):  # type: ignore[no-untyped-def]
+            yield object()
+
+        monkeypatch.setattr("app.inbox.replies.mailbox", fake_mailbox)
+        monkeypatch.setattr(
+            "app.inbox.replies.search_since",
+            lambda _c, _criteria, **_kw: [str(i).encode() for i in range(len(messages))],
+        )
+        monkeypatch.setattr(
+            "app.inbox.replies.fetch", lambda _c, uid: messages[int(uid.decode())]
+        )
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+    def test_a_scan_that_found_nothing_is_kept_out_of_the_feed(  # type: ignore[no-untyped-def]
+        self, app_db, monkeypatch
+    ) -> None:
+        from app.db.repositories import DEBUG, recent_events
+
+        self._scan(app_db, monkeypatch, [])
+        with app_db.session_scope() as session:
+            assert recent_events(session, exclude_levels=(DEBUG,)) == []
+            assert len(recent_events(session)) == 1, "the row itself must still exist"
+
+    def test_but_last_inbox_scan_still_sees_it(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Hiding the heartbeat must not put the dashboard back to reporting an
+        inbox that has never been read."""
+        from app.db.repositories import last_event
+
+        self._scan(app_db, monkeypatch, [])
+        with app_db.session_scope() as session:
+            assert last_event(session, "inbox.scanned") is not None
+
+    def test_a_failed_scan_is_shown(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """Not reaching the mailbox is the first thing to know when a reply does
+        not show up."""
+        from app.db.repositories import DEBUG, recent_events
+        from app.inbox.client import ImapError
+        from app.inbox.replies import scan_replies
+        from app.settings import get_settings
+
+        def explode(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise ImapError("cannot reach imap.gmail.com")
+
+        monkeypatch.setattr("app.inbox.replies.mailbox", explode)
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+            assert len(recent_events(session, exclude_levels=(DEBUG,))) == 1
+
+    def test_the_reply_survives_a_day_of_empty_scans(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The whole point: ninety-six heartbeats must not bury the one event
+        that mattered. Filtering after a fixed over-fetch would still lose it."""
+        from app.db.models import Event
+        from app.db.repositories import DEBUG, recent_events
+
+        with app_db.session_scope() as session:
+            session.add(Event(kind="reply.received", level="high",
+                              message="Reply from job@sampleapps.com - check your inbox"))
+            session.flush()
+        for _ in range(96):
+            self._scan(app_db, monkeypatch, [])
+        with app_db.session_scope() as session:
+            shown = recent_events(session, limit=15, exclude_levels=(DEBUG,))
+        assert [e.kind for e in shown] == ["reply.received"]

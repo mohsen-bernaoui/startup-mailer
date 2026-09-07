@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from app import blocklist
 from app.db.models import Recipient, RecipientStatus, Reply, ReplyKind, Send, SendStatus
-from app.db.repositories import last_event, record_event
+from app.db.repositories import DEBUG, last_event, record_event
 from app.extract.tlds import is_consumer_domain
 from app.inbox.bounces import BOUNCE_SENDERS
 from app.inbox.client import (
@@ -116,6 +116,16 @@ class ReplyReport:
             "from_colleagues": self.from_colleagues,
             "error": self.error,
         }
+
+    @property
+    def found_something(self) -> bool:
+        """Whether this pass is worth a row in the activity feed.
+
+        ``unmatched`` deliberately does not count: mail from senders nobody
+        wrote to is the owner's ordinary correspondence, and every scan sees
+        some.
+        """
+        return bool(self.replies or self.opt_outs or self.auto_replies or self.error)
 
     def summary(self) -> str:
         """One line saying what the pass actually did, for the event log."""
@@ -396,7 +406,7 @@ def _lookback_days(session: Session, settings: Settings) -> int:
     window costs some IMAP time and cannot produce a second notification for a
     message already seen.
     """
-    last = last_event(session, "inbox.scanned", level="info")
+    last = last_event(session, "inbox.scanned", levels=("info", DEBUG))
     if last is None:
         # Never scanned successfully. On a fresh install there is nothing older
         # to find - no sends means no replies - so the default window is right,
@@ -554,11 +564,17 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
     # was no way to tell a scanner that had run and matched nothing from one
     # that had never run - and the dashboard's "last inbox scan" read the last
     # reply *found*, so with no replies it claimed the inbox was never read.
+    #
+    # A pass that found nothing is recorded at DEBUG, which is what keeps it out
+    # of the activity feed. Four an hour, forever, against fifteen visible rows:
+    # a reply notice was buried inside four hours, which is how a reply that had
+    # been recorded became one nobody could find. The event itself has to keep
+    # being written or `last_inbox_scan` goes back to lying.
     record_event(
         session,
         "inbox.scanned",
         report.summary(),
-        level="high" if report.error else "info",
+        level="high" if report.error else "info" if report.found_something else DEBUG,
         payload=report.as_dict(),
     )
     for entry in report.discarded:

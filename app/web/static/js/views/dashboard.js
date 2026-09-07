@@ -26,10 +26,18 @@ export async function loadDashboard() {
   $('dash-replies').replaceChildren(
     el('div', { className: 'big ok' }, replies.total),
     el('div', { className: 'k' }, `replies · ${pct(replies.rate)} of everything sent`),
+    // Every reply that arrived, not only the ones that moved a recipient to
+    // `replied`. The headline above still counts people, so an out-of-office
+    // cannot inflate the one number that says whether this is working - but it
+    // appears here, because it did arrive and you asked to be told.
+    //
+    // Dated when they wrote. This used to show when *we* last wrote to them,
+    // which is a different fact and the wrong one on a list of replies.
     replies.recent.length
       ? el('div', { className: 'mini' }, ...replies.recent.map((r) =>
-          el('div', {}, el('span', { className: 'mono' }, r.email),
-             el('span', { className: 'note' }, `  ${ago(r.last_sent)}`))))
+          el('div', { title: r.subject || '' },
+             el('span', { className: 'mono' }, r.email),
+             el('span', { className: 'note' }, `  ${ago(r.received_at)}`))))
       : el('p', { className: 'note' }, 'None yet. They arrive as the inbox is scanned.'),
   );
 

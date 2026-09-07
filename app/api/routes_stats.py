@@ -17,6 +17,7 @@ from app.campaigns import service
 from app.campaigns.schedule import WARMUP_LADDER, warmup_quota
 from app.db.models import Campaign, Recipient, Send, Template
 from app.db.repositories import (
+    DEBUG,
     campaign_progress,
     daily_activity,
     followup_counts,
@@ -297,6 +298,16 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
                 else None
             ),
         },
+        # Fifteen rows, and the inbox scanner writes one every fifteen minutes
+        # whether or not it found anything - four an hour, guaranteed, forever.
+        # A reply notice was pushed off the bottom of this list within four
+        # hours, which is exactly how a reply that had been recorded became a
+        # reply nobody could find.
+        #
+        # A scan that found something or failed still shows; one that ran and
+        # read nothing is `health.last_inbox_scan` above, which is where you
+        # look for it. Excluded in SQL rather than by over-fetching and
+        # filtering: ninety-six heartbeats a day outrun any fixed over-fetch.
         "events": [
             {
                 "ts": e.ts.isoformat() if e.ts else None,
@@ -304,7 +315,7 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
                 "kind": e.kind,
                 "message": e.message,
             }
-            for e in recent_events(session, limit=15)
+            for e in recent_events(session, limit=15, exclude_levels=(DEBUG,))
         ],
     }
 

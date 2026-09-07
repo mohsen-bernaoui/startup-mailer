@@ -25,6 +25,7 @@ from app.db.models import (
     Recipient,
     RecipientSource,
     RecipientStatus,
+    Reply,
     Send,
     SendStatus,
     Source,
@@ -351,9 +352,20 @@ def record_event(
     return event
 
 
-def recent_events(session: Session, limit: int = 50) -> list[Event]:
-    stmt = select(Event).order_by(Event.ts.desc(), Event.id.desc()).limit(limit)
-    return list(session.execute(stmt).scalars())
+#: A job saying it ran and had nothing to report.  Its own level so the feed can
+#: leave it out in SQL: the reply scanner writes one every fifteen minutes, and
+#: over-fetching and filtering in Python only moves the point at which ninety-six
+#: heartbeats a day bury the one row that mattered.
+DEBUG = "debug"
+
+
+def recent_events(
+    session: Session, limit: int = 50, *, exclude_levels: tuple[str, ...] = ()
+) -> list[Event]:
+    stmt = select(Event).order_by(Event.ts.desc(), Event.id.desc())
+    if exclude_levels:
+        stmt = stmt.where(Event.level.not_in(exclude_levels))
+    return list(session.execute(stmt.limit(limit)).scalars())
 
 
 # --- statistics ------------------------------------------------------------
@@ -704,22 +716,33 @@ def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
 
 
 def recent_replies(session: Session, limit: int = 8) -> list[dict[str, Any]]:
-    """Who replied, and when we last wrote to them.
+    """What came back, from whom, and when they wrote.
 
-    The dashboard had no way to show replies because nothing queried them - and
-    a reply is the only outcome this whole system exists to produce.
+    Read from ``replies`` rather than from recipient status. Status is set only
+    for a reply the scanner treated as a person answering, so an automatic one -
+    an out-of-office, a company acknowledging an application - was stored with
+    its subject and its body and appeared nowhere at all. That is the whole
+    reported symptom: a reply arrived, and the screen that exists to show
+    replies did not know about it.
+
+    ``received_at`` rather than the last send, too. The old query reported
+    ``max(sends.sent_at)`` - the day *we* wrote - so even the replies it could
+    show were dated wrong.
     """
     rows = session.execute(
-        select(Recipient.email, Recipient.domain, func.max(Send.sent_at))
-        .join(Send, Send.recipient_id == Recipient.id)
-        .where(Recipient.status == RecipientStatus.REPLIED.value)
-        .group_by(Recipient.email, Recipient.domain)
-        .order_by(func.max(Send.sent_at).desc())
+        select(Reply.from_email, Reply.subject, Reply.received_at, Recipient.domain)
+        .outerjoin(Recipient, Recipient.id == Reply.recipient_id)
+        .order_by(Reply.received_at.desc(), Reply.id.desc())
         .limit(limit)
     ).all()
     return [
-        {"email": email, "domain": domain, "last_sent": sent.isoformat() if sent else None}
-        for email, domain, sent in rows
+        {
+            "email": from_email,
+            "domain": domain or from_email.rpartition("@")[2],
+            "subject": subject,
+            "received_at": received_at.isoformat() if received_at else None,
+        }
+        for from_email, subject, received_at, domain in rows
     ]
 
 
@@ -1012,18 +1035,20 @@ def queued_campaigns(session: Session, limit: int = 5) -> list[dict[str, Any]]:
     ]
 
 
-def last_event(session: Session, kind: str, *, level: str | None = None) -> datetime | None:
+def last_event(
+    session: Session, kind: str, *, levels: tuple[str, ...] | None = None
+) -> datetime | None:
     """When something last happened - used for "last inbox scan".
 
-    ``level`` narrows it to scans that *worked*: a failed inbox scan records the
-    same kind at ``high``, and "when did this last succeed" is a different
+    ``levels`` narrows it to the runs that *worked*: a failed inbox scan records
+    the same kind at ``high``, and "when did this last succeed" is a different
     question from "when did this last run". The reply scanner asks the first to
     decide how far back to search; the dashboard asks the second, because a job
     that runs and fails is still a job that ran.
     """
     stmt = select(func.max(Event.ts)).where(Event.kind == kind)
-    if level is not None:
-        stmt = stmt.where(Event.level == level)
+    if levels is not None:
+        stmt = stmt.where(Event.level.in_(levels))
     return session.execute(stmt).scalar_one_or_none()
 
 
