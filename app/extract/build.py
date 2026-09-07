@@ -109,7 +109,13 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _raw_from_file(path: Path) -> set[str]:
+def raw_from_file(path: Path) -> set[str]:
+    """Every address-shaped run in one file, unrepaired.
+
+    Public because ``app.extract.manual`` reads an uploaded file the same way a
+    corpus file is read - the alternative was a second walk that could drift
+    from this one, and then two answers to "what is in this file?".
+    """
     raw: set[str] = set()
     for chunk in read_file(path):
         raw |= find_raw_candidates(chunk)
@@ -152,7 +158,7 @@ def extract(
         seen_hashes[digest] = name
 
         try:
-            raw_by_source[name] = _raw_from_file(path)
+            raw_by_source[name] = raw_from_file(path)
         except UnsupportedFormat as exc:
             result.errors[name] = f"UnsupportedFormat: {exc}"
             continue

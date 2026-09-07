@@ -53,7 +53,21 @@ class IngestReport:
         }
 
 
-def ingest(session: Session, result: ExtractionResult) -> IngestReport:
+def ingest(
+    session: Session,
+    result: ExtractionResult,
+    *,
+    event_kind: str = "extract.completed",
+    event_message: str = "",
+) -> IngestReport:
+    """Upsert every candidate in ``result``.
+
+    ``event_kind`` and ``event_message`` exist because this is no longer only
+    reached by re-scanning the corpus. Addresses added by hand come through here
+    to inherit every protection below, and logging two typed addresses as
+    "Extraction: 1 clean, 0 repaired across 1 sources" describes something that
+    did not happen.
+    """
     report = IngestReport()
 
     existing_sources = {
@@ -148,10 +162,13 @@ def ingest(session: Session, result: ExtractionResult) -> IngestReport:
     stats = result.stats
     record_event(
         session,
-        "extract.completed",
-        f"Extraction: {stats['clean']} clean, {stats['repaired']} repaired, "
-        f"{stats['suspect']} suspect across {stats['sources']} sources "
-        f"({report.created} new addresses)",
+        event_kind,
+        event_message
+        or (
+            f"Extraction: {stats['clean']} clean, {stats['repaired']} repaired, "
+            f"{stats['suspect']} suspect across {stats['sources']} sources "
+            f"({report.created} new addresses)"
+        ),
         payload={**stats, **report.as_dict()},
     )
     session.flush()
