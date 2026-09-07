@@ -5,6 +5,11 @@ once: marks the recipient ``replied``, cancels their pending follow-ups so they
 are never chased after answering, and returns the addresses so the caller can
 send a high-priority WhatsApp ping.
 
+Every newly stored message is returned for that ping, whatever it turned out to
+be. What a reply *says* decides whether the company is chased again; it does not
+decide whether you hear about it. The two were tangled together, and the cost was
+a real answer sitting in the database with nothing anywhere saying it had come.
+
 Opt-outs are handled here too.  The templates promise that replying "no" stops
 further mail, and a promise like that has to be kept automatically.
 """
@@ -428,6 +433,14 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
                 if kind == ReplyKind.AUTO.value:
                     report.auto_replies += 1
                     report.discarded.append({"email": sender, "reason": why})
+                    # Told about, not silenced.  This used to `continue` before
+                    # reaching the notification, so an application acknowledgement
+                    # carrying an `Auto-Submitted` header was filed and never
+                    # mentioned - the company had answered and nothing said so.
+                    # It still does not mark the recipient replied or cancel the
+                    # follow-ups below: a robot confirming receipt is worth
+                    # hearing about and is not a reason to stop writing.
+                    report.replies.append(sender)
                     continue
 
                 phrase = why if kind == ReplyKind.OPT_OUT.value else ""
@@ -445,10 +458,14 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
                     report.opt_outs.append(sender)
                     continue
 
+                # Outside the status check on purpose.  Inside it, a company was
+                # announced exactly once ever: the second message from someone
+                # already marked `replied` - the follow-up to their own reply,
+                # the answer that finally names a date - was stored in silence.
+                report.replies.append(sender)
                 if recipient.status != RecipientStatus.REPLIED.value:
                     recipient.status = RecipientStatus.REPLIED.value
                     followups.cancel_for(session, recipient.id, "replied")
-                    report.replies.append(sender)
     except ImapError as exc:
         # Recorded, not only logged. A scan that cannot reach the mailbox is the
         # single most likely reason a reply never registered, and returning here
@@ -476,7 +493,8 @@ def scan_replies(session: Session, settings: Settings) -> ReplyReport:
         record_event(
             session,
             "reply.discarded",
-            f"Ignored mail from {entry['email']} as automatic: {entry['reason']}",
+            f"Reply from {entry['email']} looks automatic ({entry['reason']}) - "
+            "follow-ups continue",
             payload=entry,
         )
 

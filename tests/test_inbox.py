@@ -385,6 +385,87 @@ class TestTheScanIsObservable:
             assert session.get(Recipient, recipient).status == RecipientStatus.REPLIED.value
 
 
+class TestEveryReplyIsAnnounced:
+    """A company answered and nothing said so.
+
+    `report.replies` is the only list the maintenance loop notifies on, and two
+    separate things kept an address out of it: the automatic branch returned
+    before reaching it, and the append itself sat inside `if status != replied`.
+    So an out-of-office was silent, an application acknowledgement was silent,
+    and a company that had already answered once could never reach you again.
+
+    What a reply *says* still decides whether the company is chased. It no longer
+    decides whether you are told.
+    """
+
+    def test_an_automatic_reply_is_announced(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The sampleapps case: an application acknowledgement carrying
+        `Auto-Submitted`, stored and never mentioned."""
+        _contacted(app_db, "job@sampleapps.com")
+        message = _message(
+            "job@sampleapps.com", "Re: Candidature", "Nous avons bien recu votre candidature."
+        )
+        message["Auto-Submitted"] = "auto-replied"
+        _fake_mailbox(monkeypatch, [message])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.replies == ["job@sampleapps.com"]
+            assert report.auto_replies == 1
+
+    def test_but_it_still_does_not_stop_the_follow_ups(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A robot confirming receipt is worth hearing about and is not a reason
+        to stop writing. Announcing it must not quietly close the application."""
+        recipient = _contacted(app_db, "job@sampleapps.com")
+        message = _message("job@sampleapps.com", "Re: Candidature", "Bien recu.")
+        message["Auto-Submitted"] = "auto-replied"
+        _fake_mailbox(monkeypatch, [message])
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+            assert session.get(Recipient, recipient).status == RecipientStatus.SENT.value
+
+    def test_a_second_reply_from_the_same_company_is_announced_again(  # type: ignore[no-untyped-def]
+        self, app_db, monkeypatch
+    ) -> None:
+        """The answer that finally names a date arrives *after* the one that got
+        the company marked `replied`, and used to be stored in silence."""
+        _contacted(app_db, "rh@acmetel.com.tn")
+        first = _message("rh@acmetel.com.tn", "Re: application", "Thanks, we will look.")
+        second = _message("rh@acmetel.com.tn", "Re: application", "Are you free Tuesday?")
+        second["Date"] = "Tue, 8 Sep 2026 09:00:00 +0100"
+
+        _fake_mailbox(monkeypatch, [first])
+        with app_db.session_scope() as session:
+            assert scan_replies(session, get_settings()).replies == ["rh@acmetel.com.tn"]
+
+        _fake_mailbox(monkeypatch, [second])
+        with app_db.session_scope() as session:
+            assert scan_replies(session, get_settings()).replies == ["rh@acmetel.com.tn"]
+
+    def test_the_same_message_twice_is_announced_once(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The guard that makes all of the above safe: the mailbox is re-read
+        every fifteen minutes over the same window, so without `_store`'s
+        Message-ID check this would ping four times an hour forever."""
+        _contacted(app_db, "rh@acmetel.com.tn")
+        same = _message("rh@acmetel.com.tn", "Re: application", "Yes, let us talk.")
+        _fake_mailbox(monkeypatch, [same])
+        with app_db.session_scope() as session:
+            assert scan_replies(session, get_settings()).replies == ["rh@acmetel.com.tn"]
+        with app_db.session_scope() as session:
+            assert scan_replies(session, get_settings()).replies == []
+
+    def test_an_opt_out_is_announced_once_not_twice(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """It has its own, louder notification. Appearing in both lists would
+        send two messages about one event."""
+        _contacted(app_db, "rh@acmetel.com.tn")
+        _fake_mailbox(monkeypatch, [
+            _message("rh@acmetel.com.tn", "Re: application", "Merci de ne plus me contacter."),
+        ])
+        with app_db.session_scope() as session:
+            report = scan_replies(session, get_settings())
+            assert report.opt_outs == ["rh@acmetel.com.tn"]
+            assert report.replies == []
+
+
 class TestLastInboxScanMeansWhatItSays:
     def test_it_moves_when_a_scan_runs_not_when_a_reply_arrives(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         from app.db.repositories import last_event
