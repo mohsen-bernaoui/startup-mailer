@@ -149,7 +149,14 @@ def resolve_selection(
         if mode == SelectionMode.INCLUDE_SOURCE.value:
             filename = str(payload.get("source", ""))
             summary.sources.append(filename)
-            included |= _ids_for_source(session, filename)
+            found_ids = _ids_for_source(session, filename)
+            included |= found_ids
+            # A batch of addresses added by hand. Every one of them was typed or
+            # chosen by name, which is the same act as picking a single address
+            # and carries the same weight - so the whole source is `picked`, and
+            # neither the suspect rule nor the per-company cap silently thins it.
+            if payload.get("picked"):
+                picked |= found_ids
         elif mode == SelectionMode.INCLUDE_FILTER.value:
             included |= _ids_for_filter(session, payload)
         elif mode == SelectionMode.INCLUDE_ONE.value:
@@ -228,11 +235,11 @@ def resolve_selection(
         kept.append(recipient)
 
     if one_per_domain:
-        kept, trimmed, exempt = _one_per_domain(kept)
+        kept, trimmed, exempt = _one_per_domain(kept, chosen=picked)
         summary.per_domain_trimmed += trimmed
         summary.isp_exempt += exempt
     elif per_domain_cap:
-        kept, trimmed, exempt = _cap_per_domain(kept, per_domain_cap)
+        kept, trimmed, exempt = _cap_per_domain(kept, per_domain_cap, chosen=picked)
         summary.per_domain_trimmed += trimmed
         summary.isp_exempt += exempt
 
@@ -320,13 +327,19 @@ def _send_rank() -> Any:
     )
 
 
-def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int, int]:
+def _one_per_domain(
+    recipients: list[Recipient], *, chosen: set[int] | None = None
+) -> tuple[list[Recipient], int, int]:
     """One address per company, best role first.  Providers are exempt for the
-    same reason as in :func:`_cap_per_domain`."""
+    same reason as in :func:`_cap_per_domain`, and so is anything hand-picked."""
+    chosen = chosen or set()
     best: dict[str, Recipient] = {}
     kept: list[Recipient] = []
     exempt = 0
     for recipient in recipients:
+        if recipient.id in chosen:
+            kept.append(recipient)
+            continue
         if is_consumer_domain(recipient.domain):
             kept.append(recipient)
             exempt += 1
@@ -339,7 +352,9 @@ def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int, 
     return kept, len(recipients) - len(kept), exempt
 
 
-def _cap_per_domain(recipients: list[Recipient], cap: int) -> tuple[list[Recipient], int, int]:
+def _cap_per_domain(
+    recipients: list[Recipient], cap: int, *, chosen: set[int] | None = None
+) -> tuple[list[Recipient], int, int]:
     """Keep at most ``cap`` addresses per company, best roles first.
 
     Returns ``(kept, trimmed, isp_exempt)``.
@@ -349,12 +364,23 @@ def _cap_per_domain(recipients: list[Recipient], cap: int) -> tuple[list[Recipie
     unrelated Tunisian businesses, and a cap of 2 discarded 346 of them. Across
     the corpus that silently removed 1,290 prospects - 21% of the list - and
     reported them as ordinary per-company trimming, so nothing looked wrong.
+
+    ``chosen`` are addresses picked by name or typed in by hand. The cap exists
+    to stop a scraped file mailing eight people at one firm; it has no business
+    discarding three of the five you sat and typed, which it did silently -
+    ``max_per_domain_per_campaign`` defaults to 2. They do not count toward the
+    cap and do not consume it either, so a hand-added address never displaces a
+    scraped one from the same company.
     """
+    chosen = chosen or set()
     by_domain: dict[str, list[Recipient]] = {}
+    kept: list[Recipient] = []
     for recipient in recipients:
+        if recipient.id in chosen:
+            kept.append(recipient)
+            continue
         by_domain.setdefault(recipient.domain, []).append(recipient)
 
-    kept: list[Recipient] = []
     exempt = 0
     for domain, group in by_domain.items():
         if is_consumer_domain(domain):
