@@ -1,11 +1,12 @@
 import { guard, rowAction } from '../../core/actions.js';
 import { api } from '../../core/api.js';
-import { $, el, skeleton, toast } from '../../core/dom.js';
+import { $, el, setGate, skeleton, toast } from '../../core/dom.js';
 import { state } from '../../core/state.js';
 import { refreshCampaign } from './refresh.js';
 
-export async function loadCampaignSources() {
+export async function loadCampaignSources(campaign) {
   if (!state.campaignId) return;
+  gateAddPanel(campaign);
   const node = $('c-sources');
   const data = await api(`/campaigns/${state.campaignId}/sources`);
   if (!data.sources.length) {
@@ -137,6 +138,105 @@ async function reviewSuspects(filename) {
           return refreshCampaign();
         }, 'Adding…'),
       }, 'Add the ticked addresses')),
+  );
+}
+
+/* Addresses that are in no file.
+
+   The button names the whole consequence before it is pressed. Adding to a
+   running campaign has to pause it - selections are only editable on a draft or
+   a paused campaign - and a button that silently stops your sending and then
+   restarts it is the kind of thing you find out about from the dashboard an
+   hour later. "Pause, add and resume" is longer and says what happens. */
+function gateAddPanel(campaign) {
+  const button = $('c-add-addresses');
+  if (!campaign) return;
+  const sending = campaign.state === 'running' || campaign.state === 'queued';
+  button.textContent = sending ? 'Pause, add and resume' : 'Add addresses';
+  setGate(
+    button,
+    campaign.editable || sending,
+    `A ${campaign.state} campaign cannot take new addresses — clone it instead`,
+  );
+}
+
+$('c-add-addresses').onclick = rowAction(async () => {
+  if (!state.campaignId) return toast('Choose a campaign first', 'warn');
+  const picker = $('c-add-file');
+  const file = picker.files[0];
+  const text = $('c-add-text').value.trim();
+  if (!file && !text) return toast('Type an address, or choose a file', 'warn');
+
+  let result;
+  if (file) {
+    const form = new FormData();
+    form.append('file', file);
+    result = await api(`/campaigns/${state.campaignId}/addresses/file`,
+                       { method: 'POST', body: form });
+  } else {
+    result = await api(`/campaigns/${state.campaignId}/addresses`,
+                       { method: 'POST', body: { text } });
+  }
+
+  // Cleared only on success, so a request that failed leaves what you typed
+  // where you can correct it rather than making you type it again.
+  $('c-add-text').value = '';
+  picker.value = '';
+  renderAddResult(result);
+  return refreshCampaign();
+}, 'Adding…');
+
+/* What actually happened, per address.
+
+   Totals are not enough here: this is the one moment a typo is cheap to fix,
+   and "1 not added" is a puzzle while the same line next to the text that
+   produced it is a correction. The campaign's own state is reported for the
+   same reason - if the resume was refused, sending has stopped, and that must
+   not be something you discover later. */
+function renderAddResult(r) {
+  const slot = $('c-add-result');
+  slot.hidden = false;
+
+  const rows = [];
+  if (r.created) rows.push([`${r.created} new address(es)`, 'clean']);
+  if (r.protected) {
+    rows.push([`${r.protected} already contacted or judged — left as they are`, 'sent']);
+  }
+  if (r.blocked) rows.push([`${r.blocked} blacklisted — still refused`, 'blocked']);
+  if (r.unchanged) rows.push([`${r.unchanged} already on the list`, '']);
+
+  slot.replaceChildren(
+    el('div', { className: 'row tight' },
+      el('strong', {}, `${r.found} address(es) found`),
+      ...rows.map(([label, tag]) => el('span', { className: `tag ${tag}` }, label))),
+
+    r.rejected.length
+      ? el('div', { className: 'mt-2' },
+          el('p', { className: 'note' },
+            'Not added — these are not valid addresses, and sending to one is a '
+            + 'certain bounce. Fix and add them again:'),
+          el('div', { className: 'mini' }, ...r.rejected.map((x) =>
+            el('div', {},
+               el('span', { className: 'mono' }, x.raw),
+               el('span', { className: 'note' }, `  ${x.reason}`)))))
+      : '',
+
+    r.queued
+      ? el('p', { className: 'note mt-2' },
+          `Send list rebuilt: ${r.queued.toLocaleString()} pending`
+          + summarySkips(r.selection || {}))
+      : '',
+
+    // Loudest line in the panel when it applies. A campaign left paused looks
+    // exactly like a campaign that is fine, and sending has stopped.
+    r.paused && !r.resumed
+      ? el('p', { className: 'bad mt-2' },
+          `The campaign is PAUSED and did not start again: ${
+            (r.blocked_by || []).join('; ') || 'unknown reason'}. `
+          + 'Fix that and press Resume.')
+      : r.resumed
+        ? el('p', { className: 'note mt-2' }, 'Campaign paused for the edit and resumed.')
+        : '',
   );
 }
 

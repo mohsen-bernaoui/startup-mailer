@@ -100,6 +100,12 @@ export async function loadCampaigns() {
 /** One stored selection, as a sentence rather than as its JSON payload. */
 function describeSelection(s) {
   const p = s.payload || {};
+  // A hand-added batch is stored as a source too, so it would otherwise read
+  // "Everything in added:typed 2026-09-07 19:12" - the shape of the record
+  // rather than what you did.
+  if (s.mode === 'include_source' && p.picked) {
+    return `Added by hand: ${String(p.source).replace(/^added:/, '')}`;
+  }
   if (s.mode === 'include_source') return `Everything in ${p.source}`;
   if (s.mode === 'include_one') return `Added by hand: ${p.email}`;
   if (s.mode === 'exclude_one') return `Excluded by hand: ${p.email}`;
@@ -135,7 +141,10 @@ export async function loadCampaignDetail() {
        `Queue: ${c.progress.pending} pending · ${c.progress.sent} sent · ` +
        `${c.progress.failed} failed · ${c.progress.skipped} skipped`),
   );
-  loadCampaignSources();
+  // Passed the campaign rather than re-fetching it: the add panel's button says
+  // whether it will pause the campaign, and that depends on the state this call
+  // just read.
+  loadCampaignSources(c);
 
   gateSteps(c);
 

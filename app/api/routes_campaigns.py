@@ -7,7 +7,7 @@ import json
 from datetime import date, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sse_starlette.sse import EventSourceResponse
@@ -32,6 +32,9 @@ from app.db.repositories import (
     record_event,
     source_summary,
 )
+from app.extract import manual
+from app.extract.build import SourceResult
+from app.extract.readers import UnsupportedFormat
 from app.sending.broadcast import MAX_SUBSCRIBERS, broadcaster
 from app.sending.smtp_client import build_message, write_preview
 from app.sending.templates import approval_state, render
@@ -350,6 +353,82 @@ def add_selection(
         one_per_domain=settings.one_email_per_domain,
     )
     return {"campaign_id": campaign.id, **summary.as_dict()}
+
+
+#: An uploaded list is a list of addresses, not a corpus file.  Large enough for
+#: any hand-assembled spreadsheet, small enough that a mis-picked PDF cannot tie
+#: the request up parsing for a minute.
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+class AddressesBody(BaseModel):
+    """Anything with addresses in it.
+
+    Deliberately not a list of addresses: one, twenty separated by commas, or a
+    signature block pasted out of an email all arrive as text, and the matcher
+    already reads all three. Splitting on commas here would handle fewer cases
+    than the parser that exists.
+    """
+
+    text: str
+
+
+@router.post("/{campaign_id}/addresses")
+def add_addresses(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, payload: AddressesBody
+) -> dict[str, Any]:
+    """Add typed or pasted addresses to a campaign."""
+    campaign = _get(session, campaign_id)
+    if not payload.text.strip():
+        raise HTTPException(status_code=400, detail="no text to read addresses from")
+    found = manual.from_text(payload.text, manual.known_domains(session))
+    return _apply_addresses(session, settings, campaign, found)
+
+
+@router.post("/{campaign_id}/addresses/file")
+async def add_addresses_from_file(
+    session: SessionDep, settings: SettingsDep, campaign_id: int, file: UploadFile = File(...)
+) -> dict[str, Any]:
+    """Add the addresses in an uploaded file.
+
+    Every format the corpus readers handle, not only ``.txt`` and ``.csv``: the
+    readers are registered already, so a spreadsheet costs nothing extra and
+    refusing one would be an arbitrary rule to explain.
+    """
+    campaign = _get(session, campaign_id)
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="the file is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{file.filename} is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB",
+        )
+    try:
+        found = manual.from_upload(
+            file.filename or "upload", data, manual.known_domains(session)
+        )
+    except UnsupportedFormat as exc:
+        # 400 with the reason, not a silent zero: a file that produced no
+        # addresses because nothing could read it looks exactly like a file with
+        # no addresses in it, and they need different fixes.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _apply_addresses(session, settings, campaign, found)
+
+
+def _apply_addresses(
+    session: SessionDep, settings: SettingsDep, campaign: Campaign, found: SourceResult
+) -> dict[str, Any]:
+    try:
+        outcome = service.add_addresses(session, campaign, found, settings)
+    except service.CampaignError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Only after a resume, and only if one happened: the worker promotes a queued
+    # campaign on its own schedule, and waiting up to thirty seconds to watch
+    # your own edit take effect reads as a failure.
+    if outcome.resumed and runtime.worker is not None:
+        runtime.worker.wake()
+    return {"campaign_id": campaign.id, "state": campaign.state, **outcome.as_dict()}
 
 
 @router.delete("/{campaign_id}/selection")

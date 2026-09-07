@@ -35,6 +35,8 @@ from app.db.repositories import (
     running_campaign,
     sending_days_before,
 )
+from app.extract import manual
+from app.extract.build import SourceResult
 from app.sending.templates import approval_state, followup_template
 from app.settings import Settings
 
@@ -292,6 +294,140 @@ def add_selection(
     campaign.queue_built_at = None
     session.flush()
     return selection
+
+
+@dataclass(slots=True)
+class AddOutcome:
+    """What happened when addresses were added to a campaign.
+
+    Every step is reported because several of them change state: the campaign
+    may have been paused, its send list rebuilt, and it may or may not have
+    started again. A campaign left silently paused is the worst outcome this
+    can produce, so the fields that say so are not optional.
+    """
+
+    added: dict[str, object]
+    selection: dict[str, object]
+    queued: int = 0
+    paused: bool = False
+    resumed: bool = False
+    #: Why the resume was refused, if it was. Empty when nothing was paused.
+    blocked_by: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            **self.added,
+            "selection": self.selection,
+            "queued": self.queued,
+            "paused": self.paused,
+            "resumed": self.resumed,
+            "blocked_by": self.blocked_by,
+        }
+
+
+def add_addresses(
+    session: Session,
+    campaign: Campaign,
+    found: SourceResult,
+    settings: Settings,
+) -> AddOutcome:
+    """Store hand-added addresses and attach them to ``campaign``.
+
+    A running campaign is paused for the edit and started again afterwards.
+    That is safe rather than clever: ``Worker._current_campaign`` asks for a
+    ``running`` campaign and then promotes a ``queued`` one, and a paused
+    campaign is neither, so nothing can go out in the middle of this.
+
+    The whole sequence is here rather than in the route so the ordering is in
+    one place. It has to be exactly this, and each step is load-bearing:
+
+    * ``add_selection`` clears ``queue_built_at``, and it is genuinely stale -
+      the send list does not contain the new addresses yet - so the queue is
+      rebuilt before anything tries to resume.
+    * ``add_selection`` also clears ``previewed_at``, and ``resume`` refuses
+      without it. But that gate means *you have read the message that will go
+      out*, and adding recipients does not change the message - only a template
+      or A/B change does, and those still clear it. So the stamp is carried
+      across rather than faked by generating a preview nobody looked at.
+    """
+    was_sending = campaign.state in (CampaignState.RUNNING.value, CampaignState.QUEUED.value)
+    # Checked before anything is written. `add_selection` would refuse a
+    # finished campaign on its own, but only after the addresses had been
+    # stored and - worse - after a running campaign had been paused for an edit
+    # that was never going to land.
+    if not (campaign.state in EDITABLE_STATES or was_sending):
+        _assert_editable(campaign)
+
+    previewed_at = campaign.previewed_at
+    outcome = AddOutcome(added={}, selection={})
+
+    if was_sending:
+        pause(session, campaign)
+        outcome.paused = True
+
+    report = manual.add(session, found)
+    outcome.added = report.as_dict()
+    if not report.added:
+        # Nothing usable was found, so there is nothing to attach and no reason
+        # to have disturbed the campaign. Put it back exactly as it was.
+        if outcome.paused:
+            _restart(session, campaign, previewed_at, settings, outcome)
+        return outcome
+
+    # Adding the same batch twice - the same file re-uploaded after a
+    # correction, the same list pasted again - lands on one source, so a second
+    # selection naming it would be a duplicate line saying nothing new.
+    already = any(
+        s.mode == SelectionMode.INCLUDE_SOURCE.value
+        and (s.payload or {}).get("source") == report.source
+        for s in campaign.selections
+    )
+    if not already:
+        add_selection(
+            session,
+            campaign,
+            SelectionMode.INCLUDE_SOURCE,
+            # Typed by hand, so treated as chosen by name: the per-company cap
+            # and the suspect rule both stand aside. See `_cap_per_domain`.
+            {"source": report.source, "picked": True},
+        )
+    # Reading `campaign.selections` above loaded the collection, and
+    # `add_selection` adds through the session rather than through the
+    # relationship - so without this the new selection is invisible to
+    # `resolve_selection`, which walks the same collection. The queue then gets
+    # rebuilt from the old list and the addresses you just typed are nowhere.
+    session.expire(campaign, ["selections"])
+    campaign.previewed_at = previewed_at
+
+    built = build_queue(session, campaign, settings)
+    queued = built["queued"]
+    outcome.queued = queued if isinstance(queued, int) else 0
+    outcome.selection = {k: v for k, v in built.items() if k != "queued"}
+
+    if outcome.paused:
+        _restart(session, campaign, previewed_at, settings, outcome)
+    return outcome
+
+
+def _restart(
+    session: Session,
+    campaign: Campaign,
+    previewed_at: datetime | None,
+    settings: Settings,
+    outcome: AddOutcome,
+) -> None:
+    """Start a campaign this function paused, or say why it could not.
+
+    Swallowing the refusal would leave a campaign stopped with nothing on screen
+    to explain it - which is worse than the edit failing outright, because
+    sending simply stops and everything still looks fine.
+    """
+    campaign.previewed_at = previewed_at
+    try:
+        resume(session, campaign, settings)
+        outcome.resumed = True
+    except CampaignError as exc:
+        outcome.blocked_by = [part.strip() for part in str(exc).split(";") if part.strip()]
 
 
 def clear_selections(session: Session, campaign: Campaign) -> None:
