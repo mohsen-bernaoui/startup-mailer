@@ -167,6 +167,10 @@ class Settings(BaseSettings):
     imap_port: int = 993
     bounce_scan_interval_minutes: int = Field(default=60, ge=5)
     reply_scan_interval_minutes: int = Field(default=15, ge=5)
+    #: How often to re-ask DNS which domains can receive mail. The sweep
+    #: only re-checks answers that have gone stale, so a short interval
+    #: costs a handful of lookups rather than four thousand.
+    domain_check_interval_hours: int = Field(default=3, ge=1)
 
     # --- notifications -----------------------------------------------------
     #: One or more channels, comma-separated: ``email,callmebot``.  Kept as a

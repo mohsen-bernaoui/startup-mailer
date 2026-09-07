@@ -20,7 +20,7 @@ from app.campaigns.schedule import (
     validate,
     warmup_quota,
 )
-from app.settings import HARD_DAILY_CEILING
+from app.settings import HARD_DAILY_CEILING, parse_weekdays
 
 CAP = 200
 
@@ -198,7 +198,19 @@ class TestStartingToday:
         assert plan.first_send == self._at(9, 10)
 
     def test_a_future_start_date_is_left_alone(self) -> None:
+        """The start date has to be a day the schedule actually sends on.
+
+        This asked for `today + 6` and asserted the plan started there, which is
+        true five days in seven: run it on a Monday and the sixth day is a
+        Sunday, which the default weekdays exclude, so the plan correctly moved
+        to the Monday after and the test read that as a bug. Advancing to the
+        next allowed day keeps the thing being tested - that a future date is not
+        pulled forward - and drops the accidental dependency on which day it is
+        run.
+        """
         ahead = date.today() + timedelta(days=6)
+        while ahead.weekday() not in parse_weekdays(request().weekdays):
+            ahead += timedelta(days=1)
         plan = self._plan(self._at(18, 4), ahead)
         assert plan.first_send.date() == ahead
 

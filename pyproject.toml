@@ -28,6 +28,10 @@ dependencies = [
     # --- cli / http ---------------------------------------------------------
     "typer>=0.15.0",
     "httpx>=0.28.0",
+    # --- deliverability -----------------------------------------------------
+    # The standard library has no MX lookup, and parsing `nslookup` output
+    # differs per platform - not something a send guard should rest on.
+    "dnspython>=2.7.0",
 ]
 
 [project.optional-dependencies]

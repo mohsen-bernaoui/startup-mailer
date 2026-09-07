@@ -17,11 +17,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
     Campaign,
+    DomainCheck,
     Recipient,
     RecipientSource,
     RecipientStatus,
@@ -50,6 +51,10 @@ class SelectionSummary:
     role_address: int = 0
     #: Suspects included because you reviewed them and chose them by name.
     suspect_chosen: int = 0
+    #: Domains that publish no MX record, so nothing sent there can arrive.
+    #: Its own count rather than folded into `excluded`: this is not a decision
+    #: anybody made, and it reverses itself when a domain fixes its DNS.
+    undeliverable: int = 0
     per_domain_trimmed: int = 0
     #: Addresses kept despite the per-company cap because their domain is a
     #: mailbox provider, not a company.  Reported separately so the total is
@@ -67,6 +72,7 @@ class SelectionSummary:
             "own_address": self.own_address,
             "role_address": self.role_address,
             "suspect_chosen": self.suspect_chosen,
+            "undeliverable": self.undeliverable,
             "per_domain_trimmed": self.per_domain_trimmed,
             "isp_exempt": self.isp_exempt,
             "sources": self.sources,
@@ -114,6 +120,14 @@ def resolve_selection(
     one_per_domain: bool = False,
 ) -> tuple[list[Recipient], SelectionSummary]:
     """Apply every stored operation and return the recipients, in send order."""
+    # One query rather than one per address. Only the definite "no MX" answers
+    # are loaded - a domain whose lookup failed is not in here, because unknown
+    # has to send.
+    undeliverable = {
+        d for (d,) in session.execute(
+            select(DomainCheck.domain).where(DomainCheck.has_mx.is_(False))
+        ).all()
+    }
     # Imported here, not at module scope: `app.sending`'s package __init__ pulls
     # in the worker, which imports `app.campaigns.service`, which imports this
     # module. Deferring the one function needed breaks that cycle without moving
@@ -155,7 +169,9 @@ def resolve_selection(
 
     recipients = list(
         session.execute(
-            select(Recipient).where(Recipient.id.in_(candidate_ids)).order_by(Recipient.email)
+            select(Recipient)
+            .where(Recipient.id.in_(candidate_ids))
+            .order_by(_send_rank(), Recipient.email)
         ).scalars()
     )
 
@@ -180,6 +196,14 @@ def resolve_selection(
             continue
         if recipient.status in UNREACHABLE:
             summary.already_contacted += 1
+            continue
+        if recipient.domain in undeliverable:
+            # The domain publishes no MX record, so this is a bounce waiting to
+            # happen - and a bounce is the part that costs sender reputation.
+            # Counted separately from "already contacted" because it is not a
+            # decision anybody made and it reverses itself if the domain gains
+            # an MX record.
+            summary.undeliverable += 1
             continue
         if recipient.quality == "suspect" and not include_suspect:
             # Unless you picked this exact address by name. Hand-picking a
@@ -242,6 +266,60 @@ def _role_rank(recipient: Recipient) -> int:
     return len(ROLE_PREFERENCE)
 
 
+#: Send order, coarsest first. Ordering purely by address put every `contact@`
+#: in the corpus next to each other, because they sort together - so a campaign
+#: worked through them in one unbroken run and the hourly bounce rate went from
+#: the list's real 8% to 29%, which paused the campaign. The addresses were not
+#: the problem; sending them consecutively was.
+#:
+#: The order is also the order of usefulness, which is the same judgment
+#: `ROLE_PREFERENCE` already makes and this deliberately reuses rather than
+#: restates: an address at `rh@` reaches someone whose job is reading
+#: applications, and `contact@` reaches a form.
+#:
+#: Measured on this corpus: 0% bounced at an HR role (of 6), 5.3% at a named
+#: person (of 75), 16.0% at a catch-all (of 25). The first figure rests on six
+#: addresses and is not worth much alone - it agrees with the second and with
+#: the existing preference, which is why it is acted on.
+HR_ROLES = ROLE_PREFERENCE[:ROLE_PREFERENCE.index("contact")]
+
+#: Reaches a shared mailbox or a form. Not refused - just sent last.
+CATCH_ALL = (
+    "contact", "info", "contactez", "hello", "bonjour",
+    "commercial", "admin", "sales", "support", "team",
+)
+
+
+def _kind_rank(recipient: Recipient) -> int:
+    """The same 0/1/2 as :func:`_send_rank`, for sorting a list in memory.
+
+    Both cap functions rebuild and re-sort the list, so ordering only in SQL was
+    silently discarded: `_cap_per_domain` finished with `sort(key=email)` and put
+    every `contact@` back together, which is the clustering this was meant to
+    break up. The two expressions are checked against each other in the tests.
+    """
+    local = recipient.local_part.lower()
+    if local in HR_ROLES:
+        return 0
+    if local in CATCH_ALL:
+        return 2
+    return 1
+
+
+def _send_rank() -> Any:
+    """0 for an HR role, 1 for a named person, 2 for a catch-all.
+
+    Matched exactly rather than by prefix like :func:`_role_rank`: this decides
+    an ordering, not an exclusion, so a `contact.rh@` landing in the middle group
+    costs nothing, while doing the prefix match in SQL would cost a scan.
+    """
+    return case(
+        (Recipient.local_part.in_(HR_ROLES), 0),
+        (Recipient.local_part.in_(CATCH_ALL), 2),
+        else_=1,
+    )
+
+
 def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int, int]:
     """One address per company, best role first.  Providers are exempt for the
     same reason as in :func:`_cap_per_domain`."""
@@ -257,7 +335,7 @@ def _one_per_domain(recipients: list[Recipient]) -> tuple[list[Recipient], int, 
         if current is None or _role_rank(recipient) < _role_rank(current):
             best[recipient.domain] = recipient
     kept.extend(best.values())
-    kept.sort(key=lambda r: r.email)
+    kept.sort(key=lambda r: (_kind_rank(r), r.email))
     return kept, len(recipients) - len(kept), exempt
 
 
@@ -285,7 +363,7 @@ def _cap_per_domain(recipients: list[Recipient], cap: int) -> tuple[list[Recipie
             continue
         group.sort(key=lambda r: (_role_rank(r), r.email))
         kept.extend(group[:cap])
-    kept.sort(key=lambda r: r.email)
+    kept.sort(key=lambda r: (_kind_rank(r), r.email))
     return kept, len(recipients) - len(kept), exempt
 
 

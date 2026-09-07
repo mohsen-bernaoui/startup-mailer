@@ -26,6 +26,7 @@ from email.utils import make_msgid
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -35,6 +36,7 @@ from app.db.engine import session_scope
 from app.db.models import (
     Campaign,
     CampaignState,
+    DomainCheck,
     Followup,
     QueueEntry,
     QueueState,
@@ -541,6 +543,18 @@ class Worker:
         entry = blocklist.find(session, recipient.email)
         if entry is not None:
             return entry.describe()
+        # And anything whose domain was found undeliverable after it was built.
+        # Read from the recorded answer rather than resolved here: the send path
+        # is not the place to wait on DNS, and a lookup that timed out mid-send
+        # would have to be treated as "unknown" anyway. `is_(False)` and not a
+        # falsy test - NULL means not known, and not known sends.
+        dead = session.execute(
+            select(DomainCheck.error).where(
+                DomainCheck.domain == recipient.domain, DomainCheck.has_mx.is_(False)
+            )
+        ).scalars().first()
+        if dead is not None:
+            return f"cannot receive mail: {dead or 'no MX record'}"
         if recipient.status in (
             RecipientStatus.SENT.value,
             RecipientStatus.BOUNCED.value,

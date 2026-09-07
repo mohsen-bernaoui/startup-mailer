@@ -31,6 +31,8 @@ from app.inbox.commands import CommandReport, scan_commands
 from app.inbox.replies import ReplyReport, scan_replies
 from app.logging import get_logger
 from app.notify import NotificationDispatcher, Severity
+from app.sending import deliverability
+from app.sending.deliverability import SweepReport
 from app.settings import Settings
 
 log = get_logger(__name__)
@@ -101,6 +103,15 @@ class Maintenance:
                 timedelta(minutes=2),
                 self.run_command_scan,
                 now + timedelta(seconds=90),
+            ),
+            # Starts a minute in, so a fresh deployment sweeps the corpus at
+            # once rather than waiting three hours to find out which domains
+            # cannot receive mail.
+            Job(
+                "domain-check",
+                timedelta(hours=self.settings.domain_check_interval_hours),
+                self.run_domain_check,
+                now + timedelta(minutes=1),
             ),
             Job("daily-digest", timedelta(minutes=15), self.maybe_send_digest, now),
             Job("backup", timedelta(hours=6), self.run_backup, now + timedelta(minutes=10)),
@@ -199,6 +210,36 @@ class Maintenance:
     def _command_scan(self) -> CommandReport:
         with session_scope() as session:
             return scan_commands(session, self.settings)
+
+    async def run_domain_check(self) -> None:
+        """Ask DNS which domains can receive mail, and settle the ones that cannot.
+
+        In a thread like the other scans: the first sweep of a fresh corpus is
+        four thousand lookups, and the maintenance loop runs its jobs one after
+        another - a long job here would delay every other one.
+        """
+        report = await asyncio.to_thread(self._domain_check)
+        if report.dead or report.skipped_entries:
+            await self.dispatcher.notify(
+                "domains.checked", report.summary(), Severity.INFO
+            )
+
+    def _domain_check(self) -> SweepReport:
+        with session_scope() as session:
+            report = deliverability.sweep(session)
+            if report.checked:
+                record_event(
+                    session,
+                    "domains.checked",
+                    report.summary(),
+                    payload={
+                        "checked": report.checked,
+                        "dead": report.dead,
+                        "unknown": report.unknown,
+                        "skipped": report.skipped_entries,
+                    },
+                )
+            return report
 
     async def drain_event_alerts(self) -> None:
         """Send anything important that was recorded but never announced.

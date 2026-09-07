@@ -613,6 +613,40 @@ class DailyCounter(Base):
     count: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class DomainCheck(Base):
+    """Whether a domain can receive mail at all.
+
+    Addresses were validated for syntax and for a plausible TLD, and nothing
+    asked the one question that decides whether a message can arrive. A dead
+    domain was therefore discovered by bouncing - the most expensive way to find
+    out, because the bounce is the part that costs sender reputation. Three of
+    the first eight bounces on this corpus were domains with no MX record at
+    all, one of them a typo of a domain that is perfectly alive.
+
+    Kept per domain rather than per address: 9,222 addresses share 4,306
+    domains, and deliverability is a fact about the domain.
+
+    Its own table rather than a column on :class:`Company`, because these are
+    different things with different lifecycles - a company is an organisation
+    you are applying to, and most of these domains you will never write to.
+
+    ``has_mx`` is deliberately nullable, and null is not "dead". A timeout, a
+    SERVFAIL or a missing resolver all mean *unknown*, and unknown always sends:
+    a DNS problem at our end must never quietly stop a campaign.
+    """
+
+    __tablename__ = "domain_checks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    domain: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    #: True has MX, False has none, NULL not known.
+    has_mx: Mapped[bool | None] = mapped_column(Boolean, index=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
+    #: Why a lookup produced nothing, kept so an unknown is arguable rather than
+    #: silent - the same reason a discarded reply keeps its phrase.
+    error: Mapped[str] = mapped_column(String(255), default="")
+
+
 class Event(Base):
     """Audit trail.  The UI activity feed, the stats screen and the WhatsApp
     notifier all read from this one table."""
