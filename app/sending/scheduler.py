@@ -404,9 +404,23 @@ class Worker:
         # enforces that. Recording a revived follow-up under step 1 again would
         # be rejected by the index after the mail had already gone out, which
         # lands on the `send.unrecorded` critical path.
+        # The campaign that scheduled it, not `None`. `Followup.campaign_id` has
+        # always carried this and the send row never copied it, so a follow-up
+        # belonged to no campaign at all: its bounce counted against nothing, and
+        # a reply to it - and follow-ups are where most replies come from, which
+        # is why they run first above - could not be shown under the campaign
+        # that earned it.
+        #
+        # This makes a campaign's `sent` include its own follow-ups, which is
+        # what "how did this campaign do" should always have meant. Queue counts
+        # are unaffected: `campaign_progress` reads `QueueEntry`, not `Send`.
         self._record_send(
             session,
-            campaign=None,
+            campaign=(
+                session.get(Campaign, followup.campaign_id)
+                if followup.campaign_id is not None
+                else None
+            ),
             recipient=recipient,
             template=template,
             status=SendStatus.SENT,
