@@ -208,3 +208,7 @@ skills-lock.json
 .github/agents/impeccable-finish-reviewer.agent.md
 .github/agents/impeccable-manual-edit-applier.agent.md
 .codex/hooks.json
+.github/skills/impeccable/scripts/impeccable
+.github/skills/impeccable/scripts/impeccable.cmd
+.github/skills/impeccable/scripts/VERSION
+.github/skills/impeccable/scripts/bin/windows-x64/impeccable.exe
