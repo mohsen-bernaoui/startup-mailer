@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from email.message import Message
 from typing import Any
 
@@ -32,10 +33,25 @@ from sqlalchemy.orm import Session
 
 from app.campaigns import service
 from app.db.models import Campaign, Event
-from app.db.repositories import record_event
-from app.inbox.client import ImapError, body_text, fetch, is_own_mail, mailbox, search_since
+from app.db.repositories import (
+    campaign_outcome,
+    campaigns_overview,
+    record_event,
+    running_campaign,
+)
+from app.inbox.client import (
+    ImapError,
+    body_text,
+    fetch,
+    is_own_mail,
+    mailbox,
+    search_since,
+    spoofing_suspected,
+)
 from app.inbox.replies import _strip_quoted
 from app.logging import get_logger
+from app.notify import compose
+from app.notify.message import send_reply
 from app.settings import Settings
 
 log = get_logger(__name__)
@@ -55,6 +71,10 @@ class CommandReport:
     scanned: int = 0
     applied: list[dict[str, str]] = field(default_factory=list)
     refused: list[dict[str, str]] = field(default_factory=list)
+    #: Commands answered in the thread. Separate from `applied` because most
+    #: commands now *answer* without changing anything - `stats` and `help` are
+    #: the common case and neither is an action.
+    answered: list[dict[str, str]] = field(default_factory=list)
     error: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -62,6 +82,7 @@ class CommandReport:
             "scanned": self.scanned,
             "applied": self.applied,
             "refused": self.refused,
+            "answered": self.answered,
             "error": self.error,
         }
 
@@ -90,24 +111,49 @@ def command_word(text: str) -> str:
     return match.group(0) if match else ""
 
 
-def _tokens(session: Session) -> dict[str, int]:
-    """Message-ID -> campaign, from the ids the worker recorded when it sent."""
-    tokens: dict[str, int] = {}
+#: How long a thread stays a valid key.  Every token ever issued used to work
+#: for ever, which makes an old thread a permanent one. A fresh control thread
+#: arrives on every start, so there is always a live one to reply to.
+TOKEN_LIFETIME = timedelta(days=30)
+
+
+def _tokens(session: Session, now: datetime | None = None) -> dict[str, int | None]:
+    """Message-ID -> campaign, for the tokens still in date.
+
+    The value is ``None`` for the control thread, which is not about any one
+    campaign: it is the thread ``stats`` and ``help`` are asked from, and the one
+    a command names its campaign in. Every token used to be bound to a campaign,
+    so there was nowhere to ask a question that was not about one.
+    """
+    cutoff = (now or datetime.now()) - TOKEN_LIFETIME
+    tokens: dict[str, int | None] = {}
     for event in session.execute(
-        select(Event).where(Event.kind == "notify.command_token")
+        select(Event).where(
+            Event.kind == "notify.command_token", Event.ts >= cutoff
+        )
     ).scalars():
         payload = event.payload or {}
-        message_id, campaign_id = payload.get("message_id"), payload.get("campaign_id")
-        if message_id and campaign_id:
-            tokens[str(message_id)] = int(campaign_id)
+        message_id = payload.get("message_id")
+        if not message_id:
+            continue
+        campaign_id = payload.get("campaign_id")
+        tokens[str(message_id)] = int(campaign_id) if campaign_id else None
     return tokens
 
 
 def _handled(session: Session) -> set[str]:
-    """Replies already acted on, so a command is not re-run on every scan."""
+    """Replies already dealt with, so a command is not re-run on every scan.
+
+    ``command.answered`` belongs here as much as the other two. Most commands
+    now *answer* without changing anything - `stats` is the common case - and a
+    reply that is answered but not recorded as handled is answered again every
+    two minutes, for ever.
+    """
     done: set[str] = set()
     for event in session.execute(
-        select(Event).where(Event.kind.in_(("command.applied", "command.refused")))
+        select(Event).where(
+            Event.kind.in_(("command.applied", "command.refused", "command.answered"))
+        )
     ).scalars():
         reply_id = (event.payload or {}).get("reply_id")
         if reply_id:
@@ -148,26 +194,35 @@ def scan_commands(session: Session, settings: Settings) -> CommandReport:
                 reply_id = str(message.get("Message-ID", "")).strip()
                 if not reply_id or reply_id in handled:
                     continue
+
+                # The first of the three factors that authenticate a command.
+                # A `From` header is trivially forged; a message that arrived
+                # from outside cannot avoid being stamped by our own MX.
+                spoofed = spoofing_suspected(message)
+                if spoofed:
+                    log.warning("commands.rejected_unauthenticated",
+                                reply_id=reply_id, reason=spoofed)
+                    _refuse(session, report, reply_id, "?",
+                            f"the message failed authentication ({spoofed})")
+                    continue
+
                 report.scanned += 1
-
-                word = command_word(body_text(message))
-                if word not in COMMANDS and word not in REFUSED:
+                references = _referenced(message)
+                if not any(ref in tokens for ref in references):
+                    # Ordinary mail to yourself, not an answer to us. Recorded so
+                    # `_handled` stops it being reconsidered every two minutes.
+                    _refuse(session, report, reply_id, "?",
+                            "it is not a reply to one of my messages")
                     continue
 
-                campaign_id = next(
-                    (tokens[ref] for ref in _referenced(message) if ref in tokens), None
+                # `None` for the control thread, which is about no campaign.
+                thread_campaign = next(
+                    (tokens[ref] for ref in references if ref in tokens), None
                 )
-                if campaign_id is None:
-                    _refuse(session, report, reply_id, word,
-                            "it is not a reply to a campaign notification")
-                    continue
-                if word in REFUSED:
-                    _refuse(session, report, reply_id, word,
-                            f"'{word}' would start sending, and that stays in the console "
-                            "behind the approval gates")
-                    continue
-
-                _apply(session, report, reply_id, word, campaign_id, settings)
+                _obey(
+                    session, report, settings, message, reply_id,
+                    body_text(message), thread_campaign,
+                )
     except ImapError as exc:
         report.error = str(exc)
         log.warning("commands.scan_failed", error=str(exc))
@@ -176,27 +231,195 @@ def scan_commands(session: Session, settings: Settings) -> CommandReport:
     return report
 
 
+def _parse(text: str) -> tuple[str, str]:
+    """``(word, rest)`` from what you actually typed.
+
+    Only the unquoted part: every reply quotes our message back, and ours says
+    *"Reply 'pause' or 'stop'"*, so reading the whole body would find a command
+    in every reply ever sent.
+    """
+    head = _strip_quoted(text).strip()
+    # One line. A reply with a paragraph under it is a note to yourself, not a
+    # command with an essay attached.
+    first_line = next((ln.strip() for ln in head.splitlines() if ln.strip()), "")
+    match = _FIRST_WORD.search(first_line.lower())
+    if not match:
+        return "", ""
+    word = match.group(0)
+    return word, first_line[match.end():].strip(" :,-").strip()
+
+
+def _resolve(session: Session, name: str, thread_campaign: int | None) -> tuple[
+    Campaign | None, str
+]:
+    """The campaign a command means, or why it cannot be told.
+
+    In order: the name you typed, the campaign this thread is about, the one
+    campaign running. Anything else is refused *with the names it knows*, because
+    a refusal that does not say what would have worked is a dead end.
+    """
+    campaigns = list(session.execute(select(Campaign)).scalars())
+    if name:
+        wanted = name.strip().lower()
+        exact = [c for c in campaigns if c.name.lower() == wanted]
+        if len(exact) == 1:
+            return exact[0], ""
+        partial = [c for c in campaigns if wanted in c.name.lower()]
+        if len(partial) == 1:
+            return partial[0], ""
+        if len(partial) > 1:
+            listed = ", ".join(f"{c.name} (#{c.id})" for c in partial[:6])
+            return None, f"“{name}” matches more than one campaign: {listed}"
+        return None, f"I have no campaign called “{name}”"
+
+    if thread_campaign is not None:
+        found = session.get(Campaign, thread_campaign)
+        if found is None:
+            return None, "the campaign this thread was about no longer exists"
+        return found, ""
+
+    running = running_campaign(session)
+    if running is not None:
+        return running, ""
+    return None, "no campaign is running, so tell me which one you mean"
+
+
+def _obey(
+    session: Session,
+    report: CommandReport,
+    settings: Settings,
+    message: Message,
+    reply_id: str,
+    body: str,
+    thread_campaign: int | None,
+) -> None:
+    """Read one command and answer it, whatever the outcome.
+
+    Every branch produces a reply. A refused command used to write an event
+    nobody reads, which on a channel whose whole point is that you are away from
+    the screen is indistinguishable from the message never arriving.
+    """
+    word, rest = _parse(body)
+    answer: Any
+
+    if not word:
+        return  # an empty reply is not a command; say nothing rather than nag
+
+    if word == "help":
+        _answer(session, report, settings, message, reply_id, word, compose.command_help())
+        return
+
+    if word == "stats":
+        if rest:
+            campaign, why = _resolve(session, rest, thread_campaign)
+            answer = (
+                compose.campaign_stats(campaign_outcome(session, campaign.id))
+                if campaign is not None
+                else compose.command_refused(why, known=_names(session))
+            )
+        else:
+            answer = compose.stats_overview(campaigns_overview(session))
+        _answer(session, report, settings, message, reply_id, word, answer)
+        return
+
+    if word in REFUSED:
+        reason = (
+            f"“{word}” would start sending, and that stays in the console behind "
+            "the approval gates."
+        )
+        _answer(session, report, settings, message, reply_id, word,
+                compose.command_refused(reason))
+        # Recorded as well as answered: the refusal is part of the audit trail
+        # that says what this channel was asked to do, and the screen reads it.
+        _refuse(session, report, reply_id, word, reason)
+        return
+
+    if word in COMMANDS:
+        # "Stop please" and "pause it" are how people actually write. Words after
+        # the command are read as a campaign name only when they *are* one;
+        # otherwise they are politeness and the thread says which campaign is
+        # meant. The confirmation names what was acted on, which is the check
+        # that matters - you find out immediately, in the same thread.
+        campaign, why = _resolve(session, rest, thread_campaign)
+        if campaign is None and rest:
+            campaign, why = _resolve(session, "", thread_campaign)
+        if campaign is None:
+            _answer(session, report, settings, message, reply_id, word,
+                    compose.command_refused(why, known=_names(session)))
+            return
+        _apply(session, report, settings, message, reply_id, word, campaign)
+        return
+
+    # Not a command - so it may be a campaign name. Read-only by construction:
+    # the only thing a bare word can produce is a stats reply, which is what
+    # makes accepting arbitrary words safe.
+    campaign, why = _resolve(session, f"{word} {rest}".strip(), thread_campaign)
+    _answer(
+        session, report, settings, message, reply_id, word,
+        compose.campaign_stats(campaign_outcome(session, campaign.id))
+        if campaign is not None
+        else compose.command_refused(why, known=_names(session)),
+    )
+
+
+def _names(session: Session) -> list[str]:
+    return [c.name for c in session.execute(
+        select(Campaign).order_by(Campaign.id.desc())
+    ).scalars()]
+
+
+def _answer(
+    session: Session,
+    report: CommandReport,
+    settings: Settings,
+    message: Message,
+    reply_id: str,
+    word: str,
+    answer: Any,
+) -> None:
+    """Send the reply into the same conversation, and record that we did.
+
+    ``In-Reply-To`` and ``References`` are what make it land in the thread you
+    asked from rather than as a new email at the top of the inbox - which is the
+    difference between a conversation and a notification you have to go and
+    match up yourself.
+    """
+    sent = send_reply(settings, answer, to_message=message)
+    report.answered.append({"reply_id": reply_id, "command": word, "sent": str(sent)})
+    record_event(
+        session,
+        "command.answered",
+        f"Answered “{word}” in the thread",
+        payload={"reply_id": reply_id, "command": word, "delivered": sent},
+    )
+
+
 def _apply(
     session: Session,
     report: CommandReport,
+    settings: Settings,
+    message: Message,
     reply_id: str,
     word: str,
-    campaign_id: int,
-    settings: Settings,
+    campaign: Campaign,
 ) -> None:
-    campaign = session.get(Campaign, campaign_id)
-    if campaign is None:
-        _refuse(session, report, reply_id, word, f"campaign {campaign_id} no longer exists")
-        return
+    campaign_id = campaign.id
+    name = campaign.name
     try:
         if word == "pause":
             service.pause(session, campaign, "")
         else:
             service.stop(session, campaign)
     except service.CampaignError as exc:
+        _answer(session, report, settings, message, reply_id, word,
+                compose.command_refused(str(exc)))
         _refuse(session, report, reply_id, word, str(exc))
         return
 
+    # Answered in the thread, not announced as a new message. A confirmation you
+    # have to go and find is barely a confirmation.
+    _answer(session, report, settings, message, reply_id, word,
+            compose.command_applied(word, name, campaign.state))
     report.applied.append({"reply_id": reply_id, "command": word, "campaign_id": str(campaign_id)})
     record_event(
         session,

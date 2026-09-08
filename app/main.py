@@ -14,6 +14,8 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
+from email.utils import make_msgid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -29,9 +31,19 @@ from app import logging as applog
 from app.api import api_router, versioned_router
 from app.api.deps import runtime
 from app.campaigns.materialize import settle_stale_claims
+from app.campaigns.schedule import warmup_quota
 from app.db.engine import create_all, session_scope
+from app.db.repositories import (
+    campaigns_overview,
+    last_event,
+    record_event,
+    running_campaign,
+    sending_days_before,
+    sends_today,
+)
 from app.maintenance import Maintenance
-from app.notify import NotificationDispatcher, Severity, build_notifier
+from app.notify import NotificationDispatcher, Severity, build_notifier, compose
+from app.sending import policy
 from app.sending.scheduler import Worker
 from app.sending.templates import seed_defaults
 from app.settings import get_settings
@@ -140,13 +152,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await worker.start()
     await maintenance.start()
 
-    # Not CRITICAL: missing credentials are a normal state for a dry-run-only
-    # setup, and CRITICAL bypasses quiet hours - so every restart woke you.
-    await dispatcher.notify(
-        "app.started",
-        _startup_message(settings, problems),
-        Severity.HIGH if problems else Severity.INFO,
-    )
+    await _open_control_thread(settings, dispatcher, problems)
     log.info("app.started", version=__version__, notify_backend=dispatcher.backend_name)
 
     try:
@@ -194,10 +200,92 @@ def _log_startup_checklist(
         )
 
 
-def _startup_message(settings: Any, problems: list[str]) -> str:
-    if problems:
-        return "Mailer started but cannot send yet: " + "; ".join(problems)
-    return f"Mailer started - ready to send as {settings.gmail_user}"
+#: A restart inside this window reuses the thread already open.  Without it a
+#: crash loop mails you every few seconds, and the channel you would use to find
+#: out why becomes the thing burying the answer.
+CONTROL_THREAD_EVERY = timedelta(hours=1)
+
+#: Module-level, because this runs outside the lifespan's local logger.
+_log = applog.get_logger("app.main")
+
+
+async def _open_control_thread(
+    settings: Any, dispatcher: NotificationDispatcher, problems: list[str]
+) -> None:
+    """The thread every mail command is answered from.
+
+    Sent with a ``Message-ID`` we choose and record, so a reply to it can be
+    recognised - the same device the campaign start notice has always used,
+    except that this token names **no campaign**. That is what makes it possible
+    to ask a question that is not about one, which is why `stats` had nowhere to
+    be asked from before.
+
+    Sent directly rather than queued: the queue coalesces, and a digest carries
+    one Message-ID for several messages, so a reply to it could not say which one
+    it meant.
+    """
+    token = make_msgid(domain=settings.gmail_user.split("@")[-1] or "localhost")
+    try:
+        with session_scope() as session:
+            recent = last_event(session, "notify.command_token")
+            if recent is not None and datetime.now() - recent < CONTROL_THREAD_EVERY:
+                _log.info("control_thread.skipped", reason="one was opened within the hour")
+                return
+
+            now = datetime.now(settings.timezone)
+            campaign = running_campaign(session)
+            schedule = campaign.schedule if campaign else None
+            quota = schedule.daily_quota if schedule else settings.default_daily_quota
+            ceiling = min(quota, settings.daily_cap)
+            if settings.warmup_enabled:
+                ceiling = warmup_quota(
+                    policy.sending_day_index(sending_days_before(session, now.date())),
+                    ceiling,
+                )
+            start, end = (
+                (schedule.window_start, schedule.window_end)
+                if schedule
+                else tuple(settings.default_send_window.split("-"))
+            )
+            answer = compose.control_thread(
+                state={
+                    "ready": not problems,
+                    "problems": problems,
+                    "sent_today": sends_today(session, now.date()),
+                    "ceiling": ceiling,
+                    "window": f"{start}-{end}",
+                },
+                campaigns=campaigns_overview(session),
+            )
+            record_event(
+                session,
+                "notify.command_token",
+                "Control thread opened - replies to it are obeyed",
+                payload={"campaign_id": None, "message_id": token},
+            )
+    # Broad on purpose: failing to compose the welcome must not stop the app
+    # from starting, and the plain fallback still says what happened.
+    except Exception as exc:
+        _log.warning("control_thread.compose_failed", error=str(exc))
+        await dispatcher.notify(
+            "app.started",
+            "Mailer started but cannot send yet: " + "; ".join(problems)
+            if problems
+            else f"Mailer started - ready to send as {settings.gmail_user}",
+            Severity.HIGH if problems else Severity.INFO,
+        )
+        return
+
+    # Not CRITICAL: missing credentials are a normal state for a dry-run-only
+    # setup, and CRITICAL bypasses quiet hours - so every restart woke you.
+    await dispatcher.send_now(
+        "app.started",
+        answer.text,
+        Severity.HIGH if problems else Severity.INFO,
+        token,
+        subject=answer.subject,
+        html=answer.html,
+    )
 
 
 def _seed_suppression_file(path: Path) -> None:

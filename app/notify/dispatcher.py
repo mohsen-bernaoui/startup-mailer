@@ -113,12 +113,29 @@ class NotificationDispatcher:
             datetime.now().time(), *self._quiet_hours
         )
 
+    async def send_rendered(self, notification: Notification) -> bool:
+        """Send an already-composed notification, subject, HTML and all.
+
+        The queue takes a kind and a string because that is all most callers
+        have. A rendered message carries its own subject, its HTML part and -
+        for an answer to a mail command - the headers that put it back in the
+        conversation you asked from, none of which survive being flattened into
+        two arguments.
+
+        Never queued: coalescing several of these would merge threads that must
+        stay apart, and an answer you asked for thirty seconds ago is not
+        something to hold until the next flush.
+        """
+        return await asyncio.to_thread(self._safe_send, notification)
+
     async def send_now(
         self,
         kind: str,
         text: str,
         severity: Severity = Severity.INFO,
         message_id: str = "",
+        subject: str = "",
+        html: str = "",
     ) -> bool:
         """Bypass the queue - used by the "send a test message" button, where
         the whole point is immediate feedback.
@@ -128,7 +145,8 @@ class NotificationDispatcher:
         so a reply to it could not say which campaign it meant.
         """
         notification = Notification(
-            kind=kind, text=text, severity=severity, message_id=message_id
+            kind=kind, text=text, severity=severity, message_id=message_id,
+            subject=subject, html=html,
         )
         return await asyncio.to_thread(self._safe_send, notification)
 

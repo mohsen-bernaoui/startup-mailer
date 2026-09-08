@@ -161,6 +161,46 @@ def is_own_mail(message: Message, settings: Settings) -> bool:
     return sender in own
 
 
+#: The receiving server whose verdict we trust.  A sender can put whatever it
+#: likes in an `Authentication-Results` header; only the one our own MX added
+#: means anything, and reading the wrong one is the usual way this check is got
+#: wrong.
+_OUR_AUTHSERV = "mx.google.com"
+_AUTH_FAILURES = ("=fail", "=softfail", "=permerror", "=temperror")
+
+
+def spoofing_suspected(message: Message) -> str:
+    """Why this message looks forged, or ``""``.
+
+    Mail commands are authenticated by three independent things: the message
+    never came from outside, the ``From`` is ours, and the ``In-Reply-To`` names
+    a random token. This is the first of them.
+
+    The rule is *reject on a recorded failure*, not *require a pass*, and that is
+    an empirical decision rather than a preference. Gmail adds **no**
+    authentication headers at all to mail you send from your own account to
+    yourself - not ``Authentication-Results``, not ``Received-SPF``. Requiring a
+    pass would refuse every genuine command.
+
+    Absence is itself the evidence: a message injected from outside cannot avoid
+    being stamped, because it arrives through Google's MX and is authenticated on
+    the way in. So a bare message never came from outside, and a stamped one is
+    judged on what the stamp says.
+    """
+    for raw in message.get_all("Authentication-Results") or []:
+        header = str(raw)
+        # Only our own server's verdict. A forged header naming someone else's
+        # authserv-id is just text the sender wrote.
+        if _OUR_AUTHSERV not in header.split(";")[0]:
+            continue
+        lowered = header.lower().replace(" ", "")
+        for failure in _AUTH_FAILURES:
+            for mechanism in ("spf", "dkim", "dmarc"):
+                if f"{mechanism}{failure}" in lowered:
+                    return f"{mechanism}{failure.replace('=', ' ')} at {_OUR_AUTHSERV}"
+    return ""
+
+
 def subject_of(message: Message) -> str:
     """The Subject header as text a person - or a regex - can read.
 

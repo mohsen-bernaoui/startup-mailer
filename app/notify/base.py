@@ -39,6 +39,18 @@ class Notification:
     #: command sent by mail, since a forger would have to guess a random token.
     #: Empty for every other notification, which keeps the default behaviour.
     message_id: str = ""
+    #: Written, not lifted from the first line of ``text``.  Promoting the first
+    #: line meant a one-line notification - a reply, a bounce, the daily digest -
+    #: had a subject identical to its body, which is a subject that tells you
+    #: nothing you would not learn by opening it.  Empty falls back to the old
+    #: behaviour, so a caller that has not been converted still works.
+    subject: str = ""
+    #: The rich part.  Empty for the channels that cannot show it - WhatsApp gets
+    #: ``text`` and always will.
+    html: str = ""
+    #: Set to answer inside an existing conversation rather than start a new one.
+    in_reply_to: str = ""
+    references: str = ""
 
     @property
     def urgent(self) -> bool:

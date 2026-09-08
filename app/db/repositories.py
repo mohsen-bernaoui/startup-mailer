@@ -728,6 +728,56 @@ def send_stats(
     }
 
 
+def campaigns_overview(session: Session) -> list[dict[str, Any]]:
+    """Every campaign with what it has produced, newest first.
+
+    One query rather than ``campaign_outcome`` per campaign: this answers the
+    mail command, which runs on a phone against however many campaigns exist, and
+    a per-campaign round trip would make the answer arrive slower the longer you
+    have been using the product.
+
+    Campaigns that never sent anything are included with zeroes. A draft you
+    started and abandoned is exactly the thing you want named when you ask what
+    is going on, and a query built from ``sends`` alone drops it.
+    """
+    sent = (
+        select(
+            Send.campaign_id.label("cid"),
+            func.count(Send.id).label("sent"),
+            func.count(func.distinct(
+                case((Recipient.status == RecipientStatus.REPLIED.value, Send.recipient_id))
+            )).label("replied"),
+        )
+        .join(Recipient, Recipient.id == Send.recipient_id)
+        .where(Send.status == SendStatus.SENT.value)
+        .group_by(Send.campaign_id)
+        .subquery()
+    )
+    rows = session.execute(
+        select(
+            Campaign.id,
+            Campaign.name,
+            Campaign.state,
+            Campaign.created_at,
+            func.coalesce(sent.c.sent, 0),
+            func.coalesce(sent.c.replied, 0),
+        )
+        .outerjoin(sent, sent.c.cid == Campaign.id)
+        .order_by(Campaign.id.desc())
+    ).all()
+    return [
+        {
+            "id": campaign_id,
+            "name": name,
+            "state": state,
+            "created_at": created.isoformat(timespec="seconds") if created else None,
+            "sent": int(sent_count),
+            "replied": int(replied_count),
+        }
+        for campaign_id, name, state, created, sent_count, replied_count in rows
+    ]
+
+
 def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
     """What one campaign actually produced.
 

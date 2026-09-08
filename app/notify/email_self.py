@@ -17,8 +17,9 @@ from __future__ import annotations
 
 from app.logging import get_logger
 from app.notify.base import Notification, Severity
-from app.sending.smtp_client import GmailSender, SmtpAuthError, build_message
-from app.settings import NOTIFICATION_HEADER, Settings
+from app.notify.message import build_notification
+from app.sending.smtp_client import GmailSender, SmtpAuthError
+from app.settings import Settings
 
 log = get_logger(__name__)
 
@@ -33,16 +34,24 @@ _PREFIX = {
 
 
 def _subject(notification: Notification) -> str:
-    """Severity and the first line, so the notification is triageable unopened.
+    """Severity, then what the message is about.
 
-    A digest of several events has no single first line worth promoting, so it
-    says how many instead.
+    A written subject when the sender supplied one, which is the point: promoting
+    the first line of the body meant a one-line notification had a subject
+    identical to its body, and an inbox full of those tells you nothing until you
+    open every one.
+
+    The old behaviour remains as the fallback, for the notifications that have no
+    subject of their own and for a digest, which has no single first line worth
+    promoting and says how many instead.
     """
     prefix = _PREFIX[notification.severity]
-    first = notification.text.strip().splitlines()[0] if notification.text.strip() else ""
+    if notification.subject:
+        return f"{prefix} {notification.subject}"[:SUBJECT_LIMIT]
     if notification.kind == "digest":
         lines = len(notification.text.strip().splitlines())
         return f"{prefix} {lines} updates"
+    first = notification.text.strip().splitlines()[0] if notification.text.strip() else ""
     subject = f"{prefix} {first}" if first else f"{prefix} {notification.kind}"
     return subject[:SUBJECT_LIMIT]
 
@@ -59,17 +68,19 @@ class EmailNotifier:
             log.warning("notify.email.unconfigured", kind=notification.kind)
             return False
 
-        message = build_message(
+        # `build_notification`, not `build_message`: the latter assembles the job
+        # applications, and the reason they carry no HTML part is the reason it
+        # must not learn how. See app/notify/message.py.
+        message = build_notification(
             to=recipient,
             subject=_subject(notification),
-            body=notification.text,
+            text=notification.text,
+            html=notification.html,
             settings=self._settings,
-            attachment=None,
             message_id=notification.message_id or None,
+            in_reply_to=notification.in_reply_to,
+            references=notification.references,
         )
-        # Marks the message as ours for the inbox scanner.  Set after assembly
-        # because ``build_message`` owns the standard headers.
-        message[NOTIFICATION_HEADER] = "1"
 
         # A fresh connection each time rather than the worker's long-lived one:
         # notifications are rare, and sharing an SMTP connection between the
