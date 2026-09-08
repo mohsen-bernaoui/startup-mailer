@@ -8,6 +8,8 @@ import {
   dailyChart,
   deliverabilityChart,
   funnelChart,
+  replierList,
+  replyMixChart,
   sourceChart,
   stepChart,
   variantChart,
@@ -53,6 +55,12 @@ export async function loadStats() {
   $('st-chart').replaceChildren(dailyChart(data.daily));
   $('st-variants').replaceChildren(variantChart(data.variants));
   $('st-funnel').replaceChildren(funnelChart(data));
+  // The campaign name is worth a column only when the filter is not already a
+  // campaign - otherwise it repeats the same word down every row.
+  const oneCampaign = Boolean(Number($('st-campaign').value));
+  $('st-reply-mix').replaceChildren(replyMixChart(data.by_reply_kind));
+  $('st-repliers').replaceChildren(
+    replierList(data.repliers, { withCampaign: !oneCampaign }));
   $('st-steps').replaceChildren(stepChart(data.by_step));
   $('st-source-chart').replaceChildren(sourceChart(data.by_source));
   $('st-bounce-source').replaceChildren(

@@ -29,6 +29,18 @@
           </div>
           <button type="submit" id="st-apply" class="primary">Apply</button>
         </form>
+        <!-- The only panel here that never said what it counted, and the one
+             carrying the numbers most easily misread. How the three filters
+             compose was guesswork, and the two reply counts read as a
+             contradiction without the last sentence. -->
+        <p class="note mt-3">
+          Everything below is narrowed by all three filters together: one
+          campaign, one period, initial messages or follow-ups.
+          <strong>Sent</strong> counts messages — a person written to three times
+          is three of them. <strong>Replies</strong> and the rate count people,
+          once each, and leave out automatic answers: an out-of-office is not a
+          company answering. The full split is in “What came back”.
+        </p>
         <div class="grid mt-3" id="st-totals"></div>
         <!-- The campaign's own controls, once one is selected. Reading a bad
              bounce rate and having to navigate elsewhere to stop it is the
@@ -46,7 +58,8 @@
         <div class="panel">
           <h2>Where it leaks</h2>
           <p class="note">Sent, then how many were delivered, then how many
-             answered. Each step shows what it lost.</p>
+             answered. Each step shows what it lost. The last bar counts
+             people, so an automatic reply is not in it.</p>
           <div id="st-funnel" class="mt-3"></div>
         </div>
         <div class="panel">
@@ -55,6 +68,23 @@
              <span class="mono">FOLLOWUP_DAYS</span> decide when they go.</p>
           <div id="st-steps" class="mt-3"></div>
         </div>
+      </div>
+
+      <!-- Beside the funnel, whose last bar is the number this explains. The
+           reply count and the reply *rate* count different things on purpose,
+           and until this panel existed the difference was invisible: eight
+           companies had answered campaign #9 and every number said five. -->
+      <div class="panel">
+        <h2>What came back</h2>
+        <p class="note">Every reply these filters cover, by what it turned out to
+           be. The automatic band is deliberately the quietest — its width is how
+           much of the reply count is a machine rather than a person. The
+           addresses below are who to answer.</p>
+        <div id="st-reply-mix" class="mt-3"></div>
+        <details class="mt-4">
+          <summary>Show who replied</summary>
+          <div id="st-repliers" class="mt-3"></div>
+        </details>
       </div>
 
       <div class="panel">
@@ -74,7 +104,9 @@
       <div class="panel">
         <h2>Deliverability</h2>
         <p class="note">The number that pauses every campaign, before it fires. Until
-           now the first you heard of a bounce spike was the pause itself.</p>
+           now the first you heard of a bounce spike was the pause itself. The
+           check needs a minimum number of sends in the hour before it will act,
+           so an early spike on a handful of messages does not stop anything.</p>
         <div id="st-deliverability"></div>
         <details class="mt-4">
           <summary>Show the daily numbers</summary>

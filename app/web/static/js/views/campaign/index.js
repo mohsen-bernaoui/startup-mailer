@@ -1,9 +1,9 @@
 import { guard, onClick, submitting } from '../../core/actions.js';
 import { api } from '../../core/api.js';
 import { $, el, setGate, toast } from '../../core/dom.js';
-import { ago, stat } from '../../core/format.js';
+import { stat } from '../../core/format.js';
 import { clearFieldError, fieldError } from '../../core/forms.js';
-import { funnelChart, replyMixChart } from '../../lib/charts.js';
+import { funnelChart, replierList, replyMixChart } from '../../lib/charts.js';
 import { show } from '../../core/router.js';
 import { rememberCampaign, rememberedCampaign, requireCampaign, state } from '../../core/state.js';
 import { renderRotation } from './rotation.js';
@@ -314,11 +314,16 @@ async function renderReport(c) {
 
     // Two pictures, two questions. What came back, and where the list leaks.
     el('h4', { className: 'mt-4' }, 'What came back'),
-    replyMixChart(r.repliers),
+    replyMixChart(r.by_reply_kind),
     el('h4', { className: 'mt-4' }, 'Where it leaks'),
     funnelChart({ sent_total: r.sent, bounced: r.bounced, replied: r.replied }),
 
-    replierList(r),
+    r.replies_total
+      ? el('div', { className: 'mt-4' },
+          el('h4', {}, 'Who replied'),
+          // No campaign name: there is only one campaign on this screen.
+          replierList(r.repliers))
+      : '',
 
     rows.length > 1
       ? el('div', { className: 'wide-scroll mt-4' }, el('table', { 'aria-label': 'Reply rate by message variant' },
@@ -334,37 +339,6 @@ async function renderReport(c) {
   );
 }
 
-/* Which addresses answered.
- *
- * The count alone tells you something happened and not who it happened with,
- * and the address is the whole point: it is what you open Gmail and search for.
- * Tagged by kind so an out-of-office is distinguishable from a question at a
- * glance rather than by opening each one. */
-const KIND_WORD = {
-  interest: 'wants to talk',
-  refusal: 'declined',
-  on_file: 'kept on file',
-  opt_out: 'asked to stop',
-  auto: 'automatic',
-};
-
-function replierList(r) {
-  const rows = r.repliers || [];
-  if (!rows.length) return '';
-  return el('div', { className: 'mt-4' },
-    el('h4', {}, 'Who replied'),
-    el('div', { className: 'mini mt-2' }, ...rows.map((reply) =>
-      el('div', { title: reply.subject || '' },
-        el('span', { className: 'mono' }, reply.email),
-        el('span', { className: 'note' }, `  ${ago(reply.received_at)}`),
-        KIND_WORD[reply.kind]
-          ? el('span', { className: `tag ${reply.automatic ? '' : 'clean'}` },
-               KIND_WORD[reply.kind])
-          : ''))),
-    rows.length >= 50
-      ? el('p', { className: 'note mt-2' }, 'Showing the 50 most recent.')
-      : '');
-}
 
 /* The four build steps have a real dependency order that the backend already
  * enforces on approval. The UI used to render them as four always-enabled

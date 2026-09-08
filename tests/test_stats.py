@@ -34,6 +34,8 @@ from app.db.repositories import (
 )
 from tests.ui_source import JS
 
+REPO = Path(__file__).resolve().parent.parent
+
 #: Every key of the payload that carries a number narrowed by the filters. A new
 #: one added here without wiring the filter through fails `test_every_number`.
 NARROWED = ("sent_total", "contacted", "replied", "bounced")
@@ -569,15 +571,209 @@ class TestACampaignKnowsWhoAnsweredIt:
 
     def test_the_list_is_capped(self, app_db) -> None:  # type: ignore[no-untyped-def]
         """A long campaign should not put a thousand rows through the report."""
-        from app.db.repositories import CAMPAIGN_REPLY_LIMIT, campaign_outcome
+        from app.db.repositories import REPLY_LIST_LIMIT, campaign_outcome
 
         with app_db.session_scope() as session:
             campaign = self._campaign_with_replies(
-                session, ["unknown"] * (CAMPAIGN_REPLY_LIMIT + 5)
+                session, ["unknown"] * (REPLY_LIST_LIMIT + 5)
             )
             outcome = campaign_outcome(session, campaign.id)
 
-        assert len(outcome["repliers"]) == CAMPAIGN_REPLY_LIMIT
+        assert len(outcome["repliers"]) == REPLY_LIST_LIMIT
+        # The chart counts separately, or it would chart fifty of fifty-five and
+        # call that the total.
+        assert outcome["replies_total"] == REPLY_LIST_LIMIT + 5
+
+
+class TestTheReplyListNarrowsWithTheScreen:
+    """`send_filters` exists so "the next statistic added here is correct by
+    default" - every query in `send_stats` applies the same list, because an
+    earlier version windowed two of six outputs and left the rest lifetime.
+
+    A reply list that ignored the filters would be the same defect wearing new
+    clothes: the Stats screen would narrow its tables and show every reply ever
+    received underneath them.
+    """
+
+    def _reply_to(self, session, campaign, email, *, kind="unknown", step=0, days_ago=0):  # type: ignore[no-untyped-def]
+        from app.db.models import Reply
+
+        template = session.query(Template).filter(Template.name == "en_initial").one()
+        local, domain = email.split("@")
+        recipient = Recipient(
+            email=email, domain=domain, local_part=local, quality="clean",
+            status=(RecipientStatus.SENT.value if kind == "auto"
+                    else RecipientStatus.REPLIED.value),
+        )
+        session.add(recipient)
+        session.flush()
+        when = datetime.now() - timedelta(days=days_ago)
+        send = Send(
+            campaign_id=campaign.id if campaign else None, recipient_id=recipient.id,
+            template_id=template.id, step=step, status=SendStatus.SENT.value, sent_at=when,
+        )
+        session.add(send)
+        session.flush()
+        session.add(Reply(
+            recipient_id=recipient.id, send_id=send.id, from_email=email,
+            message_id=f"<{email}-{step}@x>", subject="Re: Candidature", body="...",
+            kind=kind, received_at=when,
+        ))
+        session.flush()
+
+    def _two_campaigns(self, session):  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+
+        one = Campaign(name="one", state="done")
+        two = Campaign(name="two", state="done")
+        session.add_all([one, two])
+        session.flush()
+        self._reply_to(session, one, "a@one.tn")
+        self._reply_to(session, one, "b@one.tn", kind="auto")
+        self._reply_to(session, two, "c@two.tn")
+        return one, two
+
+    def test_the_campaign_filter_narrows_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            one, two = self._two_campaigns(session)
+            assert {r["email"] for r in send_stats(
+                session, days=None, campaign_id=one.id)["repliers"]} == {
+                    "a@one.tn", "b@one.tn"}
+            assert {r["email"] for r in send_stats(
+                session, days=None, campaign_id=two.id)["repliers"]} == {"c@two.tn"}
+
+    def test_with_no_campaign_it_shows_every_one(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The screen's default. A reply carries its campaign so the row still
+        says which, without having to go and look it up."""
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            self._two_campaigns(session)
+            repliers = send_stats(session, days=None)["repliers"]
+
+        assert len(repliers) == 3
+        assert {r["campaign"] for r in repliers} == {"one", "two"}
+
+    def test_the_period_filter_narrows_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            campaign = Campaign(name="windowed", state="done")
+            session.add(campaign)
+            session.flush()
+            self._reply_to(session, campaign, "recent@x.tn", days_ago=1)
+            self._reply_to(session, campaign, "old@x.tn", days_ago=60)
+
+            assert len(send_stats(session, days=None)["repliers"]) == 2
+            assert [r["email"] for r in send_stats(session, days=7)["repliers"]] == [
+                "recent@x.tn"
+            ]
+
+    def test_the_message_filter_narrows_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            campaign = Campaign(name="stepped", state="done")
+            session.add(campaign)
+            session.flush()
+            self._reply_to(session, campaign, "first@x.tn", step=0)
+            self._reply_to(session, campaign, "chased@x.tn", step=1)
+
+            assert [r["email"] for r in send_stats(
+                session, days=None, step=0)["repliers"]] == ["first@x.tn"]
+            assert [r["email"] for r in send_stats(
+                session, days=None, step=-1)["repliers"]] == ["chased@x.tn"]
+
+    def test_the_kind_counts_narrow_too(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The chart is drawn from these, so a filter the counts ignored would
+        put a picture of everything above a table of one campaign."""
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            one, _ = self._two_campaigns(session)
+            everything = send_stats(session, days=None)
+            just_one = send_stats(session, days=None, campaign_id=one.id)
+
+        assert everything["by_reply_kind"] == {"unknown": 2, "auto": 1}
+        assert just_one["by_reply_kind"] == {"unknown": 1, "auto": 1}
+        assert just_one["replies_total"] == 2 and just_one["replies_auto"] == 1
+
+    def test_the_two_screens_cannot_disagree(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """`campaign_outcome` grew its own copy of this arithmetic, and one day
+        later Stats and the campaign screen described the same campaign
+        differently. It reads `send_stats` now, and this says so."""
+        from app.db.repositories import campaign_outcome, send_stats
+
+        with app_db.session_scope() as session:
+            one, _ = self._two_campaigns(session)
+            stats = send_stats(session, days=None, campaign_id=one.id)
+            report = campaign_outcome(session, one.id)
+
+        for key in ("replies_total", "replies_auto", "by_reply_kind"):
+            assert report[key] == stats[key], f"{key} differs between the two screens"
+        assert [r["email"] for r in report["repliers"]] == [
+            r["email"] for r in stats["repliers"]
+        ]
+
+
+class TestAFollowUpBelongsToItsCampaign:
+    """`_send_due_followup` recorded its send with `campaign=None`, so a
+    follow-up belonged to no campaign: its bounce counted against nothing, and a
+    reply to it could not be shown under the campaign that earned it.
+
+    That is not cosmetic. The scheduler runs follow-ups first because "follow-ups
+    are where most replies come from", and JAGOS had 278 of them scheduled with
+    none sent yet - so every reply they earn would have been unattributable.
+    """
+
+    def test_a_reply_to_a_follow_up_lands_under_its_campaign(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The behaviour, not the call site: a follow-up send that carries its
+        campaign puts the reply it earns on that campaign's screen."""
+        from app.db.models import Campaign, Reply
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = Campaign(name="chaser", state="running")
+            session.add(campaign)
+            template = session.query(Template).filter(Template.name == "en_initial").one()
+            session.flush()
+
+            recipient = Recipient(
+                email="rh@chased.tn", domain="chased.tn", local_part="rh",
+                quality="clean", status=RecipientStatus.REPLIED.value,
+            )
+            session.add(recipient)
+            session.flush()
+            # A follow-up: step 1, and carrying the campaign that scheduled it.
+            send = Send(
+                campaign_id=campaign.id, recipient_id=recipient.id, template_id=template.id,
+                step=1, status=SendStatus.SENT.value, sent_at=datetime.now(),
+            )
+            session.add(send)
+            session.flush()
+            session.add(Reply(
+                recipient_id=recipient.id, send_id=send.id, from_email=recipient.email,
+                message_id="<chase@x>", subject="Re: Candidature", body="...",
+                kind="unknown", received_at=datetime.now(),
+            ))
+            session.flush()
+
+            outcome = campaign_outcome(session, campaign.id)
+
+        assert [r["email"] for r in outcome["repliers"]] == ["rh@chased.tn"]
+        assert outcome["replies_total"] == 1
+
+    def test_the_call_site_no_longer_discards_the_campaign(self) -> None:
+        """Asserted against the source, because the alternative is waiting until
+        the eleventh of September to find out."""
+        source = (REPO / "app" / "sending" / "scheduler.py").read_text(encoding="utf-8")
+        block = source.split("def _send_due_followup(", 1)[1].split("\n    @staticmethod", 1)[0]
+        assert "campaign=None" not in block, "a follow-up still records no campaign"
+        assert "followup.campaign_id" in block
 
 
 class TestTheRepliesPanelShowsReplies:

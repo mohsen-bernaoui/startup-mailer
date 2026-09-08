@@ -1,5 +1,5 @@
 import { $, el } from '../core/dom.js';
-import { pct } from '../core/format.js';
+import { ago, pct } from '../core/format.js';
 
 /* ----------------------------------------------------------------- charts */
 /* Hand-drawn SVG rather than a charting library: the page has no build step
@@ -138,19 +138,22 @@ const REPLY_KINDS = [
   ['auto', 'automatic'],
 ];
 
-export function replyMixChart(repliers) {
-  const rows = repliers || [];
-  if (!rows.length) {
+export function replyMixChart(byKind) {
+  // Counts, not a list of replies: the list is capped at fifty, so counting it
+  // would chart fifty of sixty and call that the total.
+  const counts = byKind || {};
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  if (!total) {
     return empty('No replies yet. They usually take several days.');
   }
-  const counts = new Map(REPLY_KINDS.map(([kind]) => [kind, 0]));
-  for (const reply of rows) {
-    // An unrecognised kind is counted rather than dropped: a reply missing from
-    // the picture is the failure this chart exists to fix.
-    counts.set(reply.kind, (counts.get(reply.kind) || 0) + 1);
-  }
-  const present = REPLY_KINDS.filter(([kind]) => counts.get(kind) > 0);
-  const total = rows.length;
+  // An unrecognised kind is still counted, under its own name: a reply missing
+  // from the picture is the failure this chart exists to fix.
+  const known = new Set(REPLY_KINDS.map(([kind]) => kind));
+  const present = [
+    ...REPLY_KINDS.filter(([kind]) => counts[kind] > 0),
+    ...Object.keys(counts).filter((kind) => !known.has(kind) && counts[kind] > 0)
+      .map((kind) => [kind, kind]),
+  ];
 
   const W = 720, H = 34;
   const node = svg('svg', {
@@ -159,21 +162,59 @@ export function replyMixChart(repliers) {
   });
   let x = 0;
   present.forEach(([kind, label]) => {
-    const count = counts.get(kind);
+    const count = counts[kind];
     const width = (count / total) * W;
     node.append(svg('rect', { x, y: 0, width, height: H, class: `c-status c-${kind}` },
       svg('title', {}, titleText(`${label}: ${count} of ${total}`))));
     x += width;
   });
 
-  const human = total - (counts.get('auto') || 0);
+  const human = total - (counts.auto || 0);
   return el('div', {},
     node,
     el('div', { className: 'legend' },
-      ...present.map(([kind, label]) => swatch(`c-${kind}`, `${label} ${counts.get(kind)}`))),
+      ...present.map(([kind, label]) => swatch(`c-${kind}`, `${label} ${counts[kind]}`))),
     el('p', { className: 'note' },
       `${total} repl${total === 1 ? 'y' : 'ies'} in total — `
       + `${human} from a person, ${total - human} automatic.`));
+}
+
+/** Which addresses answered.
+
+    A count says something happened and not who with, and the address is the
+    whole point: it is what you open Gmail and search for. Tagged by kind so an
+    out-of-office is distinguishable from a question at a glance rather than by
+    opening each one.
+
+    `withCampaign` names the campaign on each row, for the Stats screen with no
+    campaign filter set - where the context is otherwise something you would have
+    to go and look up. */
+const KIND_WORD = {
+  interest: 'wants to talk',
+  refusal: 'declined',
+  on_file: 'kept on file',
+  opt_out: 'asked to stop',
+  auto: 'automatic',
+};
+
+export function replierList(repliers, { withCampaign = false, limit = 50 } = {}) {
+  const rows = repliers || [];
+  if (!rows.length) return empty('Nobody has answered yet.');
+  return el('div', {},
+    el('div', { className: 'mini' }, ...rows.map((reply) =>
+      el('div', { title: reply.subject || '' },
+        el('span', { className: 'mono' }, reply.email),
+        el('span', { className: 'note' }, `  ${ago(reply.received_at)}`),
+        withCampaign && reply.campaign
+          ? el('span', { className: 'note' }, `  · ${reply.campaign}`)
+          : '',
+        KIND_WORD[reply.kind]
+          ? el('span', { className: `tag ${reply.automatic ? '' : 'clean'}` },
+               KIND_WORD[reply.kind])
+          : ''))),
+    rows.length >= limit
+      ? el('p', { className: 'note mt-2' }, `Showing the ${limit} most recent.`)
+      : '');
 }
 
 /** Reply rate per variant, with the sample size beside it.

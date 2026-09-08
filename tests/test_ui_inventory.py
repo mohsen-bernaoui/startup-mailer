@@ -247,6 +247,39 @@ class TestNewCapabilities:
         assert 'id="st-days"' in HTML
         assert 'id="st-templates"' in HTML
 
+    def test_every_stats_panel_says_what_it_shows(self) -> None:
+        """A panel of numbers that does not say what it counts is a panel people
+        learn to skip. Seven of the eight carried a description and Totals - the
+        one holding the filters and the headline numbers, and the easiest to
+        misread - carried none.
+
+        Asserted so the next panel added here cannot ship without one.
+        """
+        section = HTML.split('<section id="stats"', 1)[1].split("</section>", 1)[0]
+        panels = section.split('<div class="panel">')[1:]
+        assert len(panels) >= 8, "the Stats screen lost a panel"
+        # Matched as a tag rather than an exact string: a spacing class on the
+        # paragraph is not a missing description.
+        described = re.compile(r'<p class="note[^"]*">')
+        for panel in panels:
+            heading = panel.split("<h2>", 1)[1].split("</h2>", 1)[0].strip()
+            assert described.search(panel), f"panel '{heading[:40]}' has no description"
+
+    def test_stats_distinguishes_a_person_from_a_robot(self) -> None:
+        """Yesterday the campaign screen learned that an automatic reply is not a
+        company answering. Stats kept saying `5` with no explanation, so the two
+        screens described the same campaign differently."""
+        assert 'id="st-reply-mix"' in HTML, "no reply mix on Stats"
+        assert 'id="st-repliers"' in HTML, "no way to see who replied"
+        assert "replyMixChart(data.by_reply_kind)" in JS
+        assert "replierList(data.repliers" in JS
+
+    def test_the_replier_list_is_one_renderer(self) -> None:
+        """Stats and the campaign screen show the same thing; two copies of it
+        is how they start disagreeing."""
+        assert JS.count("export function replierList(") == 1
+        assert "withCampaign" in JS, "no way to name the campaign when none is filtered"
+
     def test_the_queue_is_visible_and_live(self) -> None:
         """The question this answers - "it is nine at night, what is queued and
         when does it move?" - had no answer on any screen."""

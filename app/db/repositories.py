@@ -441,6 +441,86 @@ def send_filters(
     return clauses
 
 
+#: Replies listed beside the counts.  Enough to read a week of them at a glance;
+#: the count beside the list says when there are more.
+REPLY_LIST_LIMIT = 50
+
+
+def replies_received(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+    limit: int = REPLY_LIST_LIMIT,
+) -> list[dict[str, Any]]:
+    """The replies these filters cover, newest first, with who sent them.
+
+    Joined ``Reply`` -> ``Send`` on ``send_id``: that column ties a reply to the
+    message that earned it, and therefore to a campaign, a date and a step. Going
+    through ``send_filters`` rather than filtering here is what makes the list
+    narrow with the rest of the screen instead of quietly showing everything.
+
+    This is the only place replies are counted by *what arrived* rather than by
+    ``Recipient.status``. The two disagree on purpose - an automatic reply never
+    sets that status, so an out-of-office cannot cancel the follow-ups - and the
+    disagreement was invisible: eight companies had answered campaign #9 and
+    every number in the product said five.
+    """
+    rows = session.execute(
+        select(
+            Reply.from_email,
+            Reply.kind,
+            Reply.subject,
+            Reply.received_at,
+            Campaign.name,
+        )
+        .join(Send, Send.id == Reply.send_id)
+        # Outer: a send with no campaign is still a send that earned a reply,
+        # and dropping it would hide the reply rather than merely its context.
+        .outerjoin(Campaign, Campaign.id == Send.campaign_id)
+        .where(*send_filters(days=days, campaign_id=campaign_id, step=step))
+        .order_by(Reply.received_at.desc(), Reply.id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "email": from_email,
+            "kind": kind,
+            "subject": subject,
+            "campaign": campaign_name,
+            "received_at": received_at.isoformat(timespec="seconds") if received_at else None,
+            # Named here rather than left to each screen to re-derive from
+            # `kind`, which is how two surfaces start disagreeing about what
+            # counts as a reply.
+            "automatic": kind == ReplyKind.AUTO.value,
+        }
+        for from_email, kind, subject, received_at, campaign_name in rows
+    ]
+
+
+def reply_kinds(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> dict[str, int]:
+    """How many replies of each kind these filters cover.
+
+    Counted rather than derived from :func:`replies_received`, which is capped -
+    a campaign with sixty replies would otherwise chart fifty of them and call it
+    the total.
+    """
+    rows = session.execute(
+        select(Reply.kind, func.count(Reply.id))
+        .join(Send, Send.id == Reply.send_id)
+        .where(*send_filters(days=days, campaign_id=campaign_id, step=step))
+        .group_by(Reply.kind)
+    ).all()
+    return {kind: int(count) for kind, count in rows}
+
+
 def send_stats(
     session: Session,
     days: int | None = 30,
@@ -602,11 +682,23 @@ def send_stats(
         ).scalar_one()
     )
 
+    # What actually arrived, narrowed by the same filters as everything else.
+    # `replied` above counts *people* - a recipient whose status is `replied` -
+    # and an automatic reply never sets that status, so the two numbers differ on
+    # purpose and used to differ invisibly.
+    kinds = reply_kinds(session, days=days, campaign_id=campaign_id, step=step)
+
     return {
         "by_status": by_status,
         "by_source": by_source[:20],
         "by_step": by_step,
         "by_template": by_template,
+        "by_reply_kind": kinds,
+        "replies_total": sum(kinds.values()),
+        "replies_auto": kinds.get(ReplyKind.AUTO.value, 0),
+        "repliers": replies_received(
+            session, days=days, campaign_id=campaign_id, step=step
+        ),
         # The Stats screen used to take these two from `/dashboard`, which knows
         # nothing about any filter - so filtering narrowed the tables while the
         # charts above them kept showing everything.
@@ -634,47 +726,6 @@ def send_stats(
         "bounce_rate": round(bounced / contacted, 4) if contacted else 0.0,
         "filters": {"days": days, "campaign_id": campaign_id, "step": step},
     }
-
-
-#: Replies listed on a campaign's results panel.  Enough to read a week of them
-#: at a glance; the count beside the list says when there are more.
-CAMPAIGN_REPLY_LIMIT = 50
-
-
-def campaign_replies(
-    session: Session, campaign_id: int, limit: int = CAMPAIGN_REPLY_LIMIT
-) -> list[dict[str, Any]]:
-    """Who answered this campaign, newest first.
-
-    Joined ``Reply`` -> ``Send`` on ``send_id``: that column is what ties a reply
-    to the message that earned it, and therefore to a campaign. Every reply
-    stored so far carries one.
-
-    This is the only place a reply is counted by *what arrived* rather than by
-    ``Recipient.status``. The two disagree on purpose - an automatic reply never
-    sets the status, so an out-of-office cannot cancel the follow-ups - and the
-    disagreement was invisible: eight companies had answered campaign #9 and
-    every number in the product said five.
-    """
-    rows = session.execute(
-        select(Reply.from_email, Reply.kind, Reply.subject, Reply.received_at)
-        .join(Send, Send.id == Reply.send_id)
-        .where(Send.campaign_id == campaign_id)
-        .order_by(Reply.received_at.desc(), Reply.id.desc())
-        .limit(limit)
-    ).all()
-    return [
-        {
-            "email": from_email,
-            "kind": kind,
-            "subject": subject,
-            "received_at": received_at.isoformat(timespec="seconds") if received_at else None,
-            # Named rather than left to each screen to re-derive from `kind`,
-            # which is how two surfaces end up disagreeing about what counts.
-            "automatic": kind == ReplyKind.AUTO.value,
-        }
-        for from_email, kind, subject, received_at in rows
-    ]
 
 
 def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
@@ -724,8 +775,6 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
         ).where(Followup.campaign_id == campaign_id)
     ).one()
 
-    repliers = campaign_replies(session, campaign_id)
-
     return {
         "id": campaign.id,
         "name": campaign.name,
@@ -744,12 +793,15 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
         "replied": stats["replied"],
         "reply_rate": stats["reply_rate"],
         "bounce_rate": stats["bounce_rate"],
-        # What actually arrived, which is a different question and was being
-        # answered nowhere. The two counts are shown side by side rather than
-        # reconciled: eight messages came back, five of them from a person.
-        "replies_total": len(repliers),
-        "replies_auto": sum(1 for r in repliers if r["automatic"]),
-        "repliers": repliers,
+        # Taken from `send_stats`, not counted again here. This function grew its
+        # own copy first, and one day later the Stats screen and the campaign
+        # screen were describing the same campaign differently - which is the
+        # exact drift the docstring above warns about, arriving by the exact
+        # route it names.
+        "replies_total": stats["replies_total"],
+        "replies_auto": stats["replies_auto"],
+        "by_reply_kind": stats["by_reply_kind"],
+        "repliers": stats["repliers"],
         "first_send": first_send.isoformat(timespec="seconds") if first_send else None,
         "last_send": last_send.isoformat(timespec="seconds") if last_send else None,
         # Calendar days the sending spanned, counting the first: a campaign that
