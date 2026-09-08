@@ -83,6 +83,36 @@ class NotificationDispatcher:
         except Exception as exc:
             log.warning("notify.queue_failed", kind=kind, error=str(exc))
 
+    async def deliver(
+        self, kind: str, text: str, severity: Severity = Severity.INFO
+    ) -> str:
+        """Send now and say what happened: ``sent``, ``quiet`` or ``failed``.
+
+        ``notify()`` with an answer.  The queue is fire-and-forget - it coalesces,
+        it holds, and on a failed send it drops the batch - which is fine for a
+        caller that only wants to be heard eventually, and wrong for one holding
+        a durable record it is about to mark as delivered.  The event alerts do
+        exactly that, and the failure mode was the alert saying "the mailbox is
+        unreachable" being sent over the connection that had just failed, then
+        thrown away.
+
+        Quiet hours are honoured rather than bypassed, which is the whole
+        difference from :meth:`send_now`: ``quiet`` is not a failure, and a
+        caller keeping its own record should leave it pending rather than count
+        an attempt against it.  Held that way, the record outlives a restart -
+        the in-memory ``_held`` list does not.
+        """
+        if self._quiet_now() and severity is not Severity.CRITICAL:
+            return "quiet"
+        notification = Notification(kind=kind, text=text, severity=severity)
+        sent = await asyncio.to_thread(self._safe_send, notification)
+        return "sent" if sent else "failed"
+
+    def _quiet_now(self) -> bool:
+        return self._quiet_hours is not None and in_quiet_hours(
+            datetime.now().time(), *self._quiet_hours
+        )
+
     async def send_now(
         self,
         kind: str,
@@ -117,9 +147,7 @@ class NotificationDispatcher:
         async with self._lock:
             batch, self._pending = self._pending, []
 
-        quiet = self._quiet_hours is not None and in_quiet_hours(
-            datetime.now().time(), *self._quiet_hours
-        )
+        quiet = self._quiet_now()
         if quiet:
             self._held.extend(n for n in batch if not n.urgent)
             batch = [n for n in batch if n.urgent]

@@ -245,3 +245,50 @@ class TestDispatcher:
         await dispatcher.start()
         await asyncio.sleep(0)
         await dispatcher.stop()
+
+
+class TestDeliverReportsBack:
+    """`notify()` is fire-and-forget, and on a failed send `_flush` drops the
+    batch. That is fine for a caller that only wants to be heard eventually, and
+    wrong for one holding a durable record it is about to mark as delivered.
+
+    The event-alert bridge does exactly that, and the failure it produced was the
+    alert saying "the mailbox is unreachable" being sent over the connection that
+    had just failed, then thrown away with the event already stamped notified.
+    """
+
+    async def test_a_sent_message_says_sent(self) -> None:
+        notifier = NullNotifier()
+        dispatcher = NotificationDispatcher(notifier, min_interval_seconds=1)
+        assert await dispatcher.deliver("test", "hello", Severity.HIGH) == "sent"
+        assert len(notifier.sent) == 1
+
+    async def test_a_failed_send_says_failed(self) -> None:
+        dispatcher = NotificationDispatcher(ExplodingNotifier(), min_interval_seconds=1)
+        assert await dispatcher.deliver("test", "hello", Severity.HIGH) == "failed"
+
+    async def test_quiet_hours_say_quiet_and_send_nothing(self) -> None:
+        """Distinct from `failed` on purpose: the caller keeping the record
+        should leave it pending, not count an attempt against it. A night of
+        holding would otherwise exhaust the retries before morning."""
+        notifier = NullNotifier()
+        dispatcher = NotificationDispatcher(
+            notifier, min_interval_seconds=1, quiet_hours=(time(0, 0), time(23, 59))
+        )
+        assert await dispatcher.deliver("routine", "can wait", Severity.HIGH) == "quiet"
+        assert notifier.sent == []
+
+    async def test_critical_still_ignores_quiet_hours(self) -> None:
+        notifier = NullNotifier()
+        dispatcher = NotificationDispatcher(
+            notifier, min_interval_seconds=1, quiet_hours=(time(0, 0), time(23, 59))
+        )
+        assert await dispatcher.deliver("auth", "App Password rejected",
+                                        Severity.CRITICAL) == "sent"
+        assert len(notifier.sent) == 1
+
+    async def test_a_raising_backend_is_a_failure_not_an_exception(self) -> None:
+        """Same rule as everywhere else here: a notification problem must never
+        propagate into the caller."""
+        dispatcher = NotificationDispatcher(ExplodingNotifier(), min_interval_seconds=1)
+        assert await dispatcher.deliver("test", "hello") == "failed"

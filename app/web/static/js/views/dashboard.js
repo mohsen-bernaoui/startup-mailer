@@ -130,7 +130,15 @@ export async function loadDashboard() {
 
   $('dash-health').replaceChildren(
     line('Gmail', health.ready ? 'ok' : 'not ready', health.ready),
-    line('Alerts', health.notify_backend || 'none', health.notify_backend !== 'none'),
+    // The count, not just the channel name. A backend that is configured and
+    // silently failing reads as "email · ok" otherwise, which is the most
+    // misleading line the health block could show: a broken alert channel looks
+    // exactly like a quiet week.
+    line('Alerts',
+      health.undelivered_alerts
+        ? `${health.notify_backend} — ${health.undelivered_alerts} undelivered`
+        : (health.notify_backend || 'none'),
+      health.notify_backend !== 'none' && !health.undelivered_alerts),
     line('IMAP', health.imap_enabled ? (health.last_inbox_scan
       ? `last reply ${ago(health.last_inbox_scan)}` : 'no replies yet') : 'disabled',
       health.imap_enabled),

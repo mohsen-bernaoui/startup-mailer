@@ -25,7 +25,12 @@ from app.campaigns import summary
 from app.campaigns.summary import RESULTS_AFTER_DAYS
 from app.db.engine import session_scope
 from app.db.models import Campaign, CampaignState, Event
-from app.db.repositories import campaign_outcome, record_event, send_stats
+from app.db.repositories import (
+    MAX_NOTIFY_ATTEMPTS,
+    campaign_outcome,
+    record_event,
+    send_stats,
+)
 from app.inbox.bounces import BounceReport, scan_bounces
 from app.inbox.commands import CommandReport, scan_commands
 from app.inbox.replies import ReplyReport, scan_replies
@@ -255,25 +260,80 @@ class Maintenance:
         ``info`` when you paused it by hand.  A message telling you what you just
         did is the noise that trains you to ignore the channel.
         """
-        pending = await asyncio.to_thread(self._claim_event_alerts)
-        for kind, message, level in pending:
-            severity = Severity.CRITICAL if level == "critical" else Severity.HIGH
-            await self.dispatcher.notify(kind, message, severity)
+        pending = await asyncio.to_thread(self._pending_event_alerts)
+        if not pending:
+            return
 
-    def _claim_event_alerts(self) -> list[tuple[str, str, str]]:
+        ids = [event_id for event_id, _, _, _ in pending]
+        lines = [message for _, _, message, _ in pending]
+        severity = (
+            Severity.CRITICAL
+            if any(level == "critical" for _, _, _, level in pending)
+            else Severity.HIGH
+        )
+        # Coalesced here rather than left to the dispatcher's queue, because the
+        # answer has to come back: these ids are marked delivered only if it
+        # actually went out.
+        kind = pending[0][1] if len(pending) == 1 else "digest"
+        outcome = await self.dispatcher.deliver(kind, "\n".join(lines), severity)
+        await asyncio.to_thread(self._settle_event_alerts, ids, outcome)
+
+    def _pending_event_alerts(self) -> list[tuple[int, str, str, str]]:
+        """Alerts still owed to you, oldest first.
+
+        Read without being marked.  Claiming before delivering is what lost the
+        one alert that mattered: the reply scan could not reach the mailbox, the
+        message saying so went over SMTP, SMTP needed the same DNS that had just
+        failed, and the event was already stamped notified.
+        """
         with session_scope() as session:
             events = list(
                 session.execute(
                     select(Event)
-                    .where(Event.notified.is_(False), Event.level.in_(("high", "critical")))
+                    .where(
+                        Event.notified.is_(False),
+                        Event.level.in_(("high", "critical")),
+                        Event.notify_attempts < MAX_NOTIFY_ATTEMPTS,
+                    )
                     .order_by(Event.id)
                     .limit(EVENT_ALERT_BATCH)
                 ).scalars()
             )
-            claimed = [(e.kind, e.message, e.level) for e in events]
+            return [(e.id, e.kind, e.message, e.level) for e in events]
+
+    def _settle_event_alerts(self, ids: list[int], outcome: str) -> None:
+        """Record what became of an attempt.
+
+        ``quiet`` costs nothing: the events stay pending and go out when the
+        window opens, and a night of holding must not spend the five tries a
+        real failure gets.
+        """
+        if outcome == "quiet":
+            return
+        with session_scope() as session:
+            events = list(
+                session.execute(select(Event).where(Event.id.in_(ids))).scalars()
+            )
             for event in events:
-                event.notified = True
-            return claimed
+                if outcome == "sent":
+                    event.notified = True
+                    continue
+                event.notify_attempts += 1
+                if event.notify_attempts < MAX_NOTIFY_ATTEMPTS:
+                    continue
+                # Given up on. Recorded at `info` on purpose: a `high` event
+                # about failing to send `high` events would re-enter the queue
+                # it has just fallen out of, and fail, and record another.
+                record_event(
+                    session,
+                    "notify.undelivered",
+                    f"Could not deliver an alert after {MAX_NOTIFY_ATTEMPTS} attempts: "
+                    f"{event.message[:120]}",
+                    payload={"event_id": event.id, "kind": event.kind},
+                )
+                log.warning(
+                    "notify.undelivered", event_id=event.id, kind=event.kind
+                )
 
     async def send_campaign_results(self) -> None:
         """The reply rate, once it means something.

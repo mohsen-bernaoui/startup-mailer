@@ -659,4 +659,12 @@ class Event(Base):
     kind: Mapped[str] = mapped_column(String(64), index=True)
     message: Mapped[str] = mapped_column(Text, default="")
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    #: True once the alert has actually been delivered - not once it has been
+    #: handed to the dispatcher. The two used to be the same thing, so a send
+    #: that failed marked the event notified anyway and nothing ever retried it.
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: Failed delivery attempts. Past ``MAX_NOTIFY_ATTEMPTS`` the event stops
+    #: being retried, and ``notified is False and notify_attempts >= max`` is
+    #: what "could not be delivered" means - a state worth being able to ask
+    #: about, which overloading ``notified`` would have hidden.
+    notify_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

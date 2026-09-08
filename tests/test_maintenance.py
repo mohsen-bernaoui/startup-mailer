@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from app.db.models import Event
+from app.db.repositories import MAX_NOTIFY_ATTEMPTS
 from app.maintenance import Maintenance
 from app.notify import NotificationDispatcher
 from app.notify.null import NullNotifier
@@ -145,20 +146,112 @@ class TestPrune:
 
 
 class TestEventAlerts:
-    def test_high_and_critical_events_are_claimed_once(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+    """An alert is owed until it is delivered.
+
+    It used to be marked notified the moment it was handed to the dispatcher.
+    The container's DNS went down, the reply scan recorded a `high` event saying
+    the mailbox was unreachable, and the alert about it went out over SMTP -
+    which needed the same DNS. The send failed, the event was already stamped,
+    and nothing ever retried it. The alert most likely to fail to send is the
+    one about the network being down.
+    """
+
+    def _kinds(self, maintenance) -> set[str]:  # type: ignore[no-untyped-def]
+        return {kind for _, kind, _, _ in maintenance._pending_event_alerts()}
+
+    def _ids(self, maintenance) -> list[int]:  # type: ignore[no-untyped-def]
+        return [event_id for event_id, _, _, _ in maintenance._pending_event_alerts()]
+
+    def test_high_and_critical_are_owed_and_info_is_not(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
         with app_db.session_scope() as session:
             session.add(Event(kind="a", message="critical thing", level="critical"))
             session.add(Event(kind="b", message="high thing", level="high"))
             session.add(Event(kind="c", message="routine", level="info"))
 
-        first = maintenance._claim_event_alerts()
-        assert {kind for kind, _, _ in first} == {"a", "b"}, "info was announced, or high was not"
+        assert self._kinds(maintenance) == {"a", "b"}
 
-        # `notified` is what stops the same alert going out every minute.
-        assert maintenance._claim_event_alerts() == []
+    def test_reading_them_does_not_consume_them(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The defect, stated directly: reading used to mark them."""
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        assert self._kinds(maintenance) == {"a"}
+        assert self._kinds(maintenance) == {"a"}, "an unsent alert was consumed by reading it"
+
+    def test_delivery_is_what_consumes_them(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Otherwise a pause would be re-announced every 60 seconds for ever."""
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        maintenance._settle_event_alerts(self._ids(maintenance), "sent")
+        assert self._kinds(maintenance) == set()
+
+    def test_a_failed_send_leaves_the_alert_owed(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """This is the whole fix. The next pass tries again."""
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="mailbox unreachable", level="high"))
+
+        maintenance._settle_event_alerts(self._ids(maintenance), "failed")
+        assert self._kinds(maintenance) == {"a"}, "a failed send threw the alert away"
+
+    def test_quiet_hours_cost_nothing(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Held is not failed. A night of holding must not spend the attempts a
+        real failure gets, or an alert raised at 22:01 would be given up on
+        before the window opens."""
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        for _ in range(MAX_NOTIFY_ATTEMPTS + 3):
+            maintenance._settle_event_alerts(self._ids(maintenance), "quiet")
+
+        assert self._kinds(maintenance) == {"a"}
+        with app_db.session_scope() as session:
+            assert session.query(Event).filter(Event.kind == "a").one().notify_attempts == 0
+
+    def test_it_gives_up_after_the_limit(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Bounded, because a channel that is genuinely misconfigured would
+        otherwise retry every sixty seconds for the life of the process."""
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        for _ in range(MAX_NOTIFY_ATTEMPTS):
+            maintenance._settle_event_alerts(self._ids(maintenance), "failed")
+
+        assert self._kinds(maintenance) == set(), "it kept retrying past the limit"
+
+    def test_giving_up_is_visible(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """An alert that silently stops being retried is worse than one that was
+        never raised: the feed shows it and nothing says it never arrived."""
+        from app.db.repositories import undelivered_alerts
+
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        for _ in range(MAX_NOTIFY_ATTEMPTS):
+            maintenance._settle_event_alerts(self._ids(maintenance), "failed")
+
+        with app_db.session_scope() as session:
+            assert undelivered_alerts(session) == 1
+            given_up = session.query(Event).filter(Event.kind == "notify.undelivered").all()
+            assert len(given_up) == 1
+            # `info`, not `high`: a high event about failing to send high events
+            # would re-enter the queue it has just fallen out of.
+            assert given_up[0].level == "info"
+            assert undelivered_alerts(session) == 1, "the give-up notice counted itself"
+
+    def test_an_alert_still_owed_is_not_counted_as_undelivered(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """"Not yet sent" and "could not be sent" are different answers."""
+        from app.db.repositories import undelivered_alerts
+
+        with app_db.session_scope() as session:
+            session.add(Event(kind="a", message="high thing", level="high"))
+
+        maintenance._settle_event_alerts(self._ids(maintenance), "failed")
+        with app_db.session_scope() as session:
+            assert undelivered_alerts(session) == 0
 
     def test_nothing_pending_is_not_an_error(self, maintenance) -> None:  # type: ignore[no-untyped-def]
-        assert maintenance._claim_event_alerts() == []
+        assert maintenance._pending_event_alerts() == []
 
 
 class TestTheLoopSurvivesAFailingJob:
@@ -219,17 +312,19 @@ class TestAPauseReachesYou:
         session.flush()
         return campaign
 
+    def _paused(self, maintenance) -> list[tuple[int, str, str, str]]:  # type: ignore[no-untyped-def]
+        return [p for p in maintenance._pending_event_alerts() if p[1] == "campaign.paused"]
+
     def test_a_campaign_that_pauses_itself_is_announced(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
         from app.campaigns import service
 
         with app_db.session_scope() as session:
             service.pause(session, self._campaign(session), "bounce rate 8.2% over 50 sends")
 
-        claimed = maintenance._claim_event_alerts()
-        paused = [c for c in claimed if c[0] == "campaign.paused"]
+        paused = self._paused(maintenance)
         assert paused, "a campaign stopped itself and nothing would tell you"
-        assert paused[0][2] == "high"
-        assert "8.2%" in paused[0][1], "the reason is what makes the alert worth reading"
+        assert paused[0][3] == "high"
+        assert "8.2%" in paused[0][2], "the reason is what makes the alert worth reading"
 
     def test_pausing_it_yourself_stays_quiet(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
         from app.campaigns import service
@@ -237,20 +332,19 @@ class TestAPauseReachesYou:
         with app_db.session_scope() as session:
             service.pause(session, self._campaign(session))
 
-        claimed = maintenance._claim_event_alerts()
-        assert not [c for c in claimed if c[0] == "campaign.paused"]
+        assert self._paused(maintenance) == []
 
-    def test_an_alert_is_claimed_exactly_once(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+    def test_an_alert_is_announced_exactly_once(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
         """Otherwise a pause would be re-announced every 60 seconds for ever."""
         from app.campaigns import service
 
         with app_db.session_scope() as session:
             service.pause(session, self._campaign(session), "template error")
 
-        first = [c for c in maintenance._claim_event_alerts() if c[0] == "campaign.paused"]
-        second = [c for c in maintenance._claim_event_alerts() if c[0] == "campaign.paused"]
+        first = self._paused(maintenance)
         assert len(first) == 1
-        assert second == []
+        maintenance._settle_event_alerts([p[0] for p in first], "sent")
+        assert self._paused(maintenance) == []
 
 
 class TestTheOpenConsoleIsToldToo:

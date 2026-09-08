@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import SessionDep, SettingsDep, runtime
 from app.db.models import CampaignSchedule
+from app.db.repositories import undelivered_alerts
 from app.notify import Severity
 from app.sending.smtp_client import GmailSender
 from app.settings import Settings
@@ -79,6 +80,11 @@ def health(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "backends": list(settings.notify_backends),
             "active": runtime.dispatcher.backend_name if runtime.dispatcher else "none",
             "dispatcher_running": runtime.dispatcher is not None,
+            # Alerts that were raised, retried, and never got through. The
+            # failure is otherwise invisible: the event sits in the feed and
+            # simply never reached your phone, which looks exactly like an alert
+            # nobody ever raised.
+            "undelivered": undelivered_alerts(session),
         },
         # Warnings are reported apart from problems and never affect ``ready``:
         # an unconfigured notification channel is worth seeing and must not stop

@@ -359,6 +359,37 @@ def record_event(
 DEBUG = "debug"
 
 
+#: Delivery attempts before an alert is given up on. The alert job runs every
+#: sixty seconds, so this is five minutes of trying - the outage that exposed
+#: the problem lasted fifty-three seconds. Bounded rather than endless because a
+#: channel that is genuinely misconfigured would otherwise retry for the life of
+#: the process, holding every alert behind it.
+#:
+#: Defined here rather than in ``maintenance`` because both the loop that counts
+#: attempts and the query that reports the result need it, and the maintenance
+#: loop already imports this module while the reverse would be a cycle.
+MAX_NOTIFY_ATTEMPTS = 5
+
+
+def undelivered_alerts(session: Session) -> int:
+    """Alerts that were given up on: tried, failed every time, never sent.
+
+    Distinct from "not yet sent", which is the same row with attempts to spare.
+    Worth a number on the screen because the failure is invisible otherwise -
+    the alert exists in the feed and simply never reached your phone, which
+    looks exactly like an alert that was never raised.
+    """
+    return int(
+        session.execute(
+            select(func.count(Event.id)).where(
+                Event.notified.is_(False),
+                Event.level.in_(("high", "critical")),
+                Event.notify_attempts >= MAX_NOTIFY_ATTEMPTS,
+            )
+        ).scalar_one()
+    )
+
+
 def recent_events(
     session: Session, limit: int = 50, *, exclude_levels: tuple[str, ...] = ()
 ) -> list[Event]:

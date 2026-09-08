@@ -32,6 +32,7 @@ from app.db.repositories import (
     sending_days_before,
     sends_today,
     status_breakdown,
+    undelivered_alerts,
     variant_performance,
 )
 from app.sending import policy
@@ -284,6 +285,11 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "notify_backend": (
                 runtime.dispatcher.backend_name if runtime.dispatcher else settings.notify_backend
             ),
+            # Alerts raised, retried, and never delivered. Zero almost always,
+            # and the one number that says the alerting itself is broken - which
+            # is otherwise the least visible failure in the product, because a
+            # silent channel looks exactly like a quiet week.
+            "undelivered_alerts": undelivered_alerts(session),
             "imap_enabled": settings.imap_enabled,
             # The last scan that *ran*, not the last reply it happened to find.
             # Reading "reply.received" meant that with no replies ever matched -
