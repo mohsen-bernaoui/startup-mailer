@@ -489,6 +489,91 @@ class TestTheScanIsObservable:
             assert session.get(Recipient, recipient).status == RecipientStatus.REPLIED.value
 
 
+class TestABlipDoesNotFailAScan:
+    """The container's DNS went away for fifty-three seconds and took three
+    scans down with it - reply, command and bounce - plus the alert about it,
+    since that goes out over SMTP and needed the same DNS.
+
+    The connect had no retry: one `gaierror` and the whole scan was over.
+    """
+
+    def _settings(self):  # type: ignore[no-untyped-def]
+        return get_settings()
+
+    def test_it_retries_and_succeeds(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        from app.inbox import client
+
+        attempts: list[int] = []
+
+        class FakeConnection:
+            def login(self, *_a):  # type: ignore[no-untyped-def]
+                return None
+
+            def select(self, *_a):  # type: ignore[no-untyped-def]
+                return None
+
+            def logout(self):  # type: ignore[no-untyped-def]
+                return None
+
+        def flaky(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise OSError(-2, "Name or service not known")
+            return FakeConnection()
+
+        monkeypatch.setattr(client.imaplib, "IMAP4_SSL", flaky)
+        monkeypatch.setattr(client.time, "sleep", lambda _s: None)
+
+        with client.mailbox(self._settings()) as connection:
+            assert isinstance(connection, FakeConnection)
+        assert len(attempts) == 3, "it gave up before the network came back"
+
+    def test_a_real_outage_still_fails_with_the_reason(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        from app.inbox import client
+
+        attempts: list[int] = []
+
+        def dead(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+            attempts.append(1)
+            raise OSError(-2, "Name or service not known")
+
+        monkeypatch.setattr(client.imaplib, "IMAP4_SSL", dead)
+        monkeypatch.setattr(client.time, "sleep", lambda _s: None)
+
+        with pytest.raises(ImapError) as caught, client.mailbox(self._settings()):
+            pass
+        assert len(attempts) == client.CONNECT_ATTEMPTS
+        assert "Name or service not known" in str(caught.value), (
+            "the reason was lost, and it is the only thing that says what to fix"
+        )
+
+    def test_the_retry_is_on_the_connect_not_the_scan(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A session that connects and then fails mid-read must not be re-walked.
+        The command scanner acts on what it reads, so replaying a partial pass
+        could pause a campaign twice."""
+        from app.inbox import client
+
+        connects: list[int] = []
+
+        class FailsAfterLogin:
+            def login(self, *_a):  # type: ignore[no-untyped-def]
+                raise TimeoutError("the read operation timed out")
+
+            def logout(self):  # type: ignore[no-untyped-def]
+                return None
+
+        def once(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+            connects.append(1)
+            return FailsAfterLogin()
+
+        monkeypatch.setattr(client.imaplib, "IMAP4_SSL", once)
+        monkeypatch.setattr(client.time, "sleep", lambda _s: None)
+
+        with pytest.raises(TimeoutError), client.mailbox(self._settings()):
+            pass
+        assert len(connects) == 1, "a failure after connecting was retried"
+
+
 class TestEveryReplyIsAnnounced:
     """A company answered and nothing said so.
 

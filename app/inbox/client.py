@@ -6,6 +6,7 @@ import contextlib
 import email
 import imaplib
 import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -69,15 +70,45 @@ def sent_folder(connection: imaplib.IMAP4_SSL) -> str:
     )
 
 
+#: Connect attempts before a scan gives up, and the pause between them.
+#:
+#: The container's DNS went away for fifty-three seconds and took three scans
+#: down with it - and the alert about it, since that goes out over SMTP, which
+#: needed the same DNS. One retry would have made the whole episode invisible.
+#:
+#: The retry is around the *connect* only. Re-running a session that had already
+#: started reading would re-walk messages, and the mail-command scanner acts on
+#: what it reads.
+CONNECT_ATTEMPTS = 3
+CONNECT_BACKOFF_SECONDS = 2.0
+
+
+def _connect(settings: Settings) -> imaplib.IMAP4_SSL:
+    last: OSError | None = None
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            return imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port, timeout=60)
+        except OSError as exc:
+            last = exc
+            if attempt < CONNECT_ATTEMPTS:
+                log.warning(
+                    "imap.connect_retry",
+                    host=settings.imap_host,
+                    attempt=attempt,
+                    error=str(exc),
+                )
+                time.sleep(CONNECT_BACKOFF_SECONDS * attempt)
+    raise ImapError(
+        f"cannot reach {settings.imap_host} after {CONNECT_ATTEMPTS} attempts: {last}"
+    ) from last
+
+
 @contextmanager
 def mailbox(settings: Settings, folder: str = "INBOX") -> Iterator[imaplib.IMAP4_SSL]:
     """Connect, select ``folder``, and always log out."""
     if not (settings.gmail_user and settings.gmail_app_password):
         raise ImapError("IMAP needs GMAIL_USER and GMAIL_APP_PASSWORD")
-    try:
-        connection = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port, timeout=60)
-    except OSError as exc:
-        raise ImapError(f"cannot reach {settings.imap_host}: {exc}") from exc
+    connection = _connect(settings)
     try:
         connection.login(settings.gmail_user, settings.gmail_app_password)
         connection.select(folder)
