@@ -347,6 +347,91 @@ class TestAPauseReachesYou:
         assert self._paused(maintenance) == []
 
 
+class TestThePauseAlertIsWorthReading:
+    """The alert most worth reading was the one that arrived worst.
+
+    Every mail-command reply goes out composed, with a written subject and an
+    HTML part. A campaign that stopped itself did not: `drain_event_alerts`
+    could only hand the dispatcher a kind and a string, so the email backend
+    promoted the first line of the body and cut it at ninety characters -
+
+        [mailer!] Campaign #9 paused: bounce rate 6.3% over the last 7 days
+        (10/159) - above the 5
+
+    - which truncates away the sentence and keeps none of the formatting.
+    """
+
+    def _sent(self, maintenance) -> dict[str, object]:  # type: ignore[no-untyped-def]
+        """What the dispatcher was actually asked to send."""
+        captured: dict[str, object] = {}
+
+        async def capture(kind, text, severity=None, *, subject="", html=""):  # type: ignore[no-untyped-def]
+            captured.update(kind=kind, text=text, subject=subject, html=html)
+            return "sent"
+
+        maintenance.dispatcher.deliver = capture  # type: ignore[assignment]
+        asyncio.run(maintenance.drain_event_alerts())
+        return captured
+
+    def _paused_campaign(self, app_db, facts: dict[str, object] | None = None) -> None:  # type: ignore[no-untyped-def]
+        from app.campaigns import service
+        from app.db.models import CampaignState
+
+        with app_db.session_scope() as session:
+            campaign = service.create_campaign(session, "JAGOS")
+            campaign.state = CampaignState.RUNNING.value
+            session.flush()
+            service.pause(
+                session,
+                campaign,
+                "bounce rate 6.3% over the last 7 days (10/159) - above the 5% "
+                "the list is held to",
+                facts if facts is not None else
+                {"bounced": 10, "contacted": 159, "window_days": 7},
+            )
+
+    def test_it_goes_out_with_a_written_subject(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        self._paused_campaign(app_db)
+        sent = self._sent(maintenance)
+
+        subject = str(sent["subject"])
+        assert subject, "no subject, so the backend promotes the body's first line again"
+        assert "6.3%" in subject, f"the rate did not survive into the subject: {subject!r}"
+        assert subject != str(sent["text"]).splitlines()[0].strip()
+
+    def test_it_goes_out_with_an_html_part(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        self._paused_campaign(app_db)
+        assert str(self._sent(maintenance)["html"]).strip(), "plain text only, again"
+
+    def test_the_reason_survives_verbatim(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The reason names which of the three checks fired. Rewording it in the
+        composer would be a second account of the same decision."""
+        self._paused_campaign(app_db)
+        assert "over the last 7 days" in str(self._sent(maintenance)["text"])
+
+    def test_a_pause_without_the_numbers_still_reaches_you(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A pause with no bounce figures behind it - a template error, or an
+        event written before the facts were recorded - must not lose its alert
+        to a composer that cannot describe it."""
+        self._paused_campaign(app_db, facts={})
+        sent = self._sent(maintenance)
+
+        assert sent["subject"] == "", "composed something it had no numbers for"
+        assert "paused" in str(sent["text"])
+
+    def test_a_batch_keeps_the_old_path(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Narrow stays narrow. A digest has no single subject worth writing,
+        which is a separate problem from this one."""
+        self._paused_campaign(app_db)
+        with app_db.session_scope() as session:
+            session.add(Event(kind="worker.failed", message="something else", level="high"))
+
+        sent = self._sent(maintenance)
+        assert sent["kind"] == "digest"
+        assert sent["subject"] == ""
+        assert "something else" in str(sent["text"])
+
+
 class TestTheOpenConsoleIsToldToo:
     """The live stream published sent, failed, skipped, retry, preview and
     campaign.finished - and no pause at all. So a campaign could stop itself

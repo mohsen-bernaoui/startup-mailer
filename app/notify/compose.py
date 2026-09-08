@@ -217,6 +217,58 @@ def campaign_stats(outcome: dict[str, Any]) -> Message:
     )
 
 
+def campaign_paused(
+    *,
+    campaign_id: int,
+    name: str,
+    reason: str,
+    bounced: int,
+    contacted: int,
+    window_days: int,
+) -> Message:
+    """A campaign that stopped itself.
+
+    The most consequential message this application sends, and until now the only
+    one that arrived uncomposed: the event-alert bridge could pass a kind and a
+    string and nothing else, so the subject was the first line of the body cut at
+    ninety characters - *"…over the last 7 days (10/159) - above the 5"* - and
+    there was no HTML part at all.
+
+    The subject carries the rate, because on a phone that is the number that
+    decides whether this is read now or after lunch. ``reason`` is kept verbatim
+    in the ``Status`` block rather than reworded: it names which of the three
+    checks fired, and rewriting it here would be a second account of the same
+    decision.
+
+    The figures are the sustained window whichever check paused the campaign. It
+    is the rate the account is judged on either way, and it is labelled with its
+    own window so it cannot be read as something narrower.
+    """
+    rate = _pct(bounced, contacted)
+    window = f"{window_days} days" if window_days != 1 else "day"
+    return Message(
+        subject=f"{name} paused — {rate} bounce rate over {window}",
+        title=f"{name} stopped itself",
+        blocks=[
+            Lead(
+                f"Campaign #{campaign_id} paused itself. Nothing more will be sent "
+                "from it until you start it again."
+            ),
+            Figures([
+                (rate, f"bounced, last {window}", "bad"),
+                (str(bounced), "bounced", "bad"),
+                (f"{contacted:,}", "contacted", "plain"),
+            ]),
+            Status("bad", reason),
+        ],
+        footer=[Note(
+            "Resume from the Campaigns screen when the list is better. While the "
+            "rate is still above the line it will pause again after one message, "
+            "so resuming early costs a send and changes nothing."
+        )],
+    )
+
+
 def command_refused(reason: str, *, known: list[str] | None = None) -> Message:
     """An answer, where there used to be silence.
 

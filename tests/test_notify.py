@@ -292,3 +292,40 @@ class TestDeliverReportsBack:
         propagate into the caller."""
         dispatcher = NotificationDispatcher(ExplodingNotifier(), min_interval_seconds=1)
         assert await dispatcher.deliver("test", "hello") == "failed"
+
+    async def test_it_carries_a_subject_and_html(self) -> None:
+        """This was the one path that could not.
+
+        `Notification` has both fields and the email backend uses both, but the
+        event-alert bridge arrived here as two strings - so a campaign that
+        stopped itself went out with the first line of its body promoted to the
+        subject and cut at ninety characters.
+        """
+        notifier = RecordingNotifier("recording")
+        dispatcher = NotificationDispatcher(notifier, min_interval_seconds=1)
+
+        outcome = await dispatcher.deliver(
+            "campaign.paused", "body", Severity.HIGH,
+            subject="JAGOS paused — 6.3% bounce rate over 7 days",
+            html="<p>body</p>",
+        )
+
+        assert outcome == "sent"
+        assert notifier.sent[0].subject == "JAGOS paused — 6.3% bounce rate over 7 days"
+        assert notifier.sent[0].html == "<p>body</p>"
+
+    async def test_a_composed_message_still_holds_for_quiet_hours(self) -> None:
+        """The new arguments must not become a way around the hold. `quiet` is
+        not a failure and must not spend one of the five attempts a real failure
+        gets."""
+        notifier = RecordingNotifier("recording")
+        dispatcher = NotificationDispatcher(
+            notifier, min_interval_seconds=1, quiet_hours=(time(0, 0), time(23, 59))
+        )
+
+        outcome = await dispatcher.deliver(
+            "campaign.paused", "body", Severity.HIGH, subject="written", html="<p>x</p>"
+        )
+
+        assert outcome == "quiet"
+        assert notifier.sent == []

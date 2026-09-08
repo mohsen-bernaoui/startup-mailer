@@ -84,7 +84,13 @@ class NotificationDispatcher:
             log.warning("notify.queue_failed", kind=kind, error=str(exc))
 
     async def deliver(
-        self, kind: str, text: str, severity: Severity = Severity.INFO
+        self,
+        kind: str,
+        text: str,
+        severity: Severity = Severity.INFO,
+        *,
+        subject: str = "",
+        html: str = "",
     ) -> str:
         """Send now and say what happened: ``sent``, ``quiet`` or ``failed``.
 
@@ -101,10 +107,25 @@ class NotificationDispatcher:
         caller keeping its own record should leave it pending rather than count
         an attempt against it.  Held that way, the record outlives a restart -
         the in-memory ``_held`` list does not.
+
+        ``subject`` and ``html`` exist because this was the one path that could
+        not carry them.  Every mail-command reply goes out composed, but an alert
+        raised from the events table arrived here as two strings, so the email
+        backend fell back to promoting the first line of the body as the subject
+        and truncating it at ninety characters.  The most important message this
+        application sends - a campaign that stopped itself - was the one that
+        arrived cut mid-sentence with no HTML part.
+
+        Not :meth:`send_rendered`, which takes a whole composed message but
+        returns a bool and ignores quiet hours: the caller here keeps a durable
+        record and needs the three-way answer to know whether the alert is still
+        owed.
         """
         if self._quiet_now() and severity is not Severity.CRITICAL:
             return "quiet"
-        notification = Notification(kind=kind, text=text, severity=severity)
+        notification = Notification(
+            kind=kind, text=text, severity=severity, subject=subject, html=html
+        )
         sent = await asyncio.to_thread(self._safe_send, notification)
         return "sent" if sent else "failed"
 

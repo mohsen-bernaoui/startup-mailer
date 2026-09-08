@@ -35,7 +35,8 @@ from app.inbox.bounces import BounceReport, scan_bounces
 from app.inbox.commands import CommandReport, scan_commands
 from app.inbox.replies import ReplyReport, scan_replies
 from app.logging import get_logger
-from app.notify import NotificationDispatcher, Severity
+from app.notify import NotificationDispatcher, Severity, compose
+from app.notify.render import Message
 from app.sending import deliverability
 from app.sending.deliverability import SweepReport
 from app.settings import Settings
@@ -275,8 +276,58 @@ class Maintenance:
         # answer has to come back: these ids are marked delivered only if it
         # actually went out.
         kind = pending[0][1] if len(pending) == 1 else "digest"
-        outcome = await self.dispatcher.deliver(kind, "\n".join(lines), severity)
+
+        # A pause on its own is composed properly.  Everything else - and any
+        # coalesced batch - keeps the plain body it has always had; a digest has
+        # no single subject worth writing, which is a separate problem from this
+        # one.
+        composed = (
+            await asyncio.to_thread(self._composed_pause, ids[0])
+            if len(pending) == 1 and kind == "campaign.paused"
+            else None
+        )
+        outcome = await self.dispatcher.deliver(
+            kind,
+            composed.text if composed else "\n".join(lines),
+            severity,
+            subject=composed.subject if composed else "",
+            html=composed.html if composed else "",
+        )
         await asyncio.to_thread(self._settle_event_alerts, ids, outcome)
+
+    def _composed_pause(self, event_id: int) -> Message | None:
+        """The pause alert, written rather than truncated.
+
+        Read back from the payload the pause wrote rather than recomputed here:
+        a rate measured a minute after the decision is a different number from
+        the one that made it, and two accounts of the same pause is exactly the
+        drift this codebase keeps designing out.
+
+        ``None`` for anything the payload cannot support - an older event from
+        before the facts were recorded, or a pause with no campaign behind it.
+        The caller then sends what it always sent, which is the point of doing
+        this defensively: a missing figure must not cost you the alert.
+        """
+        with session_scope() as session:
+            event = session.get(Event, event_id)
+            if event is None:
+                return None
+            payload = event.payload or {}
+            campaign_id = payload.get("campaign_id")
+            contacted = payload.get("contacted")
+            if campaign_id is None or not contacted:
+                return None
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return None
+            return compose.campaign_paused(
+                campaign_id=campaign.id,
+                name=campaign.name,
+                reason=campaign.last_error or event.message,
+                bounced=int(payload.get("bounced", 0)),
+                contacted=int(contacted),
+                window_days=int(payload.get("window_days", 7)),
+            )
 
     def _pending_event_alerts(self) -> list[tuple[int, str, str, str]]:
         """Alerts still owed to you, oldest first.

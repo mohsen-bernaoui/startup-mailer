@@ -563,7 +563,21 @@ class Worker:
         )
         if pause_reason:
             # Recorded at high level; the maintenance bridge raises the alert.
-            service.pause(session, campaign, pause_reason)
+            # The sustained pair travels with it so that alert can show the
+            # numbers rather than recompute them a minute later - see
+            # `service.pause`. The week is carried whichever check fired: it is
+            # the rate the account is judged on either way, and the reason string
+            # beside it names the one that actually tripped.
+            service.pause(
+                session,
+                campaign,
+                pause_reason,
+                {
+                    "bounced": sustained[0],
+                    "contacted": sustained[1],
+                    "window_days": SUSTAINED_WINDOW_DAYS,
+                },
+            )
             return IDLE_SECONDS
 
         self._warn_on_drift(session, *sustained)

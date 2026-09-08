@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -752,7 +753,12 @@ def approve(
     return check
 
 
-def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
+def pause(
+    session: Session,
+    campaign: Campaign,
+    reason: str = "",
+    facts: dict[str, Any] | None = None,
+) -> None:
     """Hold a campaign without ending it.
 
     ``reason`` is the whole difference between the two kinds of pause, and the
@@ -768,6 +774,14 @@ def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
 
     It is also stored on ``campaign.last_error`` and serialised, which is how the
     campaign screen can say *why* rather than only *paused*.
+
+    ``facts`` are the numbers the decision was made on, kept in the event payload
+    so the alert can show them. The alert is composed about a minute later by
+    ``drain_event_alerts``, which is a different component in a different
+    session, so the payload is the only way for them to travel. The alternative -
+    recomputing the rate when the alert is written - would put a second source of
+    truth beside the one that actually paused the campaign, and they would
+    disagree the first time a bounce landed in between.
     """
     if campaign.state not in (CampaignState.RUNNING.value, CampaignState.QUEUED.value):
         raise CampaignError(f"campaign #{campaign.id} is {campaign.state} and cannot be paused")
@@ -778,7 +792,7 @@ def pause(session: Session, campaign: Campaign, reason: str = "") -> None:
         "campaign.paused",
         f"Campaign #{campaign.id} paused" + (f": {reason}" if reason else ""),
         level="high" if reason else "info",
-        payload={"campaign_id": campaign.id},
+        payload={"campaign_id": campaign.id, **(facts or {})},
     )
     session.flush()
 

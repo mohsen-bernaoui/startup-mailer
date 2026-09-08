@@ -47,6 +47,19 @@ OUTCOME = {
 STATE = {"ready": True, "problems": [], "sent_today": 50, "ceiling": 50,
          "window": "09:10-15:00"}
 
+#: The real pause, with the numbers the guard actually read on the night it
+#: first fired. Kept concrete so the subject asserted below is the subject that
+#: went to a phone.
+PAUSE = {
+    "campaign_id": 9,
+    "name": "JAGOS",
+    "reason": "bounce rate 6.3% over the last 7 days (10/159) - above the 5% "
+              "the list is held to",
+    "bounced": 10,
+    "contacted": 159,
+    "window_days": 7,
+}
+
 
 def every_message() -> list[Message]:
     return [
@@ -57,6 +70,7 @@ def every_message() -> list[Message]:
         compose.campaign_stats(OUTCOME),
         compose.command_refused("no campaign called “x”", known=["JAGOS"]),
         compose.command_applied("pause", "JAGOS", "paused"),
+        compose.campaign_paused(**PAUSE),
     ]
 
 
@@ -87,6 +101,16 @@ class TestASubjectSaysSomethingTheBodyDoesNot:
         assert "154" in compose.campaign_stats(OUTCOME).subject
         assert "5 replies" in compose.campaign_stats(OUTCOME).subject
         assert "1 active" in compose.stats_overview(CAMPAIGNS).subject
+
+    def test_the_pause_subject_carries_the_rate(self) -> None:
+        """The one this rule was written for. It used to arrive as the body's
+        first line cut at ninety characters - "...(10/159) - above the 5" - so
+        the number that decides whether you stop what you are doing was the part
+        that got truncated away."""
+        subject = compose.campaign_paused(**PAUSE).subject
+        assert "6.3%" in subject, f"the rate is not in the subject: {subject!r}"
+        assert "JAGOS" in subject, "which campaign stopped is not in the subject"
+        assert not subject.endswith("the 5"), "truncated mid-sentence again"
 
 
 class TestOneDescriptionTwoOutputs:
