@@ -26,6 +26,7 @@ from app.db.models import (
     RecipientSource,
     RecipientStatus,
     Reply,
+    ReplyKind,
     Send,
     SendStatus,
     Source,
@@ -635,6 +636,47 @@ def send_stats(
     }
 
 
+#: Replies listed on a campaign's results panel.  Enough to read a week of them
+#: at a glance; the count beside the list says when there are more.
+CAMPAIGN_REPLY_LIMIT = 50
+
+
+def campaign_replies(
+    session: Session, campaign_id: int, limit: int = CAMPAIGN_REPLY_LIMIT
+) -> list[dict[str, Any]]:
+    """Who answered this campaign, newest first.
+
+    Joined ``Reply`` -> ``Send`` on ``send_id``: that column is what ties a reply
+    to the message that earned it, and therefore to a campaign. Every reply
+    stored so far carries one.
+
+    This is the only place a reply is counted by *what arrived* rather than by
+    ``Recipient.status``. The two disagree on purpose - an automatic reply never
+    sets the status, so an out-of-office cannot cancel the follow-ups - and the
+    disagreement was invisible: eight companies had answered campaign #9 and
+    every number in the product said five.
+    """
+    rows = session.execute(
+        select(Reply.from_email, Reply.kind, Reply.subject, Reply.received_at)
+        .join(Send, Send.id == Reply.send_id)
+        .where(Send.campaign_id == campaign_id)
+        .order_by(Reply.received_at.desc(), Reply.id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "email": from_email,
+            "kind": kind,
+            "subject": subject,
+            "received_at": received_at.isoformat(timespec="seconds") if received_at else None,
+            # Named rather than left to each screen to re-derive from `kind`,
+            # which is how two surfaces end up disagreeing about what counts.
+            "automatic": kind == ReplyKind.AUTO.value,
+        }
+        for from_email, kind, subject, received_at in rows
+    ]
+
+
 def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
     """What one campaign actually produced.
 
@@ -682,6 +724,8 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
         ).where(Followup.campaign_id == campaign_id)
     ).one()
 
+    repliers = campaign_replies(session, campaign_id)
+
     return {
         "id": campaign.id,
         "name": campaign.name,
@@ -694,9 +738,18 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
         "skipped": progress["skipped"],
         "pending": progress["pending"],
         "bounced": stats["bounced"],
+        # `replied` and `reply_rate` count *people*: a recipient whose status is
+        # `replied`. An automatic reply never sets that status, so folding those
+        # in would inflate the one number that says whether any of this works.
         "replied": stats["replied"],
         "reply_rate": stats["reply_rate"],
         "bounce_rate": stats["bounce_rate"],
+        # What actually arrived, which is a different question and was being
+        # answered nowhere. The two counts are shown side by side rather than
+        # reconciled: eight messages came back, five of them from a person.
+        "replies_total": len(repliers),
+        "replies_auto": sum(1 for r in repliers if r["automatic"]),
+        "repliers": repliers,
         "first_send": first_send.isoformat(timespec="seconds") if first_send else None,
         "last_send": last_send.isoformat(timespec="seconds") if last_send else None,
         # Calendar days the sending spanned, counting the first: a campaign that

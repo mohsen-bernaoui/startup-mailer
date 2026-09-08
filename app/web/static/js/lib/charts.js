@@ -118,6 +118,64 @@ export function statusChart(rows) {
       ...rows.map((r) => swatch(`c-${r.status}`, `${r.status} ${r.count.toLocaleString()}`))));
 }
 
+/** What the replies were actually made of.
+
+    A campaign's reply count is one number and covers several different events:
+    someone asking for a call, someone declining, someone's mail server saying
+    they are on holiday. They were counted together where they were counted at
+    all, and the automatic ones were counted nowhere - so eight companies had
+    answered campaign #9 and every number in the product said five.
+
+    The automatic segment is deliberately the quietest colour on the bar. Its
+    width is the answer to "how much of this is a person", which is the only
+    reason the total is worth showing next to the rate. */
+const REPLY_KINDS = [
+  ['interest', 'wants to talk'],
+  ['unknown', 'needs reading'],
+  ['on_file', 'kept on file'],
+  ['refusal', 'declined'],
+  ['opt_out', 'asked to stop'],
+  ['auto', 'automatic'],
+];
+
+export function replyMixChart(repliers) {
+  const rows = repliers || [];
+  if (!rows.length) {
+    return empty('No replies yet. They usually take several days.');
+  }
+  const counts = new Map(REPLY_KINDS.map(([kind]) => [kind, 0]));
+  for (const reply of rows) {
+    // An unrecognised kind is counted rather than dropped: a reply missing from
+    // the picture is the failure this chart exists to fix.
+    counts.set(reply.kind, (counts.get(reply.kind) || 0) + 1);
+  }
+  const present = REPLY_KINDS.filter(([kind]) => counts.get(kind) > 0);
+  const total = rows.length;
+
+  const W = 720, H = 34;
+  const node = svg('svg', {
+    viewBox: `0 0 ${W} ${H}`, class: 'chart chart-thin', role: 'img',
+    'aria-label': `${total} replies by kind`,
+  });
+  let x = 0;
+  present.forEach(([kind, label]) => {
+    const count = counts.get(kind);
+    const width = (count / total) * W;
+    node.append(svg('rect', { x, y: 0, width, height: H, class: `c-status c-${kind}` },
+      svg('title', {}, titleText(`${label}: ${count} of ${total}`))));
+    x += width;
+  });
+
+  const human = total - (counts.get('auto') || 0);
+  return el('div', {},
+    node,
+    el('div', { className: 'legend' },
+      ...present.map(([kind, label]) => swatch(`c-${kind}`, `${label} ${counts.get(kind)}`))),
+    el('p', { className: 'note' },
+      `${total} repl${total === 1 ? 'y' : 'ies'} in total — `
+      + `${human} from a person, ${total - human} automatic.`));
+}
+
 /** Reply rate per variant, with the sample size beside it.
     A rate on nine sends is noise, and showing it without the count invites
     acting on it. */

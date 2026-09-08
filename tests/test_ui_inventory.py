@@ -669,17 +669,56 @@ class TestTheCampaignReport:
         assert "async function renderReport(" in JS
         assert "/report`" in JS
 
-    def test_it_only_shows_once_the_campaign_has_ended(self) -> None:
-        """A report on one still sending is a half-answer that invites a
-        decision on incomplete information."""
+    def test_it_shows_while_the_campaign_is_still_running(self) -> None:
+        """It used to render only for a campaign that had ended - "a report on
+        one still sending is a half-answer" - which is true of the *rate* and was
+        applied to the whole panel.
+
+        `c-report` is the only thing on that screen that mentions replies, so a
+        campaign in flight showed queue mechanics and nothing else. JAGOS ran
+        five days, collected eight replies, and its screen said "403 pending ·
+        154 sent". The caveat belongs on the rate, not on the numbers existing.
+        """
         body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
-        assert "['done', 'stopped'].includes(c.state)" in body
+        assert "if (!r.sent) { node.hidden = true; return; }" in body, (
+            "the panel should hide only when there is nothing to report"
+        )
+        assert "Results so far" in body, "no heading for a campaign still sending"
 
     def test_it_says_when_the_reply_rate_is_not_final(self) -> None:
-        """Replies keep arriving after a campaign ends, so a rate read on the
-        day it finished is not the rate it earned."""
+        """Replies keep arriving after a message goes out, so a rate read today
+        is a floor rather than the rate it will earn."""
         body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
         assert "not final" in body
+
+    def test_it_separates_a_person_from_a_robot(self) -> None:
+        """An automatic reply is not counted in the rate, by design - so a
+        campaign with eight replies reported five, and nothing said why. Both
+        numbers are shown, and the reason is written down."""
+        body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
+        assert "replies_auto" in body, "the automatic count is not shown"
+        assert "from a person" in body
+        assert "left out of the rate" in body, "the difference is not explained"
+
+    def test_it_names_the_addresses_that_replied(self) -> None:
+        """A count says something happened and not who with, and the address is
+        what you go and search for in Gmail."""
+        assert "function replierList(" in JS
+        assert "repliers" in JS
+
+    def test_the_reply_mix_is_charted(self) -> None:
+        assert "export function replyMixChart(" in JS
+        body = JS.split("async function renderReport(", 1)[1].split("\n}\n", 1)[0]
+        assert "replyMixChart(" in body and "funnelChart(" in body
+
+    @pytest.mark.parametrize(
+        "kind", ["interest", "unknown", "on_file", "refusal", "opt_out", "auto"]
+    )
+    def test_every_reply_kind_has_a_colour_and_a_swatch(self, kind: str) -> None:
+        """A fill without its swatch gives a legend of identical grey squares,
+        and the chart stops explaining itself."""
+        assert f".c-{kind} {{" in CSS, f"reply kind {kind} has no chart colour"
+        assert f".swatch.c-{kind} {{" in CSS, f"reply kind {kind} has no legend swatch"
 
 
 class TestTheFourCharts:

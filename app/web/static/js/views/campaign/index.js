@@ -1,8 +1,9 @@
 import { guard, onClick, submitting } from '../../core/actions.js';
 import { api } from '../../core/api.js';
 import { $, el, setGate, toast } from '../../core/dom.js';
-import { stat } from '../../core/format.js';
+import { ago, stat } from '../../core/format.js';
 import { clearFieldError, fieldError } from '../../core/forms.js';
+import { funnelChart, replyMixChart } from '../../lib/charts.js';
 import { show } from '../../core/router.js';
 import { rememberCampaign, rememberedCampaign, requireCampaign, state } from '../../core/state.js';
 import { renderRotation } from './rotation.js';
@@ -243,50 +244,84 @@ export function renderStatus(c) {
   );
 }
 
-/* What a finished campaign produced.
+/* What a campaign has produced - while it is producing it.
  *
- * A campaign was modelled as a thing that runs - it carries `approved_at` and
+ * A campaign was modelled as a thing that runs: it carries `approved_at` and
  * `finished_at` and had no notion of a result, so the screen could report queue
  * mechanics and nothing else. These are the numbers the results notification
  * quotes, read from the same endpoint so the two cannot drift.
  *
- * Only for a campaign that has ended: a report on one still sending is a
- * half-answer that invites a decision on incomplete information.
+ * This used to render only for a campaign that had ended, on the grounds that a
+ * report on one still sending is a half-answer. That is true of the *rate* and
+ * was applied to the whole panel - so `c-report`, the only thing on this screen
+ * that mentions replies at all, stayed hidden for the entire life of a campaign.
+ * JAGOS ran for five days, collected eight replies, and the screen for it said
+ * "403 pending · 154 sent" and nothing else. The caveat now sits on the rate,
+ * where it belongs, and the numbers are shown.
  */
 async function renderReport(c) {
   const node = $('c-report');
   if (!node) return;
-  if (!['done', 'stopped'].includes(c.state)) { node.hidden = true; return; }
-
   const r = await api(`/campaigns/${c.id}/report`);
+  // Nothing sent means nothing to report; every number below would divide by
+  // zero or state the obvious.
+  if (!r.sent) { node.hidden = true; return; }
+
   node.hidden = false;
   node.className = 'mt-3 panel-inset';
-
+  // Not `running`: that name belongs to the lifecycle gate this screen used to
+  // have, and `test_the_single_running_boolean_is_gone` guards against its
+  // return. Different question, different word.
+  const stillSending = !['done', 'stopped'].includes(c.state);
   const rows = (r.variants || []).filter((v) => v.sent);
+  const automatic = r.replies_auto || 0;
+
   node.replaceChildren(
     el('h3', { style: 'margin:0 0 8px;font-size:var(--t-body)' },
-       `Results — ${STATE_WORD[c.state] || c.state}`),
-    el('div', { className: 'grid' },
+       stillSending ? 'Results so far' : `Results — ${STATE_WORD[c.state] || c.state}`),
+
+    // A panel of five numbers that does not say what it counts is a panel people
+    // learn to skip. This says which of them is a floor and which is a fact, and
+    // why the two reply numbers differ.
+    el('p', { className: 'note' },
+      'Replies keep arriving for days after a message goes out, so the rate below '
+      + 'is a floor and not final. Automatic replies — out-of-office, "we have '
+      + 'received your application" — are listed but left out of the rate: a robot '
+      + 'answering is not a company answering.'),
+
+    el('div', { className: 'grid mt-3' },
       stat(r.sent.toLocaleString(), 'sent'),
-      stat(r.replied.toLocaleString(), 'replies'),
+      stat(r.replied.toLocaleString(), 'replies', 'from a person'),
       stat(`${(r.reply_rate * 100).toFixed(1)}%`, 'reply rate'),
+      // Shown even at zero once anything has replied, because its absence is
+      // what made eight replies read as five.
+      r.replies_total
+        ? stat(automatic.toLocaleString(), 'automatic', 'not in the rate')
+        : '',
       stat(r.bounced.toLocaleString(), 'bounced'),
       stat(r.days || '—', r.days === 1 ? 'day' : 'days'),
     ),
-    // Replies keep arriving after a campaign ends, so a rate read the day it
-    // finished is not the rate it earned. Saying so beats quoting it flatly.
-    r.replied === 0 && r.sent
+
+    r.replied === 0 && r.sent && !r.replies_total
       ? el('p', { className: 'note mt-2' },
-          'No replies yet. They usually take several days — the rate above is '
-          + 'not final.')
+          'No replies yet. They usually take several days.')
       : '',
     r.followups.scheduled
       ? el('p', { className: 'note mt-2' },
           `${r.followups.scheduled} follow-up(s) still scheduled, `
           + `${r.followups.sent} sent, ${r.followups.cancelled} cancelled.`)
       : '',
+
+    // Two pictures, two questions. What came back, and where the list leaks.
+    el('h4', { className: 'mt-4' }, 'What came back'),
+    replyMixChart(r.repliers),
+    el('h4', { className: 'mt-4' }, 'Where it leaks'),
+    funnelChart({ sent_total: r.sent, bounced: r.bounced, replied: r.replied }),
+
+    replierList(r),
+
     rows.length > 1
-      ? el('div', { className: 'wide-scroll mt-3' }, el('table', { 'aria-label': 'Reply rate by message variant' },
+      ? el('div', { className: 'wide-scroll mt-4' }, el('table', { 'aria-label': 'Reply rate by message variant' },
           el('thead', {}, el('tr', {},
             ...['Message', 'Variant', 'Sent', 'Replies', 'Rate'].map((h) => el('th', {}, h)))),
           el('tbody', {}, ...rows.map((v) => el('tr', {},
@@ -297,6 +332,38 @@ async function renderReport(c) {
             el('td', {}, `${(v.reply_rate * 100).toFixed(1)}%`))))))
       : '',
   );
+}
+
+/* Which addresses answered.
+ *
+ * The count alone tells you something happened and not who it happened with,
+ * and the address is the whole point: it is what you open Gmail and search for.
+ * Tagged by kind so an out-of-office is distinguishable from a question at a
+ * glance rather than by opening each one. */
+const KIND_WORD = {
+  interest: 'wants to talk',
+  refusal: 'declined',
+  on_file: 'kept on file',
+  opt_out: 'asked to stop',
+  auto: 'automatic',
+};
+
+function replierList(r) {
+  const rows = r.repliers || [];
+  if (!rows.length) return '';
+  return el('div', { className: 'mt-4' },
+    el('h4', {}, 'Who replied'),
+    el('div', { className: 'mini mt-2' }, ...rows.map((reply) =>
+      el('div', { title: reply.subject || '' },
+        el('span', { className: 'mono' }, reply.email),
+        el('span', { className: 'note' }, `  ${ago(reply.received_at)}`),
+        KIND_WORD[reply.kind]
+          ? el('span', { className: `tag ${reply.automatic ? '' : 'clean'}` },
+               KIND_WORD[reply.kind])
+          : ''))),
+    rows.length >= 50
+      ? el('p', { className: 'note mt-2' }, 'Showing the 50 most recent.')
+      : '');
 }
 
 /* The four build steps have a real dependency order that the backend already

@@ -446,6 +446,140 @@ class TestOneBounceRateEverywhere:
         assert p["contacted"] + p["blocked"] + p["remaining"] == p["total"]
 
 
+class TestACampaignKnowsWhoAnsweredIt:
+    """Every reply number in the product is `Recipient.status == 'replied'`.
+    An automatic reply never sets that status - deliberately, so an out-of-office
+    cannot cancel the follow-ups - so it was counted nowhere and shown nowhere.
+
+    Campaign #9 had eight replies and every number said five, with nothing
+    anywhere saying which three were missing or why.
+    """
+
+    def _campaign_with_replies(self, session, kinds: list[str], tag: str = "a"):  # type: ignore[no-untyped-def]
+        """One campaign, one send per reply, one reply per kind given.
+
+        ``tag`` keeps the addresses distinct between campaigns: `recipients.email`
+        is unique, and one address answering two campaigns is a different test.
+        """
+        from app.db.models import Campaign, Reply
+
+        campaign = Campaign(name=f"answered-{tag}", state="done")
+        session.add(campaign)
+        template = session.query(Template).filter(Template.name == "en_initial").one()
+        session.flush()
+
+        now = datetime.now()
+        for index, kind in enumerate(kinds):
+            recipient = Recipient(
+                email=f"rh{index}@{tag}company{index}.tn", domain=f"{tag}company{index}.tn",
+                local_part=f"rh{index}", quality="clean",
+                # Only a human reply moves the status, which is the whole point.
+                status=(RecipientStatus.SENT.value if kind == "auto"
+                        else RecipientStatus.REPLIED.value),
+            )
+            session.add(recipient)
+            session.flush()
+            send = Send(
+                campaign_id=campaign.id, recipient_id=recipient.id, template_id=template.id,
+                step=0, status=SendStatus.SENT.value, sent_at=now - timedelta(days=1),
+            )
+            session.add(send)
+            session.flush()
+            session.add(Reply(
+                recipient_id=recipient.id, send_id=send.id, from_email=recipient.email,
+                message_id=f"<{tag}-{index}@x>", subject="Re: Candidature", body="...",
+                kind=kind, received_at=now - timedelta(hours=index),
+            ))
+        session.flush()
+        return campaign
+
+    def test_it_counts_what_actually_arrived(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = self._campaign_with_replies(
+                session, ["unknown", "unknown", "on_file", "auto", "auto"]
+            )
+            outcome = campaign_outcome(session, campaign.id)
+
+        assert outcome["replies_total"] == 5, "replies that arrived were not counted"
+        assert outcome["replies_auto"] == 2
+
+    def test_the_rate_still_counts_people_only(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The reason the two numbers differ. An out-of-office in the rate would
+        inflate the one number that says whether any of this is working."""
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = self._campaign_with_replies(session, ["unknown", "auto", "auto"])
+            outcome = campaign_outcome(session, campaign.id)
+
+        assert outcome["replied"] == 1, "an automatic reply was counted as a person"
+        assert outcome["replies_total"] == 3
+        assert outcome["reply_rate"] == pytest.approx(1 / 3, abs=1e-4)
+
+    def test_it_names_the_addresses_newest_first(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = self._campaign_with_replies(session, ["unknown", "on_file", "auto"])
+            outcome = campaign_outcome(session, campaign.id)
+
+        repliers = outcome["repliers"]
+        assert [r["email"] for r in repliers] == [
+            "rh0@acompany0.tn", "rh1@acompany1.tn", "rh2@acompany2.tn"
+        ]
+        assert repliers[0]["received_at"] > repliers[2]["received_at"]
+        assert repliers[0]["subject"] == "Re: Candidature"
+
+    def test_automatic_is_flagged_not_left_to_be_re_derived(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Two screens each deciding for themselves what `kind` means is how they
+        start disagreeing about what counts."""
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = self._campaign_with_replies(session, ["unknown", "auto"])
+            flags = {r["email"]: r["automatic"] for r in campaign_outcome(
+                session, campaign.id)["repliers"]}
+
+        assert flags == {"rh0@acompany0.tn": False, "rh1@acompany1.tn": True}
+
+    def test_a_reply_belongs_to_the_campaign_that_earned_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            first = self._campaign_with_replies(session, ["unknown"], tag="first")
+            second = self._campaign_with_replies(session, ["unknown", "auto"], tag="second")
+            assert campaign_outcome(session, first.id)["replies_total"] == 1
+            assert campaign_outcome(session, second.id)["replies_total"] == 2
+
+    def test_a_campaign_nobody_answered_reports_zero(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+        from app.db.repositories import campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = Campaign(name="silent", state="done")
+            session.add(campaign)
+            session.flush()
+            outcome = campaign_outcome(session, campaign.id)
+
+        assert outcome["replies_total"] == 0
+        assert outcome["replies_auto"] == 0
+        assert outcome["repliers"] == []
+
+    def test_the_list_is_capped(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A long campaign should not put a thousand rows through the report."""
+        from app.db.repositories import CAMPAIGN_REPLY_LIMIT, campaign_outcome
+
+        with app_db.session_scope() as session:
+            campaign = self._campaign_with_replies(
+                session, ["unknown"] * (CAMPAIGN_REPLY_LIMIT + 5)
+            )
+            outcome = campaign_outcome(session, campaign.id)
+
+        assert len(outcome["repliers"]) == CAMPAIGN_REPLY_LIMIT
+
+
 class TestTheRepliesPanelShowsReplies:
     """It read recipient *status*, so it could only ever show a reply the
     scanner had treated as a person answering.

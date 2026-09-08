@@ -18,6 +18,18 @@
 .c-blocked { fill: var(--text-3); opacity: 0.5; }
 .c-failed { fill: var(--warn); }
 
+/* What a reply turned out to be. Ordered by how much it is worth your morning,
+   and coloured that way: someone asking for a call is the loudest thing on the
+   bar and a mail server saying "on holiday" is the quietest.
+   `auto` sits at the same weight as `new` on purpose - it is a message that
+   arrived and a company that has not answered, both at once. */
+.c-interest { fill: var(--ok); }
+.c-unknown { fill: var(--accent); }
+.c-on_file { fill: var(--accent); opacity: 0.45; }
+.c-refusal { fill: var(--text-3); }
+.c-opt_out { fill: var(--bad); }
+.c-auto { fill: var(--surface-3); }
+
 /* Pointing at the chart dims every bar except the one under the cursor. This is
    the only motion the charts have: they re-render every 15 seconds on the
    dashboard's own refresh, so an entrance animation would replay for ever, and
@@ -46,6 +58,14 @@
 .swatch.c-queued { background: var(--accent); opacity: 0.4; }
 .swatch.c-blocked { background: var(--text-3); opacity: 0.5; }
 .swatch.c-failed { background: var(--warn); }
+/* Every reply kind needs its swatch as well as its fill, or the legend shows a
+   row of identical grey squares and the chart stops explaining itself. */
+.swatch.c-interest { background: var(--ok); }
+.swatch.c-unknown { background: var(--accent); }
+.swatch.c-on_file { background: var(--accent); opacity: 0.45; }
+.swatch.c-refusal { background: var(--text-3); }
+.swatch.c-opt_out { background: var(--bad); }
+.swatch.c-auto { background: var(--surface-3); border: 1px solid var(--line); }
 
 .vbars > div + div { margin-top: var(--s4); }
 
