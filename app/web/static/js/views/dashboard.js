@@ -41,14 +41,24 @@ export async function loadDashboard() {
       : el('p', { className: 'note' }, 'None yet. They arrive as the inbox is scanned.'),
   );
 
+  // The recent rate, not the lifetime one, decides the colour and the warning.
+  // Lifetime is an average that includes the bad start: this list halved its
+  // bounce rate in four days as the MX sweep landed and the headline still read
+  // 6.2%, so the screen said "clean the list" about a problem already fixed.
+  // It is also the number the guard reads, so the two now agree.
+  const recent = bounces.recent_rate ?? bounces.rate;
+  const pauses = bounces.pauses_at ?? 0.05;
   $('dash-bounces').replaceChildren(
-    el('div', { className: `big ${bounces.rate > 0.05 ? 'bad' : ''}` }, bounces.total),
-    el('div', { className: 'k' }, `bounced · ${pct(bounces.rate)} bounce rate`),
+    el('div', { className: `big ${recent > pauses ? 'bad' : ''}` }, bounces.total),
+    el('div', { className: 'k' },
+      `bounced · ${pct(recent)} over ${bounces.recent_days ?? 7} days`),
     el('div', { className: 'mini note' },
+      el('div', {}, `${pct(bounces.rate)} lifetime`),
       el('div', {}, `${progress.blocked} blacklisted`),
       el('div', {}, `${progress.awaiting_triage} awaiting triage`),
-      bounces.rate > 0.05
-        ? el('div', { className: 'bad' }, 'Above 5% - the list needs cleaning.')
+      recent > pauses
+        ? el('div', { className: 'bad' },
+            `Above ${pct(pauses)} — sending pauses at this rate.`)
         : ''),
   );
 

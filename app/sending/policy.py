@@ -11,6 +11,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
+from math import sqrt
 from pathlib import Path
 
 from app.campaigns.schedule import warmup_quota
@@ -200,11 +201,64 @@ def sending_day_index(sending_days_so_far: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class HealthLimits:
-    """Thresholds that pause a campaign instead of letting it dig a hole."""
+    """Thresholds that pause a campaign instead of letting it dig a hole.
+
+    Two bounce numbers, because they answer different questions.
+    ``max_bounce_rate`` reads the **last hour** and catches a bad batch within
+    minutes - it is a spike detector and is deliberately loose, since one bounce
+    in ten sends is 10% and means nothing. ``sustained_bounce_rate`` reads a week
+    and catches a list that is quietly poor, which is the thing that actually
+    reflects on the account and which nothing here used to measure at all.
+
+    On the 5%: it is a **widely used industry line, not a Gmail rule.** Google's
+    sender guidelines publish one threshold - spam complaints below 0.3% - and no
+    bounce figure whatsoever. Worse, that 0.3% is unmeasurable from a consumer
+    account, because Postmaster Tools needs a domain you control. So the guard
+    here is a proxy chosen against industry consensus, and saying so is the
+    difference between a considered default and an invented authority.
+
+    ``warn_bounce_rate`` is the same consensus read as a band rather than a line:
+    under 3% is healthy, 3-5% is worth looking at, over 5% is doing damage. It
+    only reports, and exists so the first news is not the campaign stopping.
+    """
 
     max_consecutive_failures: int = 5
+    #: The last hour. A spike.
     max_bounce_rate: float = 0.20
     min_sends_for_bounce_check: int = 10
+    #: A week. The rate the account is judged on.
+    sustained_bounce_rate: float = 0.05
+    min_sends_for_sustained_check: int = 100
+    #: Reported, never acted on.
+    warn_bounce_rate: float = 0.03
+
+
+def wilson_lower_bound(successes: int, trials: int, z: float = 1.96) -> float:
+    """The low end of a 95% Wilson interval on ``successes / trials``.
+
+    Used instead of the observed rate wherever a decision is made about a *kind*
+    of address, because the observed rate on a small sample is mostly noise: 4
+    bounces from 25 reads as 16%, and the honest statement is "somewhere between
+    6% and 34%".
+
+    Wilson rather than the textbook normal interval because the normal one is
+    badly wrong exactly here - small samples and proportions near zero, where it
+    happily returns negative lower bounds.
+
+    Taking the *lower* bound is what makes a threshold self-correcting for sample
+    size: a small sample needs a far worse observed rate to clear it, a large one
+    needs only a little, and no arbitrary "enough data" constant has to be chosen
+    to make that true.
+    """
+    if trials <= 0:
+        return 0.0
+    proportion = successes / trials
+    denominator = 1 + z * z / trials
+    centre = (proportion + z * z / (2 * trials)) / denominator
+    spread = (z / denominator) * sqrt(
+        proportion * (1 - proportion) / trials + z * z / (4 * trials * trials)
+    )
+    return max(0.0, centre - spread)
 
 
 def should_auto_pause(
@@ -212,6 +266,8 @@ def should_auto_pause(
     bounced: int,
     contacted: int,
     limits: HealthLimits | None = None,
+    *,
+    sustained: tuple[int, int] | None = None,
 ) -> str:
     """Return a reason to pause, or ``""`` to carry on.
 
@@ -220,12 +276,52 @@ def should_auto_pause(
     ``sent`` with the bounces added on here, which made this check read a lower
     rate than the screens for the same hour - the guard was more relaxed than the
     number it was guarding.
+
+    ``sustained`` is the same pair over a week. The reason names which window
+    fired, because "bounce rate 6%" means two very different things depending on
+    whether it describes the last hour or the last seven days, and the person
+    reading it on a phone cannot tell them apart otherwise.
     """
     limits = limits or HealthLimits()
     if consecutive_failures >= limits.max_consecutive_failures:
         return f"{consecutive_failures} consecutive send failures"
+
     if contacted >= limits.min_sends_for_bounce_check:
         rate = bounced / contacted
         if rate > limits.max_bounce_rate:
             return f"bounce rate {rate:.0%} over the last hour ({bounced}/{contacted})"
+
+    if sustained is not None:
+        weekly_bounced, weekly_contacted = sustained
+        if weekly_contacted >= limits.min_sends_for_sustained_check:
+            rate = weekly_bounced / weekly_contacted
+            if rate > limits.sustained_bounce_rate:
+                return (
+                    f"bounce rate {rate:.1%} over the last 7 days "
+                    f"({weekly_bounced}/{weekly_contacted}) - above the "
+                    f"{limits.sustained_bounce_rate:.0%} the list is held to"
+                )
+    return ""
+
+
+def bounce_warning(bounced: int, contacted: int, limits: HealthLimits | None = None) -> str:
+    """A word about the sustained rate before it becomes a pause, or ``""``.
+
+    Separate from :func:`should_auto_pause` on purpose: this one never stops
+    anything. By the time the 5% guard fires you are already past where the
+    industry benchmarks put "look into this", and the first news of a degrading
+    list should not be the campaign halting.
+    """
+    limits = limits or HealthLimits()
+    if contacted < limits.min_sends_for_sustained_check:
+        return ""
+    rate = bounced / contacted
+    if rate > limits.sustained_bounce_rate:
+        return ""  # past warning; `should_auto_pause` owns this
+    if rate > limits.warn_bounce_rate:
+        return (
+            f"bounce rate {rate:.1%} over the last 7 days ({bounced}/{contacted}) - "
+            f"healthy is under {limits.warn_bounce_rate:.0%}, and sending pauses at "
+            f"{limits.sustained_bounce_rate:.0%}"
+        )
     return ""

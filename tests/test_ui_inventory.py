@@ -908,7 +908,19 @@ class TestTheBounceChartsExist:
     def test_the_threshold_comes_from_the_server(self) -> None:
         """A limit typed twice is a chart that can disagree with the worker that
         enforces it."""
-        assert "bounce_threshold" in JS
+        assert "sustained_threshold" in JS
+
+    def test_the_chart_draws_the_line_it_is_measured_against(self) -> None:
+        """It plots a *daily* bounce rate and used to label the line "pauses at
+        20%" - but 20% is the *hourly* spike limit, which a daily average can
+        never reach. So the chart drew a line nothing could cross and every day
+        looked safe, while the sustained rate that does stop a campaign was not
+        on it at all."""
+        body = JS.split("export async function loadStats(", 1)[1].split("\n}\n", 1)[0]
+        assert "data.sustained_threshold" in body
+        assert "data.bounce_threshold" not in body, (
+            "the hourly spike limit is back on a chart of daily averages"
+        )
 
     def test_the_per_file_table_reports_bounces(self) -> None:
         assert "row.bounce_rate" in JS and "row.bounced" in JS

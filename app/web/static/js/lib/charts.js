@@ -417,6 +417,41 @@ export function bounceSourceChart(rows, threshold = 0.05) {
     nowhere, so there was no way to watch it climbing. The threshold is drawn as
     a line for the same reason: a percentage means nothing without the number it
     is being measured against. */
+/** What kind of address is worth writing to.
+
+    Bounce rate and reply rate together, because either alone gives the wrong
+    answer: a kind that bounces is only worth dropping if it is not also the one
+    answering, and `contact@` addresses were being judged on their bounce rate
+    while nobody had checked what they earned.
+
+    The sample sits beside every rate. Four bounces out of twenty-five reads as
+    16% and means almost nothing, and a chart that shows the 16% without the 25
+    is an invitation to act on noise - the same honesty `sourceChart` and
+    `variantChart` already apply. */
+export function kindChart(rows, { minSample = 30 } = {}) {
+  const kinds = (rows || []).filter((r) => r.contacted > 0);
+  if (!kinds.length) return empty('Nothing sent yet — no kinds to compare.');
+  const worst = Math.max(...kinds.map((r) => r.bounce_rate), 0.0001);
+  const best = Math.max(...kinds.map((r) => r.reply_rate), 0.0001);
+
+  return el('div', { className: 'vbars' }, ...kinds.map((row) => el('div', {},
+    el('div', { className: 'kv' },
+      el('span', {}, row.label),
+      el('span', { className: 'note' },
+        `${row.replied}/${row.contacted} replied · ${row.bounced} bounced`)),
+    el('div', { className: 'bar' },
+      el('span', { className: 'c-replied',
+        style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+    el('div', { className: 'bar' },
+      el('span', { className: 'c-bounced',
+        style: `width:${Math.round((row.bounce_rate / worst) * 100)}%` })),
+    el('div', { className: 'note' },
+      `${pct(row.reply_rate)} reply · ${pct(row.bounce_rate)} bounce`
+      + (row.contacted < minSample
+        ? ` — only ${row.contacted} sent, too few to trust yet`
+        : ` — at least ${pct(row.bounce_floor)} bounce allowing for the sample`)))));
+}
+
 export function deliverabilityChart(days, threshold = 0.05) {
   const active = (days || []).filter((d) => d.sent > 0 || d.bounced > 0);
   if (!active.length) return empty('Nothing sent yet — no deliverability to plot.');
@@ -452,5 +487,7 @@ export function deliverabilityChart(days, threshold = 0.05) {
     node,
     el('p', { className: 'note' },
       `Worst day ${worst.day} at ${pct(rate(worst))}.`
-      + ` The send worker pauses everything above ${pct(threshold)}.`));
+      + ` Sending pauses above ${pct(threshold)} sustained over a week.`
+      + ' A separate check watches the last hour and stops a sudden spike,'
+      + ' which a daily average like this one cannot show.'));
 }

@@ -521,6 +521,71 @@ def reply_kinds(
     return {kind: int(count) for kind, count in rows}
 
 
+def outcomes_by_kind(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[dict[str, Any]]:
+    """What each kind of address earns, and what it costs.
+
+    `rh@` against a guessed `firstname.lastname@` against `contact@`: three very
+    different bets, measured together as one number until now. The corpus is
+    scraped, so most of what is in it is guessed, and whether the guessing is
+    worth its bounce rate is the question this answers.
+
+    Both rates come back with the sample they rest on. A bounce rate without its
+    denominator is what invites acting on four bounces out of twenty-five, which
+    is exactly the mistake this is meant to prevent rather than enable.
+
+    Through ``send_filters`` like everything else in `send_stats`, so it narrows
+    by campaign, period and message type - the property that makes a statistic
+    added here correct by default rather than quietly global.
+    """
+    from app.campaigns.selection import KINDS, _kind_expr, kind_label
+    from app.sending.policy import wilson_lower_bound
+
+    kind = _kind_expr().label("kind")
+    contacted_states = (SendStatus.SENT.value, SendStatus.BOUNCED.value)
+    rows = session.execute(
+        select(
+            kind,
+            func.count(func.distinct(Recipient.id)),
+            func.count(func.distinct(
+                case((Recipient.status == RecipientStatus.BOUNCED.value, Recipient.id))
+            )),
+            func.count(func.distinct(
+                case((Recipient.status == RecipientStatus.REPLIED.value, Recipient.id))
+            )),
+        )
+        .join(Send, Send.recipient_id == Recipient.id)
+        .where(
+            Send.status.in_(contacted_states),
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
+        .group_by(kind)
+    ).all()
+
+    found = {str(k): (int(c), int(b), int(r)) for k, c, b, r in rows}
+    out = []
+    for name in KINDS:
+        contacted, bounced, replied = found.get(name, (0, 0, 0))
+        out.append({
+            "kind": name,
+            "label": kind_label(name),
+            "contacted": contacted,
+            "bounced": bounced,
+            "replied": replied,
+            "bounce_rate": round(bounced / contacted, 4) if contacted else 0.0,
+            "reply_rate": round(replied / contacted, 4) if contacted else 0.0,
+            # The number the gate reads. Shown too, because "16%" and "at least
+            # 6%" are different claims and only the second one is defensible.
+            "bounce_floor": round(wilson_lower_bound(bounced, contacted), 4),
+        })
+    return out
+
+
 def send_stats(
     session: Session,
     days: int | None = 30,
@@ -693,6 +758,9 @@ def send_stats(
         "by_source": by_source[:20],
         "by_step": by_step,
         "by_template": by_template,
+        "by_kind": outcomes_by_kind(
+            session, days=days, campaign_id=campaign_id, step=step
+        ),
         "by_reply_kind": kinds,
         "replies_total": sum(kinds.values()),
         "replies_auto": kinds.get(ReplyKind.AUTO.value, 0),
@@ -873,16 +941,26 @@ def campaign_outcome(session: Session, campaign_id: int) -> dict[str, Any]:
 
 
 
-def recent_bounce_rate(session: Session, hours: int = 1) -> tuple[int, int]:
-    """``(bounced, contacted)`` in the last ``hours``, for the auto-pause check.
+def recent_bounce_rate(
+    session: Session, hours: int = 1, *, days: int | None = None
+) -> tuple[int, int]:
+    """``(bounced, contacted)`` in the last ``hours``, or the last ``days``.
 
     People, not send rows, and the same pair `send_stats` divides - so the
     threshold that pauses a campaign means the number the screens show. It used
     to count send rows, which made the check read lower than the dashboard by
     exactly the follow-up ratio: the same bad list looked safer the longer it had
     been running.
+
+    The ``days`` window exists because the hourly one answers a different
+    question. An hour catches a bad batch; a week is the rate the account is
+    actually judged on, and nothing measured it.
     """
-    since = datetime.now() - timedelta(hours=hours)
+    since = (
+        datetime.now() - timedelta(days=days)
+        if days is not None
+        else datetime.now() - timedelta(hours=hours)
+    )
 
     def people(*statuses: str) -> int:
         return int(

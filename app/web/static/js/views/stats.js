@@ -8,6 +8,7 @@ import {
   dailyChart,
   deliverabilityChart,
   funnelChart,
+  kindChart,
   replierList,
   replyMixChart,
   sourceChart,
@@ -50,7 +51,11 @@ export async function loadStats() {
   // The rate that pauses every campaign, from the server rather than a
   // number typed twice: a threshold the chart disagrees with is worse
   // than no threshold drawn at all.
-  const threshold = data.bounce_threshold ?? 0.2;
+  // The *sustained* line, not the hourly one. The chart plots a daily rate, and
+  // labelling it with the hourly spike limit meant it drew a line at 20% that
+  // nothing measured against a daily average would ever reach - so every day
+  // looked safe while the number that actually stops a campaign went unplotted.
+  const threshold = data.sustained_threshold ?? 0.05;
   $('st-scope').textContent = statsScope();
   $('st-chart').replaceChildren(dailyChart(data.daily));
   $('st-variants').replaceChildren(variantChart(data.variants));
@@ -58,6 +63,7 @@ export async function loadStats() {
   // The campaign name is worth a column only when the filter is not already a
   // campaign - otherwise it repeats the same word down every row.
   const oneCampaign = Boolean(Number($('st-campaign').value));
+  $('st-kinds').replaceChildren(kindChart(data.by_kind));
   $('st-reply-mix').replaceChildren(replyMixChart(data.by_reply_kind));
   $('st-repliers').replaceChildren(
     replierList(data.repliers, { withCampaign: !oneCampaign }));

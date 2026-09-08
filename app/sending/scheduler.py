@@ -96,6 +96,11 @@ MAX_ATTEMPTS = 3
 #: One definition, imported by the probe, so the two cannot drift apart again.
 MAX_IDLE_SLEEP_SECONDS = 3600
 
+#: The window the sustained bounce guard reads. A week, because that is roughly
+#: how long a reputation signal takes to matter, and short enough that a list
+#: fixed on Monday is not still being judged for it a month later.
+SUSTAINED_WINDOW_DAYS = 7
+
 
 class Worker:
     def __init__(self, settings: Settings, dispatcher: NotificationDispatcher) -> None:
@@ -548,14 +553,20 @@ class Worker:
         if outcome in ("auth-failed", "template-error"):
             return IDLE_SECONDS
 
+        # Two windows, two questions. The hour catches a bad batch within
+        # minutes; the week is the rate the account is actually judged on, and
+        # nothing measured it - a list at a steady 8% would have run to the end.
         bounced, contacted = recent_bounce_rate(session)
+        sustained = recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS)
         pause_reason = policy.should_auto_pause(
-            self._consecutive_failures, bounced, contacted
+            self._consecutive_failures, bounced, contacted, sustained=sustained
         )
         if pause_reason:
             # Recorded at high level; the maintenance bridge raises the alert.
             service.pause(session, campaign, pause_reason)
             return IDLE_SECONDS
+
+        self._warn_on_drift(session, *sustained)
 
         return self._pace(schedule)
 
@@ -803,6 +814,27 @@ class Worker:
     def _skip(self, session: Session, entry: QueueEntry, reason: str) -> None:
         self._settle(session, entry, QueueState.SKIPPED, reason[:200])
         log.info("send.skipped", entry_id=entry.id, reason=reason)
+
+    def _warn_on_drift(self, session: Session, bounced: int, contacted: int) -> None:
+        """Say the list is degrading before it is bad enough to stop.
+
+        The guard above pauses at 5%; the benchmarks put "look into this" nearer
+        3%, so between the two there is a band where the right response is a
+        sentence rather than a halt. Announced once a day, from the events table
+        like `_announce_cap`, because a warning repeated every ninety seconds is
+        a warning you learn to scroll past.
+        """
+        warning = policy.bounce_warning(bounced, contacted)
+        if not warning:
+            return
+        already = last_event(session, "bounce.drifting")
+        if already is not None and already.date() == datetime.now().date():
+            return
+        record_event(
+            session, "bounce.drifting", warning, level="high",
+            payload={"bounced": bounced, "contacted": contacted},
+        )
+        session.flush()
 
     def _pace(self, schedule: Any) -> float:
         """Delay before the next message, including the batch pause."""

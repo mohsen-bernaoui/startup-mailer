@@ -24,6 +24,7 @@ from app.db.repositories import (
     last_event,
     overall_progress,
     queued_campaigns,
+    recent_bounce_rate,
     recent_events,
     recent_replies,
     recipients_by_status,
@@ -37,6 +38,7 @@ from app.db.repositories import (
 )
 from app.sending import policy
 from app.sending.policy import HealthLimits
+from app.sending.scheduler import SUSTAINED_WINDOW_DAYS
 
 router = APIRouter(tags=["stats"])
 
@@ -71,8 +73,16 @@ def stats(
         # will act. A deliverability chart without them draws a percentage
         # against nothing; the threshold is the only reason the number matters,
         # and it lived in a dataclass no screen could reach.
+        # Three numbers, three jobs, and the chart needs to know which one it is
+        # drawing against. It plots a *daily* rate and used to label the line
+        # "pauses at 20%" - but 20% is the *hourly* limit, so a day averaging 4%
+        # could contain an hour at 30% that stopped everything and the chart
+        # showed neither.
         "bounce_threshold": limits.max_bounce_rate,
         "bounce_check_minimum": limits.min_sends_for_bounce_check,
+        "sustained_threshold": limits.sustained_bounce_rate,
+        "sustained_minimum": limits.min_sends_for_sustained_check,
+        "warn_threshold": limits.warn_bounce_rate,
     }
 
 
@@ -209,6 +219,16 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
         "bounces": {
             "total": progress["bounced"],
             "rate": _rate(progress["bounced"], progress["contacted"]),
+            # Lifetime hides the trend that matters. This list's rate more than
+            # halved across four days as the MX sweep landed, and the headline
+            # still read the average of the bad start. The rolling figure is also
+            # the one the guard reads, so the screen and the thing that stops the
+            # campaign are finally looking at the same number.
+            "recent_rate": _rate(
+                *recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS)
+            ),
+            "recent_days": SUSTAINED_WINDOW_DAYS,
+            "pauses_at": HealthLimits().sustained_bounce_rate,
         },
         "progress": {
             **progress,

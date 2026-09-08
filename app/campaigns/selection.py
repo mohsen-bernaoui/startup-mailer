@@ -55,6 +55,13 @@ class SelectionSummary:
     #: Its own count rather than folded into `excluded`: this is not a decision
     #: anybody made, and it reverses itself when a domain fixes its DNS.
     undeliverable: int = 0
+    #: Addresses held back because their *kind* has earned a bad reputation -
+    #: see `stopped_kinds`. Counted apart from everything else because it is the
+    #: only subtraction the product makes on its own evidence, and one that
+    #: silently removed a third of a queue would be indistinguishable from a bug.
+    kind_stopped: int = 0
+    #: Which kinds, and why, in words fit for the screen.
+    stopped_kinds: list[str] = field(default_factory=list)
     per_domain_trimmed: int = 0
     #: Addresses kept despite the per-company cap because their domain is a
     #: mailbox provider, not a company.  Reported separately so the total is
@@ -73,6 +80,8 @@ class SelectionSummary:
             "role_address": self.role_address,
             "suspect_chosen": self.suspect_chosen,
             "undeliverable": self.undeliverable,
+            "kind_stopped": self.kind_stopped,
+            "stopped_kinds": self.stopped_kinds,
             "per_domain_trimmed": self.per_domain_trimmed,
             "isp_exempt": self.isp_exempt,
             "sources": self.sources,
@@ -111,6 +120,49 @@ def _id_for_email(session: Session, email: str) -> int | None:
     return session.execute(stmt).scalars().first()
 
 
+#: A kind gets at least this many sends before its record is read as evidence.
+#:
+#: Not redundant with the confidence bound below - they refuse for different
+#: reasons. This one is fairness: a category judged on a quarter of a trial has
+#: not had a trial. On the numbers that prompted this, catch-alls sat at 4
+#: bounces from 25, whose 95% lower bound is already 6.4% - so the bound alone
+#: would have stopped them on day one, which is precisely the snap judgement the
+#: measurement was built to replace.
+MIN_KIND_SAMPLE = 60
+
+
+def stopped_kinds(session: Session) -> dict[str, str]:
+    """Kinds of address that have earned their way out of the queue.
+
+    A kind stops being selected when we are 95% confident its true bounce rate is
+    above the rate that would pause the whole campaign anyway - the *lower* bound
+    of the interval, not the observed rate, so a small sample must be far worse to
+    qualify and a large one need only be a little worse. The threshold is
+    `HealthLimits.sustained_bounce_rate`, reused rather than tuned again, so
+    there is one notion of "too high" in the product instead of two.
+
+    Lifetime, not windowed: this is a judgement about a category of address
+    rather than about the last week, and the evidence for it should not expire
+    and let a bad kind back in on a technicality.
+    """
+    from app.db.repositories import outcomes_by_kind
+    from app.sending.policy import HealthLimits
+
+    limits = HealthLimits()
+    stopped: dict[str, str] = {}
+    for row in outcomes_by_kind(session):
+        if row["contacted"] < MIN_KIND_SAMPLE:
+            continue
+        if row["bounce_floor"] > limits.sustained_bounce_rate:
+            stopped[row["kind"]] = (
+                f"{row['label']} addresses bounce at {row['bounce_rate']:.0%} "
+                f"({row['bounced']}/{row['contacted']}) - at least "
+                f"{row['bounce_floor']:.0%} allowing for the sample size, above the "
+                f"{limits.sustained_bounce_rate:.0%} a campaign is held to"
+            )
+    return stopped
+
+
 def resolve_selection(
     session: Session,
     campaign: Campaign,
@@ -136,6 +188,10 @@ def resolve_selection(
 
     settings = get_settings()
     summary = SelectionSummary()
+    # Read once, not per recipient: it is a lifetime judgement about three
+    # categories, and asking per address would run the query nine thousand times.
+    stopped = stopped_kinds(session)
+    summary.stopped_kinds = list(stopped.values())
     included: set[int] = set()
     excluded: set[int] = set()
     #: Chosen one address at a time, by name. That is a review, so it overrides
@@ -203,6 +259,13 @@ def resolve_selection(
             continue
         if recipient.status in UNREACHABLE:
             summary.already_contacted += 1
+            continue
+        if address_kind(recipient.local_part) in stopped:
+            # The one subtraction the product makes on its own evidence. Held
+            # back rather than blocked: the recipient's status is untouched, so
+            # if the kind's record improves - or the threshold moves - these come
+            # back on the next rebuild without anything being undone.
+            summary.kind_stopped += 1
             continue
         if recipient.domain in undeliverable:
             # The domain publishes no MX record, so this is a bounce waiting to
@@ -297,6 +360,59 @@ CATCH_ALL = (
 )
 
 
+#: What an address *is*, as one word.  The ordering ranks below are derived from
+#: this rather than repeating the membership tests, because the same three
+#: categories are now used for three jobs - deciding the send order, measuring
+#: what each earns, and gating one that turns out to be bad - and three copies of
+#: "is this a catch-all" is how two screens start disagreeing about the same
+#: address.
+KIND_HR = "hr"
+KIND_NAMED = "named"
+KIND_CATCH_ALL = "catch_all"
+
+#: In the order they are worth your morning, which is also the send order.
+KINDS = (KIND_HR, KIND_NAMED, KIND_CATCH_ALL)
+
+_KIND_LABEL = {
+    KIND_HR: "HR role",
+    KIND_NAMED: "named person",
+    KIND_CATCH_ALL: "catch-all",
+}
+
+
+def address_kind(local_part: str) -> str:
+    """``hr``, ``named`` or ``catch_all`` for one local part.
+
+    Matched exactly rather than by prefix like :func:`_role_rank`: this decides a
+    category, not an exclusion, so a `contact.rh@` landing among the named people
+    costs nothing, while a prefix match in SQL would cost a scan.
+    """
+    local = local_part.lower()
+    if local in HR_ROLES:
+        return KIND_HR
+    if local in CATCH_ALL:
+        return KIND_CATCH_ALL
+    return KIND_NAMED
+
+
+def kind_label(kind: str) -> str:
+    return _KIND_LABEL.get(kind, kind)
+
+
+def _kind_expr() -> Any:
+    """:func:`address_kind` in SQL, for grouping outcomes by kind.
+
+    The twin of :func:`_send_rank`, and held to the same answers as
+    :func:`address_kind` by a test - a classification that disagrees with itself
+    would mis-sort and mis-measure in the same breath.
+    """
+    return case(
+        (Recipient.local_part.in_(HR_ROLES), KIND_HR),
+        (Recipient.local_part.in_(CATCH_ALL), KIND_CATCH_ALL),
+        else_=KIND_NAMED,
+    )
+
+
 def _kind_rank(recipient: Recipient) -> int:
     """The same 0/1/2 as :func:`_send_rank`, for sorting a list in memory.
 
@@ -305,12 +421,7 @@ def _kind_rank(recipient: Recipient) -> int:
     every `contact@` back together, which is the clustering this was meant to
     break up. The two expressions are checked against each other in the tests.
     """
-    local = recipient.local_part.lower()
-    if local in HR_ROLES:
-        return 0
-    if local in CATCH_ALL:
-        return 2
-    return 1
+    return KINDS.index(address_kind(recipient.local_part))
 
 
 def _send_rank() -> Any:
@@ -325,6 +436,52 @@ def _send_rank() -> Any:
         (Recipient.local_part.in_(CATCH_ALL), 2),
         else_=1,
     )
+
+
+def _spread(recipients: list[Recipient]) -> list[Recipient]:
+    """Best first, but with the worst kind dealt through rather than piled up.
+
+    Sorting strictly by kind puts the best addresses first, which sounds right
+    and produces the wrong shape: catch-alls are a third of the queue, so they
+    arrive as one block at the end and those days run at their own bounce rate -
+    16% on the numbers so far - which would trip the sustained guard that exists
+    to catch exactly that. A steady rate is kinder to the account than
+    clean-then-spike, and it spreads the evidence over more days, which is what
+    decides whether the kind is worth keeping at all.
+
+    Spread **proportionally**, not at a fixed stride. A fixed "one every four"
+    cannot be honoured when catch-alls are a third of the list - the arithmetic
+    simply does not allow it - and the first version of this quietly dumped the
+    remainder at the end, recreating the block it was written to remove. The
+    stride is derived from the ratio instead, so the two sequences finish
+    together and nothing is left over.
+
+    HR roles still lead: they are the best on both bounce rate and reply rate,
+    and the ordering within each group is unchanged.
+
+    Ordering only. The send loop walks positions and is untouched, so there is
+    no per-day counter and no new state to get wrong.
+    """
+    ranked = sorted(recipients, key=lambda r: (_kind_rank(r), r.email))
+    catch_alls = [r for r in ranked if address_kind(r.local_part) == KIND_CATCH_ALL]
+    others = [r for r in ranked if address_kind(r.local_part) != KIND_CATCH_ALL]
+    if not catch_alls or not others:
+        return ranked
+
+    stride = len(others) / len(catch_alls)
+    out: list[Recipient] = []
+    placed = 0
+    due = stride
+    for index, recipient in enumerate(others, start=1):
+        out.append(recipient)
+        while placed < len(catch_alls) and index >= due:
+            out.append(catch_alls[placed])
+            placed += 1
+            due += stride
+    # Only reachable when catch-alls outnumber the rest, where no spreading can
+    # help and the tail is the honest place for them.
+    out.extend(catch_alls[placed:])
+    return out
 
 
 def _one_per_domain(
@@ -348,8 +505,7 @@ def _one_per_domain(
         if current is None or _role_rank(recipient) < _role_rank(current):
             best[recipient.domain] = recipient
     kept.extend(best.values())
-    kept.sort(key=lambda r: (_kind_rank(r), r.email))
-    return kept, len(recipients) - len(kept), exempt
+    return _spread(kept), len(recipients) - len(kept), exempt
 
 
 def _cap_per_domain(
@@ -389,8 +545,7 @@ def _cap_per_domain(
             continue
         group.sort(key=lambda r: (_role_rank(r), r.email))
         kept.extend(group[:cap])
-    kept.sort(key=lambda r: (_kind_rank(r), r.email))
-    return kept, len(recipients) - len(kept), exempt
+    return _spread(kept), len(recipients) - len(kept), exempt
 
 
 def summarise_selection(
