@@ -314,6 +314,49 @@ class TestInboxScan:
         assert response.status_code in (200, 409)
 
 
+class TestTheLivenessProbe:
+    """A healthy worker must never be reported as dead.
+
+    It was, once a day. The probe derived its own patience from the batch pause
+    and landed on 1800s, while the worker legitimately sleeps up to an hour once
+    the day's allowance is spent - so every afternoon Docker read a 503 and
+    restarted a container that was doing exactly what it should.
+    """
+
+    def test_it_waits_longer_than_the_worker_can_sleep(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.api.routes_health import _stale_after
+        from app.sending.scheduler import MAX_IDLE_SLEEP_SECONDS
+        from app.settings import get_settings
+
+        with app_db.session_scope() as session:
+            limit = _stale_after(session, get_settings())
+
+        assert limit > MAX_IDLE_SLEEP_SECONDS, (
+            f"the probe gives up after {limit}s but the worker may sleep "
+            f"{MAX_IDLE_SLEEP_SECONDS}s - that is the restart loop again"
+        )
+
+    def test_a_long_batch_pause_still_widens_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The idle sleep is a floor, not a replacement. A campaign configured to
+        pause for hours between batches must still not be called stuck."""
+        from app.api.routes_health import _stale_after
+        from app.campaigns import service
+        from app.db.models import CampaignSchedule, Template
+        from app.settings import get_settings
+
+        with app_db.session_scope() as session:
+            template = session.query(Template).filter(Template.name == "en_initial").one()
+            campaign = service.create_campaign(session, "slow", template.id)
+            session.flush()
+            campaign.schedule = CampaignSchedule(
+                campaign_id=campaign.id, batch_pause_minutes=240
+            )
+            session.flush()
+            limit = _stale_after(session, get_settings())
+
+        assert limit >= 240 * 60, f"a four-hour pause is not a fault, but {limit}s says so"
+
+
 class TestUiContract:
     """Every endpoint the browser calls must exist, and every endpoint that
     exists should be reachable from somewhere."""

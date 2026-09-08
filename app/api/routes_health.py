@@ -14,6 +14,7 @@ from app.api.deps import SessionDep, SettingsDep, runtime
 from app.db.models import CampaignSchedule
 from app.db.repositories import undelivered_alerts
 from app.notify import Severity
+from app.sending.scheduler import MAX_IDLE_SLEEP_SECONDS
 from app.sending.smtp_client import GmailSender
 from app.settings import Settings
 
@@ -34,10 +35,18 @@ def _stale_after(session: Session, settings: Settings) -> int:
     A campaign pausing 15 minutes between batches, or idling overnight outside
     its send window, is not a fault.  Only silence well beyond the longest
     scheduled pause means something is stuck.
+
+    ``MAX_IDLE_SLEEP_SECONDS`` is in here because the batch pause is *not* the
+    longest legitimate wait, and reading it as though it were had a daily cost:
+    when the day's allowance is spent the worker sleeps for up to an hour, this
+    returned thirty minutes, and Docker restarted a perfectly healthy container
+    every afternoon and every night. The limit is now derived from the worker's
+    own maximum sleep rather than guessed alongside it.
     """
     longest = session.execute(select(func.max(CampaignSchedule.batch_pause_minutes))).scalar()
     pause_seconds = (longest or settings.default_batch_pause_minutes) * 60
-    return max(MIN_STALE_TICK_SECONDS, int(pause_seconds * STALE_TICK_MARGIN))
+    quiet = max(pause_seconds, MAX_IDLE_SLEEP_SECONDS)
+    return max(MIN_STALE_TICK_SECONDS, int(quiet * STALE_TICK_MARGIN))
 
 
 @router.get("/health")

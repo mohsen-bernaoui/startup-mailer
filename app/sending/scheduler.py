@@ -84,6 +84,18 @@ IDLE_SECONDS = 30
 ERROR_BACKOFF_SECONDS = 60
 MAX_ATTEMPTS = 3
 
+#: The longest the worker ever sleeps between ticks, and therefore the longest it
+#: can legitimately look dead.
+#:
+#: Both long waits - the day's allowance being spent and the send window being
+#: shut - are capped at an hour so a config change is still noticed. The liveness
+#: probe reads this to decide what counts as stuck; it used to derive its own
+#: limit from the batch pause alone and landed on thirty minutes, so every day
+#: the quota filled the probe called the worker dead half an hour later, returned
+#: 503, and Docker restarted a container that was doing exactly what it should.
+#: One definition, imported by the probe, so the two cannot drift apart again.
+MAX_IDLE_SLEEP_SECONDS = 3600
+
 
 class Worker:
     def __init__(self, settings: Settings, dispatcher: NotificationDispatcher) -> None:
