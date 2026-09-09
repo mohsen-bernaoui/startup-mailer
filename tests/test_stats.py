@@ -308,6 +308,16 @@ class TestTheQueriesRunOnPostgresToo:
         assert "CASE" in str(compiled)
 
 
+def _dead(email: str):  # type: ignore[no-untyped-def]
+    """A permanent failure for ``email``, as `failed_recipient` would report it."""
+    from app.inbox.bounces import Failure
+
+    return Failure(
+        address=email, permanent=True, code="5.1.1", reason="no_mailbox",
+        detail="5.1.1 Address not found",
+    )
+
+
 class TestABounceBelongsToACampaign:
     """A bounce was recorded with no campaign, so every per-campaign figure
     excluded it: the rate read 0.0% however many addresses had died, and the
@@ -331,7 +341,7 @@ class TestABounceBelongsToACampaign:
             )
         )
         session.flush()
-        _apply(session, email, permanent=True, report=BounceReport())
+        _apply(session, _dead(email), BounceReport())
         session.flush()
         return recipient
 
@@ -384,7 +394,7 @@ class TestABounceBelongsToACampaign:
             )
             session.add(orphan)
             session.flush()
-            _apply(session, "never@sent.tn", permanent=True, report=BounceReport())
+            _apply(session, _dead("never@sent.tn"), BounceReport())
             session.flush()
             row = (
                 session.query(Send)
@@ -1030,3 +1040,174 @@ class TestWhichMessageEarnedTheReply:
             assert row["decided"] is False
             assert row["days_remaining"] > 0
             assert row["low"] <= row["reply_rate"] <= row["high"]
+
+
+class TestWhyTheyBounced:
+    """The bounce rate was charted three ways - daily, per source file, per
+    address kind - and all three answer "how much". None could answer "what kind
+    of problem", because the reason was parsed out of every DSN and discarded.
+
+    They are not the same problem: a rate made of no-such-mailbox says the
+    addresses are guesses, and the identical rate made of blocked says the
+    account is in trouble and sending more makes it worse.
+    """
+
+    def _bounce(self, session, email: str, reason: str, *, has_mx=None):  # type: ignore[no-untyped-def]
+        from app.db.models import DomainCheck
+
+        local, domain = email.split("@")
+        recipient = Recipient(
+            email=email, domain=domain, local_part=local,
+            quality="clean", status=RecipientStatus.BOUNCED.value,
+        )
+        session.add(recipient)
+        session.flush()
+        session.add(Send(
+            recipient_id=recipient.id, step=0,
+            status=SendStatus.BOUNCED.value, bounce_reason=reason,
+        ))
+        if has_mx is not None:
+            session.add(DomainCheck(domain=domain, has_mx=has_mx))
+        session.flush()
+
+    def test_it_separates_a_list_problem_from_a_reputation_problem(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import bounces_by_reason
+
+        with app_db.session_scope() as session:
+            self._bounce(session, "a@one.tn", "no_mailbox")
+            self._bounce(session, "b@two.tn", "no_mailbox")
+            self._bounce(session, "c@three.tn", "blocked")
+            rows = {r["reason"]: r for r in bounces_by_reason(session)}
+
+        assert rows["no_mailbox"]["count"] == 2
+        assert rows["blocked"]["count"] == 1
+        assert "list-quality" in rows["no_mailbox"]["means"]
+        assert "reputation" in rows["blocked"]["means"]
+
+    def test_not_recorded_is_not_the_same_as_could_not_tell(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """"We did not look" and "we looked and could not tell" are different
+        statements, and folding the first into the second would have the chart
+        claim knowledge it does not have. Every bounce already in this database
+        predates the column, so the distinction is not hypothetical."""
+        from app.db.repositories import bounces_by_reason
+
+        with app_db.session_scope() as session:
+            self._bounce(session, "a@one.tn", "")          # before the column existed
+            self._bounce(session, "b@two.tn", "unknown")   # the DSN carried no code
+            rows = {r["reason"]: r for r in bounces_by_reason(session)}
+
+        assert rows[""]["label"] == "Not recorded"
+        assert rows["unknown"]["label"] == "Could not tell"
+        assert rows[""]["count"] == 1 and rows["unknown"]["count"] == 1
+
+    def test_it_narrows_with_the_filters(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import bounces_by_reason
+
+        with app_db.session_scope() as session:
+            self._bounce(session, "a@one.tn", "no_mailbox")
+            everything = bounces_by_reason(session)
+            other_step = bounces_by_reason(session, step=1)
+
+        assert sum(r["count"] for r in everything) == 1
+        assert sum(r["count"] for r in other_step) == 0, "the step filter was ignored"
+
+    def test_it_says_whether_the_mx_sweep_could_have_known(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The sweep runs every three hours and nothing measured what it
+        prevents. A bounce on a live domain is the honest cost of guessing
+        addresses; a bounce on a domain already known to have no MX is a bug."""
+        from app.db.repositories import bounces_by_mx
+
+        with app_db.session_scope() as session:
+            self._bounce(session, "a@live.tn", "no_mailbox", has_mx=True)
+            self._bounce(session, "b@live2.tn", "no_mailbox", has_mx=True)
+            self._bounce(session, "c@dead.tn", "no_domain", has_mx=False)
+            self._bounce(session, "d@never.tn", "no_mailbox")  # never checked
+            rows = {r["state"]: r for r in bounces_by_mx(session)}
+
+        assert rows["live"]["count"] == 2
+        assert rows["dead"]["count"] == 1
+        assert rows["unknown"]["count"] == 1
+        assert "no DNS check could have caught" in rows["live"]["means"]
+
+
+class TestAreTheFollowUpsWorthIt:
+    """The panel compared two inflated numbers.
+
+    `by_step` counted the recipient status, so one person who replied scored a
+    reply for the initial row *and* the follow-ups row - the same defect fixed in
+    `variant_performance`, left behind in the panel whose entire purpose is that
+    comparison.
+    """
+
+    def _person(self, session, email: str, *, answered_step: int | None):  # type: ignore[no-untyped-def]
+        from app.db.models import Reply, ReplyKind
+
+        template = session.query(Template).filter(Template.name == "en_initial").one()
+        local, domain = email.split("@")
+        recipient = Recipient(
+            email=email, domain=domain, local_part=local, quality="clean",
+            status=(RecipientStatus.REPLIED.value if answered_step is not None
+                    else RecipientStatus.SENT.value),
+        )
+        session.add(recipient)
+        session.flush()
+        sends = {}
+        for step in (0, 1):
+            send = Send(
+                recipient_id=recipient.id, template_id=template.id, step=step,
+                status=SendStatus.SENT.value, message_id=f"<{email}-{step}@t>",
+            )
+            session.add(send)
+            session.flush()
+            sends[step] = send
+        if answered_step is not None:
+            session.add(Reply(
+                recipient_id=recipient.id, send_id=sends[answered_step].id,
+                from_email=email, message_id=f"<reply-{email}@theirs>",
+                kind=ReplyKind.INTEREST.value, matched_by="in_reply_to",
+            ))
+        session.flush()
+
+    def test_one_reply_is_not_counted_twice(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The defect, stated directly. They answered the follow-up; the initial
+        used to score a reply for it as well."""
+        with app_db.session_scope() as session:
+            self._person(session, "a@one.tn", answered_step=1)
+            rows = {r["group"]: r for r in send_stats(session)["by_step"]}
+
+        assert rows["follow-ups"]["replied"] == 1
+        assert rows["initial"]["replied"] == 0, "the initial took credit for a follow-up"
+
+    def test_the_comparison_can_now_be_made(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The question the panel exists for, answerable for the first time:
+        published research puts 55% of replies on follow-ups rather than the
+        initial email, and this product could not tell you whether that held."""
+        with app_db.session_scope() as session:
+            self._person(session, "a@one.tn", answered_step=0)
+            self._person(session, "b@two.tn", answered_step=1)
+            self._person(session, "c@three.tn", answered_step=1)
+            rows = {r["group"]: r for r in send_stats(session)["by_step"]}
+
+        assert rows["initial"]["replied"] == 1
+        assert rows["follow-ups"]["replied"] == 2
+        assert rows["follow-ups"]["reply_rate"] > rows["initial"]["reply_rate"]
+
+    def test_the_person_level_headline_is_unchanged(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Only the message-level split moved. If the headline had moved too this
+        would have been a redefinition rather than an attribution."""
+        with app_db.session_scope() as session:
+            self._person(session, "a@one.tn", answered_step=1)
+            stats = send_stats(session)
+
+        assert stats["replied"] == 1, "one person replied, however many messages they got"
+
+    def test_it_reports_bounces_per_step_too(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A follow-up cannot fail for a reason the initial did not, so a gap
+        here is the list decaying between the two rather than anything about the
+        message. The panel never had this at all."""
+        with app_db.session_scope() as session:
+            self._person(session, "a@one.tn", answered_step=None)
+            rows = {r["group"]: r for r in send_stats(session)["by_step"]}
+
+        assert "bounce_rate" in rows["initial"]
+        assert rows["initial"]["bounced"] == 0

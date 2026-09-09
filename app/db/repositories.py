@@ -18,6 +18,7 @@ from app.db.models import (
     Campaign,
     CampaignState,
     DailyCounter,
+    DomainCheck,
     Event,
     Followup,
     QueueEntry,
@@ -474,8 +475,13 @@ def replies_received(
             Reply.subject,
             Reply.received_at,
             Campaign.name,
+            Reply.matched_by,
+            Recipient.public_id,
         )
         .join(Send, Send.id == Reply.send_id)
+        # Outer: a reply can arrive from an address in nobody's list - forwarded
+        # internally, or sent from a personal account - and those are kept.
+        .outerjoin(Recipient, Recipient.id == Reply.recipient_id)
         # Outer: a send with no campaign is still a send that earned a reply,
         # and dropping it would hide the reply rather than merely its context.
         .outerjoin(Campaign, Campaign.id == Send.campaign_id)
@@ -486,6 +492,7 @@ def replies_received(
     return [
         {
             "email": from_email,
+            "id": public,
             "kind": kind,
             "subject": subject,
             "campaign": campaign_name,
@@ -494,8 +501,12 @@ def replies_received(
             # `kind`, which is how two surfaces start disagreeing about what
             # counts as a reply.
             "automatic": kind == ReplyKind.AUTO.value,
+            # Whether this reply named the message it answers or was attributed
+            # to the most recent one. Shown, because a row built on a guess
+            # should be distinguishable from one built on a header.
+            "matched_by": matched or "recent",
         }
-        for from_email, kind, subject, received_at, campaign_name in rows
+        for from_email, kind, subject, received_at, campaign_name, matched, public in rows
     ]
 
 
@@ -666,26 +677,43 @@ def send_stats(
     # Initial messages against follow-ups. `Send.step` has always carried this
     # and nothing read it, so "are the follow-ups earning their keep?" - the
     # question behind having follow-ups at all - could not be answered.
+    #
+    # Replies counted through `Reply.send_id`, like `variant_performance`, and
+    # for the same reason: this used to count `Recipient.status == 'replied'`,
+    # so one person who replied scored a reply for the initial row *and* the
+    # follow-ups row, and the comparison this panel exists to make was between
+    # two inflated numbers. Nothing could be concluded from it.
+    #
+    # Bounces alongside, which the panel never had: a follow-up cannot bounce for
+    # a reason the initial did not, so a difference here means the list decayed
+    # between the two - which is a fact about timing, not about the message.
     by_step = [
         {
             "group": "initial" if step_group == 0 else "follow-ups",
             "sent": sent,
             "replied": replied_here,
+            "bounced": bounced_here,
             "reply_rate": round(replied_here / sent, 4) if sent else 0.0,
+            "bounce_rate": round(bounced_here / sent, 4) if sent else 0.0,
         }
-        for step_group, sent, replied_here in session.execute(
+        for step_group, sent, replied_here, bounced_here in session.execute(
             select(
                 _STEP_GROUP,
-                func.count(Send.id),
-                func.coalesce(
-                    func.sum(
-                        case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
-                    ),
-                    0,
-                ),
+                func.count(func.distinct(Send.id)),
+                func.count(func.distinct(Reply.id)),
+                func.count(func.distinct(
+                    case((Send.status == SendStatus.BOUNCED.value, Send.id))
+                )),
             )
-            .join(Recipient, Send.recipient_id == Recipient.id)
-            .where(*sent_only)
+            .join(
+                Reply,
+                (Reply.send_id == Send.id) & (Reply.kind != ReplyKind.AUTO.value),
+                isouter=True,
+            )
+            .where(
+                Send.status.in_((SendStatus.SENT.value, SendStatus.BOUNCED.value)),
+                *send_filters(days=days, campaign_id=campaign_id, step=step),
+            )
             # The same expression *object*, not three copies of it. Written out
             # three times, SQLAlchemy binds a fresh set of parameters for each,
             # and Postgres then sees the GROUP BY as a different expression from
@@ -762,6 +790,18 @@ def send_stats(
             session, days=days, campaign_id=campaign_id, step=step
         ),
         "by_reply_kind": kinds,
+        # Why they bounced, and whether the MX sweep could have known. The rate
+        # was charted three ways and none of them said what kind of problem it
+        # is - the difference between "clean the list" and "stop sending".
+        "by_bounce_reason": bounces_by_reason(
+            session, days=days, campaign_id=campaign_id, step=step
+        ),
+        "by_bounce_mx": bounces_by_mx(
+            session, days=days, campaign_id=campaign_id, step=step
+        ),
+        "reply_attribution": reply_attribution(
+            session, days=days, campaign_id=campaign_id, step=step
+        ),
         "replies_total": sum(kinds.values()),
         "replies_auto": kinds.get(ReplyKind.AUTO.value, 0),
         "repliers": replies_received(
@@ -974,6 +1014,148 @@ def recent_bounce_rate(
     bounced = people(SendStatus.BOUNCED.value)
     contacted = people(SendStatus.SENT.value, SendStatus.BOUNCED.value)
     return bounced, contacted
+
+
+def bounces_by_reason(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[dict[str, Any]]:
+    """Why addresses bounced, counted by reason.
+
+    The bounce *rate* has been charted three ways since the guard was built -
+    daily, per source file, per address kind - and the reason was not recorded
+    at all, so all three answer "how much" and none answers "what kind of
+    problem". They call for opposite responses: a rate made of ``no_mailbox``
+    says the addresses are guesses, and a rate made of ``blocked`` says the
+    account is in trouble and sending more will make it worse.
+
+    Rows written before the reason existed come back as ``unrecorded`` rather
+    than being folded into ``unknown``. "We did not look" and "we looked and
+    could not tell" are different statements, and merging them would make the
+    chart claim knowledge it does not have.
+    """
+    from app.inbox.bounces import UNKNOWN_REASON
+
+    labels = {
+        "no_mailbox": "No such mailbox",
+        "no_domain": "No such domain",
+        "mailbox_full": "Mailbox full",
+        "blocked": "Blocked or filtered",
+        UNKNOWN_REASON: "Could not tell",
+        "": "Not recorded",
+    }
+    implications = {
+        "no_mailbox": "the address was guessed wrong - a list-quality problem",
+        "no_domain": "the domain is dead; the MX sweep should be catching these",
+        "mailbox_full": "temporary. The address is fine and worth retrying later",
+        "blocked": "a reputation problem, not a list problem. Sending more makes it worse",
+        UNKNOWN_REASON: "the bounce carried no code this could read",
+        "": "recorded before the reason was kept - re-read the inbox to fill these in",
+    }
+
+    rows = session.execute(
+        select(Send.bounce_reason, func.count(Send.id))
+        .where(
+            Send.status == SendStatus.BOUNCED.value,
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
+        .group_by(Send.bounce_reason)
+    ).all()
+
+    total = sum(int(count) for _, count in rows)
+    return [
+        {
+            "reason": str(reason or ""),
+            "label": labels.get(str(reason or ""), str(reason)),
+            "means": implications.get(str(reason or ""), ""),
+            "count": int(count),
+            "share": round(int(count) / total, 4) if total else 0.0,
+        }
+        for reason, count in sorted(rows, key=lambda r: -int(r[1]))
+    ]
+
+
+def bounces_by_mx(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[dict[str, Any]]:
+    """Bounces split by what the MX sweep knew about the domain.
+
+    The sweep runs every three hours and nothing has ever measured whether it
+    earns its keep. Three answers, and each says something different:
+
+    * **no MX** - the sweep knew and the message went anyway. A bug worth
+      finding, since the whole point of the sweep is that these never send.
+    * **not checked** - the lookup failed or never ran. Unknown always sends, by
+      design; this is the share that says how often that costs something.
+    * **live domain** - the domain accepts mail and the mailbox did not exist.
+      No DNS check could have prevented these, which makes this the honest
+      measure of how much of the bounce rate is guessed addresses.
+    """
+    rows = session.execute(
+        select(DomainCheck.has_mx, func.count(func.distinct(Send.id)))
+        .select_from(Send)
+        .join(Recipient, Send.recipient_id == Recipient.id)
+        .join(DomainCheck, DomainCheck.domain == Recipient.domain, isouter=True)
+        .where(
+            Send.status == SendStatus.BOUNCED.value,
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
+        .group_by(DomainCheck.has_mx)
+    ).all()
+
+    known = {
+        True: ("Live domain", "no DNS check could have caught these - the mailbox "
+                              "does not exist, so the address was a guess"),
+        False: ("No MX record", "the sweep knew this domain was dead and the message "
+                                "went anyway - worth investigating"),
+        None: ("Not checked", "the lookup failed or had not run. Unknown always sends, "
+                              "deliberately, and this is what that costs"),
+    }
+    total = sum(int(count) for _, count in rows)
+    return [
+        {
+            "state": "live" if has_mx else "dead" if has_mx is False else "unknown",
+            "label": known[has_mx][0],
+            "means": known[has_mx][1],
+            "count": int(count),
+            "share": round(int(count) / total, 4) if total else 0.0,
+        }
+        for has_mx, count in sorted(rows, key=lambda r: -int(r[1]))
+    ]
+
+
+def reply_attribution(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> dict[str, int]:
+    """How the replies in view were matched to the message they answer.
+
+    ``in_reply_to`` and ``references`` are the reply naming the message;
+    ``recent`` is the fallback guess, kept because losing the attribution would
+    be worse. A figure built partly on inference should say so on the screen and
+    not only in a docstring - and every reply stored before sends recorded their
+    ``Message-ID`` is the third kind, which is honest rather than embarrassing.
+    """
+    rows = session.execute(
+        select(Reply.matched_by, func.count(Reply.id))
+        .join(Send, Send.id == Reply.send_id)
+        .where(
+            Reply.kind != ReplyKind.AUTO.value,
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
+        .group_by(Reply.matched_by)
+    ).all()
+    return {str(matched or "recent"): int(count) for matched, count in rows}
 
 
 def thread_of(session: Session, recipient_id: int) -> tuple[str, str]:

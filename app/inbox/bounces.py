@@ -38,7 +38,10 @@ BOUNCE_SENDERS = ("mailer-daemon", "postmaster", "mail delivery subsystem", "mai
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 #: RFC 3463 status codes: 5.x.x is permanent, 4.x.x is temporary.
-_STATUS_RE = re.compile(r"[Ss]tatus:\s*(?P<code>[45])\.\d+\.\d+")
+#: The whole enhanced status code, not only its class. The leading digit decides
+#: whether a bounce is permanent; the rest is the only language-independent
+#: statement of *why*, and it used to be matched and thrown away.
+_STATUS_RE = re.compile(r"[Ss]tatus:\s*(?P<code>[45]\.\d+\.\d+)")
 _FINAL_RECIPIENT_RE = re.compile(r"(?i)final-recipient:\s*rfc822;\s*(?P<email>\S+)")
 
 PERMANENT_HINTS = (
@@ -66,6 +69,9 @@ class BounceReport:
     deferred: int = 0
     unmatched: int = 0
     error: str = ""
+    #: Why the ones retired this pass failed, counted by reason. On the alert it
+    #: is the difference between "clean the list" and "stop sending".
+    reasons: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -76,12 +82,83 @@ class BounceReport:
             "deferred": self.deferred,
             "marked_dead": len(self.permanent),
             "unmatched": self.unmatched,
+            "reasons": self.reasons,
             "error": self.error,
         }
 
 
-def failed_recipient(message: Message, own_address: str = "") -> tuple[str, bool] | None:
-    """Extract ``(address, permanent)`` from a DSN, or ``None``.
+#: What a bounce actually says. The rate has been measured to four decimal
+#: places since the guard was written; the reason was never recorded at all, and
+#: these five call for very different responses.
+NO_MAILBOX = "no_mailbox"      # the address was guessed wrong - clean the list
+NO_DOMAIN = "no_domain"        # the domain is dead - the MX sweep should catch these
+MAILBOX_FULL = "mailbox_full"  # temporary; the address is fine
+BLOCKED = "blocked"            # reputation. A different problem entirely.
+UNKNOWN_REASON = "unknown"     # kept as itself rather than forced into a bucket
+
+#: RFC 3463 enhanced status codes, which are language-independent and therefore
+#: tried first - the same reasoning `failed_recipient` already applies to
+#: deciding whether a bounce is permanent.
+_REASON_BY_CODE = {
+    "5.1.1": NO_MAILBOX, "5.1.3": NO_MAILBOX, "5.1.6": NO_MAILBOX,
+    "4.1.1": NO_MAILBOX,
+    "5.1.2": NO_DOMAIN, "5.4.4": NO_DOMAIN, "5.1.10": NO_DOMAIN,
+    "4.4.4": NO_DOMAIN,
+    "5.2.2": MAILBOX_FULL, "4.2.2": MAILBOX_FULL,
+}
+
+#: Prose, for the DSNs that carry no usable code. English Gmail wording only,
+#: which is why it is the fallback and not the rule.
+_REASON_BY_PHRASE = (
+    (NO_DOMAIN, ("domain not found", "host unknown", "unrouteable address",
+                 "no such domain", "domaine introuvable")),
+    (NO_MAILBOX, ("address not found", "user unknown", "no such user",
+                  "does not exist", "recipient rejected", "mailbox unavailable",
+                  "adresse introuvable", "n'existe pas")),
+    (MAILBOX_FULL, ("mailbox full", "over quota", "quota exceeded", "boîte pleine")),
+    (BLOCKED, ("blocked", "spam", "blacklist", "policy", "reputation",
+               "rejected due to", "not authorized")),
+)
+
+
+def bounce_reason(code: str, text: str) -> str:
+    """Classify one bounce, code first and prose second.
+
+    ``5.7.x`` is handled as a range rather than listed: the whole class is
+    policy and reputation, and that is the one bucket whose meaning is not "fix
+    the list" but "stop sending". It is the reason this classification is worth
+    recording - today a bounce rate of guessed addresses and a bounce rate of a
+    blocked sender look identical.
+    """
+    if code:
+        if code in _REASON_BY_CODE:
+            return _REASON_BY_CODE[code]
+        if code.startswith("5.7") or code.startswith("4.7"):
+            return BLOCKED
+
+    lowered = text.lower()
+    for reason, phrases in _REASON_BY_PHRASE:
+        if any(phrase in lowered for phrase in phrases):
+            return reason
+    return UNKNOWN_REASON
+
+
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """What a DSN says: who failed, whether it is final, and why."""
+
+    address: str
+    permanent: bool
+    #: The RFC 3463 code, empty when the DSN carried none.
+    code: str
+    reason: str
+    #: The line a human would read, kept for the row's ``smtp_response`` - which
+    #: has been holding a fixed placeholder rather than the actual response.
+    detail: str
+
+
+def failed_recipient(message: Message, own_address: str = "") -> Failure | None:
+    """Read a DSN, or ``None`` if it names nobody we can act on.
 
     Order matters, and getting it wrong is expensive.  ``Final-Recipient`` and
     ``Status`` are definitive and language-independent; prose matching is a last
@@ -94,6 +171,10 @@ def failed_recipient(message: Message, own_address: str = "") -> tuple[str, bool
     ``own_address`` is excluded because the prose fallback would otherwise
     happily name the *sender* as the failed recipient whenever a provider's
     wording mentions it first.
+
+    The status code used to be matched and then discarded - only its first digit
+    was read, to decide ``permanent``. It is kept now, because "why" is the one
+    thing about a bounce this product could not say.
     """
     text = body_text(message)
     own = own_address.strip().lower()
@@ -115,8 +196,9 @@ def failed_recipient(message: Message, own_address: str = "") -> tuple[str, bool
         return None
 
     status = _STATUS_RE.search(text)
-    if status is not None:
-        permanent = status.group("code") == "5"
+    code = status.group("code") if status is not None else ""
+    if code:
+        permanent = code.startswith("5")
     else:
         lowered = text.lower()
         if any(hint in lowered for hint in TEMPORARY_HINTS):
@@ -124,7 +206,33 @@ def failed_recipient(message: Message, own_address: str = "") -> tuple[str, bool
         else:
             permanent = any(hint in lowered for hint in PERMANENT_HINTS)
 
-    return address.strip().lower(), permanent
+    return Failure(
+        address=address.strip().lower(),
+        permanent=permanent,
+        code=code,
+        reason=bounce_reason(code, text),
+        detail=_detail(code, text),
+    )
+
+
+def _detail(code: str, text: str) -> str:
+    """The most informative single line of the DSN, for the send row.
+
+    Prefers the line carrying the status code, then the first line that reads
+    like an explanation. Falls back to the opening line, which is better than
+    the fixed string this column has been holding.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if code:
+        for line in lines:
+            if code in line and not line.lower().startswith("status:"):
+                return f"{code} {line}"[:500]
+    for line in lines:
+        lowered = line.lower()
+        if any(hint in lowered for hint in PERMANENT_HINTS + TEMPORARY_HINTS):
+            return (f"{code} {line}" if code else line)[:500]
+    opening = lines[0] if lines else ""
+    return (f"{code} {opening}" if code else opening)[:500]
 
 
 def scan_bounces(session: Session, settings: Settings) -> BounceReport:
@@ -152,8 +260,7 @@ def scan_bounces(session: Session, settings: Settings) -> BounceReport:
                 if found is None:
                     report.unmatched += 1
                     continue
-                address, permanent = found
-                if _apply(session, address, permanent, report):
+                if _apply(session, found, report):
                     continue
                 report.unmatched += 1
     except ImapError as exc:
@@ -173,14 +280,15 @@ def scan_bounces(session: Session, settings: Settings) -> BounceReport:
     return report
 
 
-def _apply(session: Session, address: str, permanent: bool, report: BounceReport) -> bool:
+def _apply(session: Session, failure: Failure, report: BounceReport) -> bool:
+    address = failure.address
     recipient = (
         session.execute(select(Recipient).where(Recipient.email == address)).scalars().first()
     )
     if recipient is None:
         return False
 
-    if not permanent:
+    if not failure.permanent:
         # A full mailbox today may accept mail next week, so the address stays
         # usable - but the next attempt is pushed back rather than being made
         # tomorrow into the same full mailbox.
@@ -224,11 +332,80 @@ def _apply(session: Session, address: str, permanent: bool, report: BounceReport
             template_id=origin.template_id if origin else None,
             step=origin.step if origin else 0,
             status=SendStatus.BOUNCED.value,
-            smtp_response="bounce detected via IMAP",
+            # The actual response, which is what this column is named for. It
+            # held the fixed string "bounce detected via IMAP" on every bounced
+            # row, so ten bounces were ten identical records of nothing.
+            smtp_response=failure.detail or "bounce detected via IMAP",
+            bounce_reason=failure.reason,
         )
     )
     report.permanent.append(address)
+    report.reasons[failure.reason] = report.reasons.get(failure.reason, 0) + 1
     return True
+
+
+#: How far back the backfill reads. Longer than the standing scan's window
+#: because it runs once, against bounces that may be months old.
+BACKFILL_LOOKBACK_DAYS = 120
+
+
+def backfill_reasons(session: Session, settings: Settings) -> dict[str, int]:
+    """Fill in ``bounce_reason`` for bounces recorded before it existed.
+
+    **A one-off, and deliberately not a change to** :func:`scan_bounces`. That
+    function skips addresses already marked bounced for a reason worth keeping:
+    IMAP SEARCH has day granularity, so every pass re-reads up to a week of
+    history, and counting those again re-announced the same bounces and crossed
+    the spike threshold for ever. Making it re-examine settled rows would reopen
+    that on every future run to fix something that needs fixing once.
+
+    So this reads the mailbox, matches each DSN to a bounced send that has no
+    reason yet, and writes exactly that one column. It changes no recipient
+    status, cancels no follow-ups, sends no alert and adds no row. Running it
+    twice writes nothing the second time, because the rows it looks for are the
+    ones still empty.
+    """
+    filled: dict[str, int] = {}
+    pending = {
+        send.recipient_id: send
+        for send in session.execute(
+            select(Send)
+            .where(Send.status == SendStatus.BOUNCED.value, Send.bounce_reason == "")
+        ).scalars()
+    }
+    if not pending:
+        return filled
+
+    by_email = {
+        recipient.email: recipient.id
+        for recipient in session.execute(
+            select(Recipient).where(Recipient.id.in_(pending))
+        ).scalars()
+    }
+
+    with mailbox(settings) as connection:
+        uids: list[bytes] = []
+        for sender in BOUNCE_SENDERS:
+            uids.extend(
+                search_since(connection, f'FROM "{sender}"', days=BACKFILL_LOOKBACK_DAYS)
+            )
+        for uid in dict.fromkeys(uids):
+            message = fetch(connection, uid)
+            if message is None or is_own_mail(message, settings):
+                continue
+            failure = failed_recipient(message, settings.gmail_user)
+            if failure is None:
+                continue
+            send = pending.get(by_email.get(failure.address, -1))
+            if send is None:
+                continue
+            send.bounce_reason = failure.reason
+            send.smtp_response = failure.detail or send.smtp_response
+            filled[failure.reason] = filled.get(failure.reason, 0) + 1
+            del pending[send.recipient_id]
+
+    session.flush()
+    return filled
 
 
 #: How long to wait after a soft bounce before trying that mailbox again.

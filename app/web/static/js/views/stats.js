@@ -3,6 +3,9 @@ import { api } from '../core/api.js';
 import { $, el, setGate, toast } from '../core/dom.js';
 import { pct, stat } from '../core/format.js';
 import {
+  attributionNote,
+  bounceMxChart,
+  bounceReasonChart,
   bounceSourceChart,
   cumulativeChart,
   dailyChart,
@@ -66,9 +69,13 @@ export async function loadStats() {
   const oneCampaign = Boolean(Number($('st-campaign').value));
   $('st-kinds').replaceChildren(kindChart(data.by_kind));
   $('st-reply-mix').replaceChildren(replyMixChart(data.by_reply_kind));
+  $('st-attribution').replaceChildren(attributionNote(data.reply_attribution));
   $('st-repliers').replaceChildren(
     replierList(data.repliers, { withCampaign: !oneCampaign }));
   $('st-steps').replaceChildren(stepChart(data.by_step));
+  // What kind of bounce problem this is, which the rate alone cannot say.
+  $('st-bounce-reason').replaceChildren(bounceReasonChart(data.by_bounce_reason));
+  $('st-bounce-mx').replaceChildren(bounceMxChart(data.by_bounce_mx));
   $('st-source-chart').replaceChildren(sourceChart(data.by_source));
   $('st-bounce-source').replaceChildren(
     bounceSourceChart(data.by_source, threshold));

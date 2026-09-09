@@ -64,7 +64,13 @@
         </div>
         <div class="panel">
           <h2>Are the follow-ups worth it</h2>
-          <p class="note">Initial messages against follow-ups. The offsets in
+          <p class="note">Initial messages against follow-ups, with the reply
+             counted for the message that actually earned it — before the
+             <span class="mono">Message-ID</span> was recorded, one answer scored
+             a reply for both rows and this comparison was between two inflated
+             numbers. The second bar is the bounce rate: a follow-up cannot fail
+             for a reason the initial did not, so a gap there is the list
+             decaying between the two. The offsets in
              <span class="mono">FOLLOWUP_DAYS</span> decide when they go.</p>
           <div id="st-steps" class="mt-3"></div>
         </div>
@@ -81,6 +87,9 @@
            much of the reply count is a machine rather than a person. The
            addresses below are who to answer.</p>
         <div id="st-reply-mix" class="mt-3"></div>
+        <!-- How much of the attribution below is known and how much inferred.
+             A figure built partly on a guess should say so where it is read. -->
+        <div id="st-attribution" class="mt-2"></div>
         <details class="mt-4">
           <summary>Show who replied</summary>
           <div id="st-repliers" class="mt-3"></div>
@@ -160,6 +169,34 @@
                and a resume is attempted at most once a day.</p>
           </div>
         </details>
+      </div>
+
+      <!-- The rate was charted three ways - daily, per file, per address kind -
+           and all three answer "how much". None could answer "what kind of
+           problem", because the reason was parsed out of every bounce message
+           and discarded. -->
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Why they bounce</h2>
+          <p class="note">The same 6% means opposite things. Mostly
+             <strong>no such mailbox</strong> and the addresses are guesses — a
+             list problem, and the fix is a better list. Mostly
+             <strong>blocked</strong> and it is not the list at all: the account
+             is in trouble and sending more makes it worse. Rows marked “not
+             recorded” are bounces from before this was kept.</p>
+          <div id="st-bounce-reason" class="mt-3"></div>
+        </div>
+        <div class="panel">
+          <h2>Could the MX check have caught it</h2>
+          <p class="note">The domain sweep runs every three hours and nothing
+             measured what it prevents. <strong>Live domain</strong> means no DNS
+             check could have helped — the domain accepts mail and the mailbox
+             simply is not there, so that share is the price of guessing
+             addresses. <strong>No MX record</strong> means the sweep knew and
+             the message went anyway, which is worth investigating rather than
+             counting.</p>
+          <div id="st-bounce-mx" class="mt-3"></div>
+        </div>
       </div>
 
       <div class="panel">

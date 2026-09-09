@@ -87,6 +87,11 @@ export async function loadRecipients() {
     );
     return el('tr', { className: r.selectable ? '' : 'unselectable' },
       el('td', {}, box),
+      // A name for this address that outlives the database. `r.id` is a
+      // sequence number and a re-extraction reassigns it, so anything written
+      // down against one points at a different company afterwards.
+      el('td', { className: 'mono note', title: 'Derived from the address — it does '
+        + 'not change if the corpus is re-extracted' }, r.public_id || ''),
       el('td', { className: 'mono' }, r.email),
       el('td', { className: 'mono' }, r.domain),
       el('td', {}, el('span', { className: `tag ${r.quality}` }, r.quality)),

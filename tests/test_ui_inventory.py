@@ -1065,6 +1065,81 @@ class TestTheStatsControlsExplainThemselves:
         assert ".disabled = " not in block and ".title = " not in block
 
 
+class TestTheBounceChartsSayWhatKindOfProblemItIs:
+    """The rate was charted three ways and every one of them answers "how much".
+
+    None could answer "what kind", because the reason was parsed out of each
+    bounce message and thrown away - so a rate made of guessed addresses and a
+    rate made of a blocked sender looked identical while calling for opposite
+    responses.
+    """
+
+    @pytest.mark.parametrize("container", ["st-bounce-reason", "st-bounce-mx"])
+    def test_each_has_somewhere_to_render(self, container: str) -> None:
+        assert f'id="{container}"' in HTML
+        assert f"$('{container}')" in JS
+
+    def test_the_panel_says_what_each_answer_would_mean(self) -> None:
+        """A chart of five categories is only useful if the reader knows which
+        one is bad news of a different kind. `blocked` is not a worse list, it is
+        a different problem."""
+        panel = HTML.split('<h2>Why they bounce</h2>', 1)[1].split("</div>", 1)[0]
+        assert "no such mailbox" in panel.lower()
+        assert "blocked" in panel.lower()
+        assert "makes it worse" in panel
+
+    def test_the_reason_carries_its_meaning_to_the_screen(self) -> None:
+        """Written once, on the server, beside the classification it explains -
+        rather than a second copy in JavaScript that can drift from it."""
+        assert "row.means" in JS
+
+    def test_the_mx_panel_says_what_it_is_measuring(self) -> None:
+        """"Live domain" is the honest share of the bounce rate that is guessed
+        addresses; "no MX record" is a bug, not a statistic.
+
+        Whitespace-normalised, because the markup wraps and a phrase split
+        across two lines is still the phrase."""
+        panel = HTML.split('<h2>Could the MX check have caught it</h2>', 1)[1]
+        flat = " ".join(panel.split())
+        assert "no DNS check could have helped" in flat
+        assert "worth investigating" in flat
+
+
+class TestTheReplyAttributionIsVisible:
+    def test_it_says_how_much_is_inferred(self) -> None:
+        """`matched_by` shipped and nothing showed it. A figure built partly on a
+        guess should say so where it is read, not only in a docstring."""
+        assert 'id="st-attribution"' in HTML
+        assert "attributionNote" in JS
+
+    def test_a_guessed_row_is_marked_and_an_exact_one_is_not(self) -> None:
+        """Marking the exact ones would put a badge on every row; marking the
+        inferred ones is the information."""
+        assert "reply.matched_by === 'recent'" in JS
+
+
+class TestTheStableIdIsOnScreen:
+    """`Recipient.id` is a sequence number - a re-extraction reassigns it, so
+    anything written down against one points at a different company afterwards."""
+
+    def test_the_recipients_table_shows_it(self) -> None:
+        assert "r.public_id" in JS
+        assert "<th style=\"width:90px\">ID</th>" in HTML
+
+    def test_the_repliers_list_shows_it(self) -> None:
+        assert "reply.id" in JS
+
+    def test_the_export_leads_with_it(self) -> None:
+        """First column, because it is the one that still means something in a
+        spreadsheet six months from now."""
+        from pathlib import Path
+
+        route = (Path(__file__).resolve().parent.parent
+                 / "app" / "api" / "routes_stats.py").read_text(encoding="utf-8")
+        header = route.split('writer.writerow(', 1)[1].split(")", 1)[0]
+        assert header.strip().startswith('["id", "email"')
+
+
 class TestTheMessageIsScoredToo:
     """Every other panel in this product measures the sending. This one measures
     the message, which is the single input entirely under the owner's control and

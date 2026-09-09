@@ -29,6 +29,10 @@ MAX_PAGE_SIZE = 500
 def _serialise(recipient: Recipient, source_names: dict[int, str]) -> dict[str, Any]:
     return {
         "id": recipient.id,
+        # The name that survives a re-extraction. `id` above is a sequence
+        # number, so anything written down against it points somewhere else
+        # after the corpus is rebuilt; this is derived from the address.
+        "public_id": recipient.public_id,
         "email": recipient.email,
         "domain": recipient.domain,
         "local_part": recipient.local_part,

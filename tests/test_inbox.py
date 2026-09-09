@@ -224,13 +224,53 @@ class TestFailedRecipient:
         """
         result = failed_recipient(dsn(human), OWN)
         assert result is not None
-        address, permanent = result
-        assert address == DEAD, name
-        assert permanent is True, name
+        assert result.address == DEAD, name
+        assert result.permanent is True, name
 
     def test_soft_bounces_stay_in_rotation(self) -> None:
         result = failed_recipient(dsn("Mailbox full", status="4.2.2"), OWN)
-        assert result == (DEAD, False)
+        assert result is not None
+        assert (result.address, result.permanent) == (DEAD, False)
+
+    def test_it_keeps_the_code_it_used_to_throw_away(self) -> None:
+        """Only the leading digit was ever read, to decide `permanent`, and the
+        rest was discarded - so the one language-independent statement of *why*
+        an address failed went straight in the bin, and every bounced row in the
+        database ended up carrying the same placeholder string."""
+        result = failed_recipient(dsn("Address not found", status="5.1.1"), OWN)
+        assert result is not None
+        assert result.code == "5.1.1"
+        assert result.reason == "no_mailbox"
+        assert "5.1.1" in result.detail
+
+    @pytest.mark.parametrize(("status", "expected"), [
+        ("5.1.1", "no_mailbox"),    # the address was guessed wrong
+        ("5.1.2", "no_domain"),     # the domain is dead
+        ("5.4.4", "no_domain"),
+        ("5.2.2", "mailbox_full"),  # temporary; the address is fine
+        ("5.7.1", "blocked"),       # reputation - a different problem entirely
+        ("5.7.26", "blocked"),
+        ("5.3.0", "unknown"),       # kept as itself, not forced into a bucket
+    ])
+    def test_the_code_decides_the_reason(self, status: str, expected: str) -> None:
+        """The whole point of recording this. A bounce rate made of `no_mailbox`
+        says clean the list; the same rate made of `blocked` says stop sending.
+        Both read as "6.3%" before."""
+        result = failed_recipient(dsn("something went wrong", status=status), OWN)
+        assert result is not None
+        assert result.reason == expected
+
+    def test_prose_classifies_when_there_is_no_code(self) -> None:
+        """The fallback, and only the fallback: it works on English Gmail wording
+        and nothing else, which is why the code is tried first."""
+        from app.inbox.bounces import bounce_reason
+
+        assert bounce_reason("", "550 domain not found") == "no_domain"
+        assert bounce_reason("", "Address not found") == "no_mailbox"
+        assert bounce_reason("", "message blocked due to policy") == "blocked"
+
+    def test_an_unreadable_bounce_is_unknown_not_invented(self) -> None:
+        assert failed_recipient(dsn("something odd", status="5.9.9"), OWN).reason == "unknown"  # type: ignore[union-attr]
 
     def test_never_reports_our_own_address_as_the_failure(self) -> None:
         """With no Final-Recipient the parser falls back to scraping prose, and
@@ -246,7 +286,7 @@ Sorry, we could not deliver your message from {OWN} to {DEAD}.
         )
         result = failed_recipient(message, OWN)
         assert result is not None
-        assert result[0] == DEAD
+        assert result.address == DEAD
 
     def test_returns_none_when_there_is_no_address(self) -> None:
         message = email.message_from_bytes(
@@ -800,6 +840,133 @@ class TestLastInboxScanMeansWhatItSays:
             assert last_event(session, "inbox.scanned") is not None, (
                 "the dashboard would still report the inbox as never scanned"
             )
+
+
+class TestFillingInTheReasonsAfterTheFact:
+    """The reason column arrived after the bounces did.
+
+    Ten bounced rows already carried the placeholder "bounce detected via IMAP",
+    and the DSNs that explain them are still in the mailbox - so the chart can
+    start out useful rather than empty for however long the next bounce takes.
+
+    A one-off, and the constraint that shapes it: `scan_bounces` skips addresses
+    already marked bounced deliberately. IMAP search has day granularity, so
+    every pass re-reads a week of history, and counting those again re-announced
+    the same bounces and crossed the spike threshold for ever. A permanent bypass
+    would reopen settled state on every future run to fix something that needs
+    fixing once.
+    """
+
+    def _already_bounced(self, app_db, email: str, reason: str = "") -> None:  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            local, domain = email.split("@")
+            recipient = Recipient(
+                email=email, domain=domain, local_part=local,
+                quality="clean", status=RecipientStatus.BOUNCED.value,
+            )
+            session.add(recipient)
+            session.flush()
+            session.add(Send(
+                recipient_id=recipient.id, step=0, status=SendStatus.BOUNCED.value,
+                smtp_response="bounce detected via IMAP", bounce_reason=reason,
+            ))
+
+    def _fake_bounce_mailbox(self, monkeypatch, messages) -> None:  # type: ignore[no-untyped-def]
+        """`_fake_mailbox` patches the replies module; both of these read the
+        mailbox through their own imports, and patching the wrong one lets a test
+        try a real IMAP connection."""
+
+        @contextlib.contextmanager
+        def fake_mailbox(_settings, folder="INBOX"):  # type: ignore[no-untyped-def]
+            yield object()
+
+        monkeypatch.setattr("app.inbox.bounces.mailbox", fake_mailbox)
+        monkeypatch.setattr(
+            "app.inbox.bounces.search_since",
+            lambda _c, _criteria, **_kw: [str(i).encode() for i in range(len(messages))],
+        )
+        monkeypatch.setattr(
+            "app.inbox.bounces.fetch", lambda _c, uid: messages[int(uid.decode())]
+        )
+
+    def _run(self, app_db, monkeypatch, messages):  # type: ignore[no-untyped-def]
+        from app.inbox.bounces import backfill_reasons
+
+        self._fake_bounce_mailbox(monkeypatch, messages)
+        with app_db.session_scope() as session:
+            return backfill_reasons(session, get_settings())
+
+    def test_it_fills_in_a_reason_that_was_never_recorded(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        self._already_bounced(app_db, DEAD)
+        filled = self._run(app_db, monkeypatch, [dsn("Address not found", "5.1.1")])
+
+        assert filled == {"no_mailbox": 1}
+        with app_db.session_scope() as session:
+            send = session.execute(select(Send)).scalars().one()
+        assert send.bounce_reason == "no_mailbox"
+        assert send.smtp_response != "bounce detected via IMAP", "the real DSN text is the point"
+
+    def test_it_separates_a_dead_domain_from_a_missing_mailbox(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The split this exercise exists to recover: the manual classification
+        behind the catch-all decision was three dead domains and seven live
+        domains with no such mailbox, and this reproduces it from the codes."""
+        self._already_bounced(app_db, DEAD)
+        self._already_bounced(app_db, "rh@gone.tn")
+        filled = self._run(app_db, monkeypatch, [
+            dsn("Address not found", "5.1.1"),
+            dsn("Domain not found", "5.1.2", final_recipient="rh@gone.tn"),
+        ])
+
+        assert filled == {"no_mailbox": 1, "no_domain": 1}
+
+    def test_running_it_twice_writes_nothing_the_second_time(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """It looks for rows still empty, so it is idempotent by construction
+        rather than by a flag somebody has to remember to check."""
+        self._already_bounced(app_db, DEAD)
+        messages = [dsn("Address not found", "5.1.1")]
+
+        assert self._run(app_db, monkeypatch, messages) == {"no_mailbox": 1}
+        assert self._run(app_db, monkeypatch, messages) == {}
+
+    def test_it_leaves_a_reason_that_is_already_there(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        self._already_bounced(app_db, DEAD, reason="blocked")
+        assert self._run(app_db, monkeypatch, [dsn("Address not found", "5.1.1")]) == {}
+
+        with app_db.session_scope() as session:
+            assert session.execute(select(Send)).scalars().one().bounce_reason == "blocked"
+
+    def test_it_changes_nothing_but_the_reason(self, app_db, monkeypatch) -> None:
+        """No recipient status, no cancelled follow-up, no new row, no alert. The
+        standing scanner does all of that and this must not - it is filling in a
+        column, not re-processing a bounce."""
+        self._already_bounced(app_db, DEAD)
+        with app_db.session_scope() as session:
+            before = session.execute(select(Send)).scalars().one().id
+
+        self._run(app_db, monkeypatch, [dsn("Address not found", "5.1.1")])
+
+        with app_db.session_scope() as session:
+            sends = session.execute(select(Send)).scalars().all()
+            recipient = session.execute(select(Recipient)).scalars().one()
+            events = session.execute(select(Event)).scalars().all()
+        assert len(sends) == 1 and sends[0].id == before, "it added a row"
+        assert recipient.status == RecipientStatus.BOUNCED.value
+        assert events == [], "the backfill announced something"
+
+    def test_the_standing_scan_still_skips_settled_addresses(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The reason the backfill has to be a separate command. If this ever
+        stops being true, every hourly pass starts re-processing bounces that
+        were closed weeks ago."""
+        self._already_bounced(app_db, DEAD)
+        self._fake_bounce_mailbox(monkeypatch, [dsn("Address not found", "5.1.1")])
+
+        with app_db.session_scope() as session:
+            from app.inbox.bounces import scan_bounces
+
+            report = scan_bounces(session, get_settings())
+
+        assert report.already_known == 1
+        assert report.permanent == [], "a settled bounce was processed again"
 
 
 class TestAReplyNamesTheMessageItAnswers:

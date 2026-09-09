@@ -35,6 +35,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from app.extract.validate import public_id
+
 
 class Base(DeclarativeBase):
     pass
@@ -201,6 +203,25 @@ class Recipient(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    #: A name for this address that outlives this database.
+    #:
+    #: ``id`` above is a sequence number - correct here and meaningless
+    #: anywhere else. Re-extract the corpus or restore from a backup and every
+    #: row gets a new one, so a reference written down last week points at a
+    #: different company today. This is derived from the address, so it does not
+    #: move, and it names a recipient in an export or a notification without
+    #: carrying their address in a subject line.
+    #:
+    #: Filled from the row's own ``email`` rather than by each caller: recipients
+    #: are created in ingest, in manual import and in a dozen tests, and a value
+    #: that has to be remembered at every call site is one that will be missed at
+    #: one of them.
+    public_id: Mapped[str] = mapped_column(
+        String(16),
+        unique=True,
+        index=True,
+        default=lambda ctx: public_id(ctx.get_current_parameters()["email"]),
+    )
     source_id: Mapped[int | None] = mapped_column(ForeignKey("sources.id"), index=True)
     #: Nullable because addresses arrive before the company is resolved, and a
     #: consumer address (gmail.com) never gets one.
@@ -472,6 +493,15 @@ class Send(Base):
     #:
     #: Empty on a row that never reached SMTP, and not unique for that reason.
     message_id: Mapped[str] = mapped_column(String(998), default="", index=True)
+    #: Why this one bounced: ``no_mailbox``, ``no_domain``, ``mailbox_full``,
+    #: ``blocked`` or ``unknown``. Empty on everything that did not bounce.
+    #:
+    #: The rate was measured to four decimal places and the *reason* was not
+    #: recorded at all - every bounced row carried the same placeholder string -
+    #: so a bounce rate made of guessed addresses and one made of a blocked
+    #: sender read identically. They call for opposite responses: clean the list,
+    #: or stop sending.
+    bounce_reason: Mapped[str] = mapped_column(String(16), default="", index=True)
 
     recipient: Mapped[Recipient] = relationship()
 

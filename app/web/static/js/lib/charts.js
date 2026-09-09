@@ -203,6 +203,9 @@ export function replierList(repliers, { withCampaign = false, limit = 50 } = {})
   return el('div', {},
     el('div', { className: 'mini' }, ...rows.map((reply) =>
       el('div', { title: reply.subject || '' },
+        // The id first: it is the handle that still means something after a
+        // re-extraction, and short enough not to crowd the address.
+        reply.id ? el('span', { className: 'note mono' }, `${reply.id}  `) : '',
         el('span', { className: 'mono' }, reply.email),
         el('span', { className: 'note' }, `  ${ago(reply.received_at)}`),
         withCampaign && reply.campaign
@@ -211,6 +214,14 @@ export function replierList(repliers, { withCampaign = false, limit = 50 } = {})
         KIND_WORD[reply.kind]
           ? el('span', { className: `tag ${reply.automatic ? '' : 'clean'}` },
                KIND_WORD[reply.kind])
+          : '',
+        // Only when it is a guess. Marking the exact ones would be noise on
+        // every row; marking the inferred ones is the information.
+        reply.matched_by === 'recent'
+          ? el('span', { className: 'note', title:
+              'Attributed to the most recent message sent to them, not to one this '
+              + 'reply names. Right more often than not, and still a guess.' },
+              '  ~')
           : ''))),
     rows.length >= limit
       ? el('p', { className: 'note mt-2' }, `Showing the ${limit} most recent.`)
@@ -373,6 +384,16 @@ export function sourceChart(rows) {
 
 /** Are the follow-ups earning their keep?
     Send.step carried this all along and nothing read it. */
+/** Initial messages against follow-ups.
+ *
+ * The replies here are replies to *that step*, matched by Message-ID. This
+ * counted "has this person replied to anything" until now, so one answer scored
+ * a reply for the initial row and the follow-ups row alike and the comparison
+ * the panel exists to make was between two inflated numbers.
+ *
+ * Bounces beside them, which it never had: a follow-up cannot bounce for a
+ * reason the initial did not, so a gap there is the list decaying between the
+ * two rather than anything about the message. */
 export function stepChart(rows) {
   const withSends = (rows || []).filter((r) => r.sent > 0);
   if (!withSends.length) return empty('Nothing sent yet.');
@@ -384,6 +405,7 @@ export function stepChart(rows) {
       + 'The comparison appears once follow-ups start going out.');
   }
   const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+  const worst = Math.max(...withSends.map((r) => r.bounce_rate || 0), 0.0001);
   return el('div', { className: 'vbars' }, ...withSends.map((row) =>
     el('div', {},
       el('div', { className: 'kv' },
@@ -391,7 +413,85 @@ export function stepChart(rows) {
         el('span', { className: 'note' },
           `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
       el('div', { className: 'bar' },
-        el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })))));
+        el('span', { className: 'c-replied',
+          style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
+      row.bounce_rate !== undefined
+        ? el('div', { className: 'bar' },
+            el('span', { className: 'c-bounced',
+              style: `width:${Math.round((row.bounce_rate / worst) * 100)}%` }))
+        : '',
+      row.bounce_rate !== undefined
+        ? el('div', { className: 'note' },
+            `${pct(row.reply_rate)} reply · ${pct(row.bounce_rate)} bounce`)
+        : '')));
+}
+
+/** Why addresses bounce — the one bounce breakdown that changes what you do.
+ *
+ * The rate is charted three ways already: daily, per source file, per address
+ * kind. All three answer "how much" and none answered "what kind of problem",
+ * because the reason was parsed out of every DSN and thrown away. A rate made
+ * of no-such-mailbox says clean the list; the same rate made of blocked says
+ * stop sending and wait. */
+export function bounceReasonChart(rows) {
+  const found = (rows || []).filter((r) => r.count > 0);
+  if (!found.length) return empty('No bounces in this view — nothing to explain.');
+  const worst = Math.max(...found.map((r) => r.count), 1);
+  // Reputation is the one that means something categorically different, so it
+  // is the one that reads differently.
+  const tone = (r) => (r.reason === 'blocked' ? 'bad'
+    : r.reason === 'mailbox_full' ? 'note' : 'warn');
+
+  return el('div', { className: 'vbars' }, ...found.map((row) => el('div', {},
+    el('div', { className: 'kv' },
+      el('span', { className: tone(row) }, row.label),
+      el('span', { className: 'note' }, `${row.count} · ${pct(row.share)}`)),
+    el('div', { className: 'bar' },
+      el('span', { className: row.reason === 'blocked' ? 'c-bounced' : '',
+        style: `width:${Math.round((row.count / worst) * 100)}%` })),
+    el('div', { className: 'note' }, row.means))));
+}
+
+/** Whether the MX sweep is earning its keep.
+ *
+ * It runs every three hours and nothing has ever measured what it prevents.
+ * "Live domain" is the honest measure of how much of the bounce rate is guessed
+ * addresses — no DNS check could have caught those. "No MX record" means the
+ * sweep knew and the message went anyway, which is a bug rather than a
+ * statistic. */
+export function bounceMxChart(rows) {
+  const found = (rows || []).filter((r) => r.count > 0);
+  if (!found.length) return empty('No bounces in this view.');
+  const worst = Math.max(...found.map((r) => r.count), 1);
+  return el('div', { className: 'vbars' }, ...found.map((row) => el('div', {},
+    el('div', { className: 'kv' },
+      el('span', { className: row.state === 'dead' ? 'bad' : '' }, row.label),
+      el('span', { className: 'note' }, `${row.count} · ${pct(row.share)}`)),
+    el('div', { className: 'bar' },
+      el('span', { style: `width:${Math.round((row.count / worst) * 100)}%` })),
+    el('div', { className: 'note' }, row.means))));
+}
+
+/** How much of the reply attribution is known and how much is inferred.
+ *
+ * `In-Reply-To` and `References` are the reply naming the message it answers;
+ * recency is the fallback guess. Every reply stored before sends recorded their
+ * Message-ID is the third kind, and a figure built partly on inference should
+ * say so where it is read rather than only in a docstring. */
+export function attributionNote(counts) {
+  const exact = (counts?.in_reply_to || 0) + (counts?.references || 0);
+  const guessed = counts?.recent || 0;
+  if (!exact && !guessed) return '';
+  if (!guessed) {
+    return el('p', { className: 'note' },
+      `All ${exact} named the message they answer.`);
+  }
+  return el('p', { className: 'note' },
+    `${exact} of ${exact + guessed} name the message they answer; `
+    + `${guessed} ${guessed === 1 ? 'is' : 'are'} attributed to the most recent `
+    + 'message instead — which is a guess, and right more often than not. '
+    + 'Replies to messages sent before the Message-ID was recorded can only ever '
+    + 'be the second kind.');
 }
 
 

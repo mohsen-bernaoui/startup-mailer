@@ -124,11 +124,17 @@ def export_csv(session: SessionDep) -> Response:
     """
     rows = session.execute(
         select(
+            # First column, because it is the one that still means something in
+            # a spreadsheet six months from now: `Recipient.id` is a sequence
+            # number that a re-extraction reassigns, and this is derived from the
+            # address itself.
+            Recipient.public_id,
             Recipient.email,
             Recipient.domain,
             Recipient.status,
             Send.step,
             Send.status,
+            Send.bounce_reason,
             Send.sent_at,
             Template.name,
             Template.variant,
@@ -143,8 +149,8 @@ def export_csv(session: SessionDep) -> Response:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(
-        ["email", "domain", "outcome", "step", "send_status", "sent_at",
-         "template", "variant", "campaign"]
+        ["id", "email", "domain", "outcome", "step", "send_status", "bounce_reason",
+         "sent_at", "template", "variant", "campaign"]
     )
     for row in rows:
         writer.writerow(["" if value is None else value for value in row])

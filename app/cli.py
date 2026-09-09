@@ -606,6 +606,34 @@ def purge(
         echo(f"Deleted {len(rows)} address(es).")
 
 
+@app.command("backfill-bounce-reasons")
+def backfill_bounce_reasons() -> None:
+    """Fill in why the already-recorded bounces failed, from the DSNs still in the inbox.
+
+    A one-off. The bounce rate has been measured since the guard was written and
+    the *reason* was never stored, so every bounced row carries the same
+    placeholder - which makes a rate built from guessed addresses and a rate
+    built from a blocked sender look identical.
+
+    Deliberately a command rather than a change to the hourly scan: that scan
+    skips addresses already marked bounced on purpose, and making it re-examine
+    settled rows would reopen them on every future run to fix something that
+    needs fixing once. This writes one column and nothing else.
+    """
+    _bootstrap()
+    from app.inbox.bounces import backfill_reasons
+
+    with session_scope() as session:
+        filled = backfill_reasons(session, get_settings())
+
+    if not filled:
+        echo("Nothing to fill in - every bounce already has a reason.")
+        return
+    for reason, count in sorted(filled.items(), key=lambda kv: -kv[1]):
+        echo(f"{count:>4}  {reason}")
+    echo(f"{sum(filled.values()):>4}  total")
+
+
 @app.command()
 def kill(reason: str = "cli kill switch") -> None:
     """Stop every campaign immediately."""
