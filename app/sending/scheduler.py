@@ -558,24 +558,32 @@ class Worker:
         # nothing measured it - a list at a steady 8% would have run to the end.
         bounced, contacted = recent_bounce_rate(session)
         sustained = recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS)
-        pause_reason = policy.should_auto_pause(
+        verdict = policy.should_auto_pause(
             self._consecutive_failures, bounced, contacted, sustained=sustained
         )
-        if pause_reason:
+        if verdict:
             # Recorded at high level; the maintenance bridge raises the alert.
             # The sustained pair travels with it so that alert can show the
             # numbers rather than recompute them a minute later - see
             # `service.pause`. The week is carried whichever check fired: it is
             # the rate the account is judged on either way, and the reason string
             # beside it names the one that actually tripped.
+            #
+            # `check` is the same fact in a form the auto-resume job can act on.
+            # Without it, deciding whether a pause is one time can heal means
+            # parsing English back out of `last_error`, and a pause it cannot
+            # classify has to be treated as one it must not touch.
             service.pause(
                 session,
                 campaign,
-                pause_reason,
+                verdict.reason,
                 {
+                    "check": verdict.check,
                     "bounced": sustained[0],
                     "contacted": sustained[1],
                     "window_days": SUSTAINED_WINDOW_DAYS,
+                    "hourly_bounced": bounced,
+                    "hourly_contacted": contacted,
                 },
             )
             return IDLE_SECONDS

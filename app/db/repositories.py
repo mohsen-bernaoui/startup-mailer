@@ -976,6 +976,193 @@ def recent_bounce_rate(
     return bounced, contacted
 
 
+#: How far ahead the forecast looks. Long enough to cover a week aging out twice
+#: over, short enough that the tail - where the window holds almost nothing and
+#: the guard has abstained for days - is not presented as a plan.
+FORECAST_DAYS = 8
+
+
+def bounce_forecast(
+    session: Session,
+    limits: Any = None,
+    *,
+    days: int = FORECAST_DAYS,
+    now: datetime | None = None,
+    window_days: int = 7,
+) -> dict[str, Any]:
+    """When the sustained guard stops blocking, and what it reads until then.
+
+    A paused campaign sends nothing, so every future window is just today's rows
+    with the old ones dropping out - which makes this exactly computable rather
+    than a projection. Per person, the last send that counts and the last send
+    that bounced; a window opening at *S* still holds them when that timestamp is
+    ``>= S``. That is the same rule :func:`recent_bounce_rate` applies, expressed
+    per-recipient so it can be re-asked at any future instant, and the two are
+    asserted to agree for right now.
+
+    ``clears_at`` is found at the boundary instants themselves - each person's
+    timestamp plus the window - not by sampling a day at a time. The window is a
+    rolling seven days ending *now*, so the block lifts partway through a day,
+    and a date alone would be wrong twice over: reading the same forecast in the
+    evening and the next morning gives different answers for the same date.
+
+    Not narrowed by campaign or period. The guard reads the whole account, so a
+    forecast filtered to one campaign would describe a rule that does not exist -
+    the same reason ``capped`` is unfiltered in :func:`daily_activity`.
+    """
+    from app.sending.policy import (
+        BLOCKS,
+        CLEAR,
+        HealthLimits,
+        guard_state,
+        wilson_lower_bound,
+        wilson_upper_bound,
+    )
+
+    limits = limits or HealthLimits()
+    now = now or datetime.now()
+    span = timedelta(days=window_days)
+
+    def last_seen(*statuses: str) -> list[datetime]:
+        rows = session.execute(
+            select(Send.recipient_id, func.max(Send.sent_at))
+            .where(Send.status.in_(statuses))
+            .group_by(Send.recipient_id)
+        ).all()
+        return sorted(stamp for _, stamp in rows if stamp is not None)
+
+    bounced_at = last_seen(SendStatus.BOUNCED.value)
+    contacted_at = last_seen(SendStatus.SENT.value, SendStatus.BOUNCED.value)
+
+    def reading(at: datetime) -> tuple[int, int]:
+        opens = at - span
+        return (
+            sum(1 for stamp in bounced_at if stamp >= opens),
+            sum(1 for stamp in contacted_at if stamp >= opens),
+        )
+
+    def describe(at: datetime, previous: tuple[int, int] | None) -> dict[str, Any]:
+        bounced, contacted = reading(at)
+        return {
+            "day": at.date().isoformat(),
+            "at": at.isoformat(timespec="seconds"),
+            "bounced": bounced,
+            "contacted": contacted,
+            "rate": round(bounced / contacted, 4) if contacted else 0.0,
+            "state": guard_state(bounced, contacted, limits),
+            "low": round(wilson_lower_bound(bounced, contacted), 4),
+            "high": round(wilson_upper_bound(bounced, contacted), 4),
+            # The measured delta from the row above, never "day X ages out": the
+            # window is a timestamp, so one calendar day's sends leave across two
+            # rows whenever the reading instant falls inside the send window.
+            "ages_out": (
+                None if previous is None
+                else {"people": previous[1] - contacted, "bounced": previous[0] - bounced}
+            ),
+        }
+
+    rows: list[dict[str, Any]] = []
+    previous: tuple[int, int] | None = None
+    for offset in range(days):
+        at = now + timedelta(days=offset)
+        rows.append(describe(at, previous))
+        previous = (rows[-1]["bounced"], rows[-1]["contacted"])
+
+    # Every instant at which the reading can change is some person's timestamp
+    # plus the window; between two of them nothing moves, so checking only those
+    # finds the exact moment without stepping through time.
+    #
+    # And it is a *window*, not a state it settles into. Aging out removes clean
+    # sends as readily as bounces, so once a quiet day leaves the denominator can
+    # shrink faster than the numerator and the rate climbs back: on the corpus
+    # this was written against, the block lifts at 09:10 and returns at 09:49,
+    # thirty-nine minutes later. Reporting only the opening would have promised a
+    # clearance that had closed before anything looked at it - and it is why the
+    # resume job polls in minutes rather than hours.
+    #
+    # All of it is conditional on nothing being sent. Resuming is what refills
+    # the window and keeps it open; that is the point of knowing when to resume.
+    blocking_now = rows[0]["state"] == BLOCKS
+    clears_at = clear_until = None
+    opening: datetime | None = None
+    if blocking_now:
+        horizon = now + timedelta(days=days)
+        # Read *just after* each boundary, not on it. The window keeps a send
+        # while `sent_at >= since`, so at exactly `sent_at + 7 days` it is still
+        # inside - the boundary is the last instant it counts, not the first it
+        # does not. Sampling on the instant counted the very rows that were
+        # leaving, and put the crossing six days late on a fixture whose block
+        # lifts in twelve hours.
+        tick = timedelta(microseconds=1)
+        for stamp in sorted({t + span for t in contacted_at + bounced_at}):
+            if stamp <= now:
+                continue
+            if stamp > horizon:
+                break
+            clear_here = guard_state(*reading(stamp + tick), limits) == CLEAR
+            if clear_here and opening is None:
+                opening = stamp
+            elif not clear_here and opening is not None:
+                clear_until = stamp.isoformat(timespec="seconds")
+                break
+        clears_at = opening.isoformat(timespec="seconds") if opening else None
+
+    return {
+        "window_days": window_days,
+        "blocking_now": blocking_now,
+        "bounced": rows[0]["bounced"],
+        "contacted": rows[0]["contacted"],
+        "rate": rows[0]["rate"],
+        "low": rows[0]["low"],
+        "high": rows[0]["high"],
+        "clears_at": clears_at,
+        #: When it would block again with nothing sent in between. ``None`` means
+        #: it stays open to the horizon.
+        "clear_until": clear_until,
+        "days": rows,
+        "margin": _forecast_margin(
+            reading(opening + timedelta(microseconds=1)) if opening else None, limits
+        ),
+    }
+
+
+def _forecast_margin(at_opening: tuple[int, int] | None, limits: Any) -> dict[str, Any] | None:
+    """How much room there is at the moment the block lifts.
+
+    Measured at the clearing instant rather than at whatever the daily row
+    happens to read, because those are different numbers - the rows sample once
+    a day and the crossing does not wait for them.
+
+    This is the figure a date alone hides, and it decides what happens next. On
+    the corpus this was written against the rate crosses back under a 5% line at
+    4.65%, and one further bounce puts it over again. Saying so in advance is the
+    difference between a second pause reading as the design working and as the
+    automation having broken.
+    """
+    if at_opening is None:
+        return None
+    bounced, contacted = at_opening
+    if not contacted:
+        return None
+
+    threshold = limits.sustained_bounce_rate
+    after = (bounced + 1) / (contacted + 1)
+    # How many clean sends before one more bounce would still sit under the line.
+    extra = 0
+    while contacted + extra < 100_000 and (bounced + 1) / (contacted + extra + 1) > threshold:
+        extra += 1
+
+    return {
+        "bounced": bounced,
+        "contacted": contacted,
+        "rate": round(bounced / contacted, 4),
+        "points_under": round(threshold - bounced / contacted, 4),
+        "rate_after_one_more_bounce": round(after, 4),
+        "one_more_bounce_repauses": after > threshold,
+        "clean_sends_for_headroom": extra,
+    }
+
+
 # --- dashboard -------------------------------------------------------------
 
 

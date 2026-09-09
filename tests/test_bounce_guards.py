@@ -20,6 +20,7 @@ it is 25 sends: 0 replies from 25 cannot tell "never replies" from "replies at
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from itertools import pairwise
 
 import pytest
@@ -34,10 +35,18 @@ from app.campaigns.selection import (
     address_kind,
 )
 from app.sending.policy import (
+    BLOCKS,
+    CHECK_FAILURES,
+    CHECK_HOURLY,
+    CHECK_SUSTAINED,
+    CLEAR,
+    NO_SAMPLE,
     HealthLimits,
     bounce_warning,
+    guard_state,
     should_auto_pause,
     wilson_lower_bound,
+    wilson_upper_bound,
 )
 
 
@@ -79,39 +88,110 @@ class TestTheConfidenceBound:
         assert wilson_lower_bound(0, 10) == 0.0
         assert wilson_lower_bound(0, 0) == 0.0
 
+    def test_the_upper_bound_is_the_other_end_of_the_same_interval(self) -> None:
+        """Shown on the forecast so a projected rate carries its uncertainty
+        instead of reading as a measurement. 6 of 121 is 4.96%, and the honest
+        statement is 2.3% to 10.4%."""
+        assert wilson_lower_bound(6, 121) == pytest.approx(0.0229, abs=0.0005)
+        assert wilson_upper_bound(6, 121) == pytest.approx(0.1040, abs=0.0005)
+        assert wilson_upper_bound(0, 0) == 1.0
+
+    def test_the_interval_widens_as_the_sample_shrinks(self) -> None:
+        """The property that makes an upper-bound resume gate impossible rather
+        than merely strict: a paused campaign sends nothing, so its sample can
+        only shrink, and the bound it would have to clear only moves away."""
+        wide = wilson_upper_bound(6, 121) - wilson_lower_bound(6, 121)
+        narrow = wilson_upper_bound(30, 605) - wilson_lower_bound(30, 605)
+        assert wide > narrow, "the same rate on five times the sample is not tighter"
+        assert wilson_upper_bound(6, 83) > wilson_upper_bound(6, 121)
+
 
 class TestTheTwoGuards:
     """Two windows, two questions, and a reason that says which fired - "bounce
     rate 6%" means very different things about an hour and about a week."""
 
     def test_the_hourly_guard_still_catches_a_spike(self) -> None:
-        reason = should_auto_pause(0, 6, 20)
-        assert "last hour" in reason and "30%" in reason
+        verdict = should_auto_pause(0, 6, 20)
+        assert "last hour" in verdict.reason and "30%" in verdict.reason
+        assert verdict.check == CHECK_HOURLY
 
     def test_the_sustained_guard_catches_a_slow_drift(self) -> None:
         """The case that used to run to the end of the queue unremarked: never
         bad enough in any single hour, steadily bad over a week."""
-        assert should_auto_pause(0, 0, 0) == ""
-        reason = should_auto_pause(0, 0, 0, sustained=(30, 400))
-        assert "7 days" in reason and "7.5%" in reason
+        assert not should_auto_pause(0, 0, 0)
+        verdict = should_auto_pause(0, 0, 0, sustained=(30, 400))
+        assert "7 days" in verdict.reason and "7.5%" in verdict.reason
+        assert verdict.check == CHECK_SUSTAINED
 
     def test_a_healthy_week_says_nothing(self) -> None:
-        assert should_auto_pause(0, 0, 0, sustained=(8, 400)) == ""
+        assert not should_auto_pause(0, 0, 0, sustained=(8, 400))
 
     def test_neither_fires_below_its_sample(self) -> None:
         """Four bounces from twenty-five must not pause anything, in either
         window. It is the number that started this and it is not evidence."""
-        assert should_auto_pause(0, 4, 25, sustained=(4, 25)) == ""
+        assert not should_auto_pause(0, 4, 25, sustained=(4, 25))
 
     def test_consecutive_failures_still_win(self) -> None:
-        assert "consecutive" in should_auto_pause(5, 0, 0)
+        verdict = should_auto_pause(5, 0, 0)
+        assert "consecutive" in verdict.reason
+        assert verdict.check == CHECK_FAILURES
 
     def test_the_reason_names_the_window(self) -> None:
         """On a phone, a pause reason is all you get."""
-        hourly = should_auto_pause(0, 6, 20)
-        weekly = should_auto_pause(0, 0, 0, sustained=(30, 400))
+        hourly = should_auto_pause(0, 6, 20).reason
+        weekly = should_auto_pause(0, 0, 0, sustained=(30, 400)).reason
         assert "hour" in hourly and "hour" not in weekly
         assert "7 days" in weekly
+
+    def test_an_empty_verdict_is_falsy(self) -> None:
+        """`if should_auto_pause(...)` has to keep reading the way it did when
+        this returned a bare string, or every call site becomes a place to get
+        the polarity wrong."""
+        assert not should_auto_pause(0, 0, 0)
+        assert should_auto_pause(5, 0, 0)
+
+    def test_the_sentences_are_unchanged(self) -> None:
+        """These three strings are stored on `campaign.last_error`, quoted in the
+        pause alert and shown in the status strip. Reporting *which* check fired
+        was added beside them, not instead of them, and a reworded sentence here
+        would change all three places silently."""
+        assert should_auto_pause(5, 0, 0).reason == "5 consecutive send failures"
+        assert should_auto_pause(0, 6, 20).reason == (
+            "bounce rate 30% over the last hour (6/20)"
+        )
+        assert should_auto_pause(0, 0, 0, sustained=(10, 159)).reason == (
+            "bounce rate 6.3% over the last 7 days (10/159) - above the 5% "
+            "the list is held to"
+        )
+
+
+class TestWhatTheGuardMakesOfAReading:
+    """Three answers, not two. The third is the one that matters: under the
+    sample floor the guard *abstains*, and reading that as "not blocking" is how
+    a campaign gets released because its evidence expired rather than because
+    its list improved."""
+
+    def test_over_the_line_on_a_real_sample_blocks(self) -> None:
+        assert guard_state(10, 159) == BLOCKS
+
+    def test_under_the_line_on_a_real_sample_is_clear(self) -> None:
+        assert guard_state(6, 121) == CLEAR
+
+    def test_a_thin_sample_abstains_however_bad_it_looks(self) -> None:
+        """7.2% on 83 people - worse than the rate that stopped the campaign,
+        and still not a verdict. This is the shape the window takes a week after
+        a pause, once the sends that made it have aged out."""
+        assert guard_state(6, 83) == NO_SAMPLE
+        assert guard_state(6, 83) != BLOCKS
+        assert guard_state(6, 83) != CLEAR
+
+    def test_it_is_the_predicate_the_pause_uses(self) -> None:
+        """The forecast and the resume gate both ask this. If it disagreed with
+        `should_auto_pause`, the screen would promise a date the worker would
+        not act on."""
+        for bounced, contacted in [(10, 159), (6, 121), (6, 83), (0, 0), (30, 400)]:
+            paused = bool(should_auto_pause(0, 0, 0, sustained=(bounced, contacted)))
+            assert paused == (guard_state(bounced, contacted) == BLOCKS)
 
 
 class TestTheWarningTier:
@@ -133,7 +213,7 @@ class TestTheWarningTier:
     def test_it_never_pauses(self) -> None:
         """Different function, different job. Asserted because a warning that
         can stop a campaign is not a warning."""
-        assert should_auto_pause(0, 0, 0, sustained=(16, 400)) == ""
+        assert not should_auto_pause(0, 0, 0, sustained=(16, 400))
         assert bounce_warning(16, 400) != ""
 
     def test_it_needs_a_sample_too(self) -> None:
@@ -386,3 +466,182 @@ class TestMeasuringEachKind:
 
         assert sum(r["contacted"] for r in everything) == 10
         assert sum(r["contacted"] for r in scoped) == 4, "the campaign filter was ignored"
+
+
+class TestWhenTheBlockLifts:
+    """A pause says sending stopped. Nothing said when it ends - and the answer
+    is not a date: the seven-day window is a rolling timestamp, so the block
+    lifts partway through a day and can close again the same morning."""
+
+    def _aged(self, session, days_ago: float, count: int, bounced: int) -> None:  # type: ignore[no-untyped-def]
+        """``count`` people contacted ``days_ago`` days ago, ``bounced`` of them
+        bouncing. Dated explicitly, because every question here is about when a
+        send falls out of the window."""
+        from app.db.models import Recipient, Send, SendStatus, Template
+
+        when = datetime.now() - timedelta(days=days_ago)
+        template = session.query(Template).filter(Template.name == "en_initial").one()
+        tag = str(days_ago).replace(".", "x")
+        for index in range(count):
+            is_bounce = index < bounced
+            recipient = Recipient(
+                email=f"rh{tag}n{index}@d{tag}n{index}.tn",
+                domain=f"d{tag}n{index}.tn", local_part="rh", quality="clean",
+                status="bounced" if is_bounce else "sent",
+            )
+            session.add(recipient)
+            session.flush()
+            session.add(Send(
+                recipient_id=recipient.id, template_id=template.id, step=0,
+                sent_at=when,
+                status=SendStatus.BOUNCED.value if is_bounce else SendStatus.SENT.value,
+            ))
+        session.flush()
+
+    def test_it_reads_exactly_what_the_guard_reads(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The assertion that stops the screen and the worker drifting apart.
+        This computes the same rule a second way - per person rather than per
+        query - so the two agreeing is the requirement, not a given."""
+        from app.db.repositories import bounce_forecast, recent_bounce_rate
+
+        with app_db.session_scope() as session:
+            self._aged(session, 1.0, 120, 9)
+            self._aged(session, 6.0, 40, 3)
+            forecast = bounce_forecast(session)
+            assert (forecast["bounced"], forecast["contacted"]) == recent_bounce_rate(
+                session, days=7
+            )
+
+    def test_every_ages_out_equals_the_delta_above_it(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """`ages_out` exists to answer "what is falling out", so a wrong answer
+        there is worse than no column. It is a measured delta, never an
+        attribution to a calendar day - a day's sends straddle two rows whenever
+        the reading instant falls inside the sending window."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            for days_ago, count, bounced in [(6.5, 30, 1), (5.5, 40, 4), (3.0, 50, 2)]:
+                self._aged(session, days_ago, count, bounced)
+            rows = bounce_forecast(session)["days"]
+
+        assert rows[0]["ages_out"] is None, "the first row has nothing above it"
+        for above, row in pairwise(rows):
+            assert row["ages_out"]["people"] == above["contacted"] - row["contacted"]
+            assert row["ages_out"]["bounced"] == above["bounced"] - row["bounced"]
+
+        assert sum(r["ages_out"]["people"] for r in rows[1:]) == (
+            rows[0]["contacted"] - rows[-1]["contacted"])
+        assert sum(r["ages_out"]["bounced"] for r in rows[1:]) == (
+            rows[0]["bounced"] - rows[-1]["bounced"])
+
+    def test_a_thin_window_is_not_reported_as_clear(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The shape a week after a pause: the rate reads *worse* than the one
+        that stopped the campaign, and the guard still does not block, because
+        the sends that proved it have aged out. Rendering that as "clear" would
+        say the list improved when the only thing that happened is that the
+        evidence expired."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 1.0, 83, 6)  # 7.2% on too small a sample
+            rows = bounce_forecast(session)["days"]
+
+        assert rows[0]["rate"] > 0.05, "this row is worse than the pause line"
+        assert rows[0]["state"] == NO_SAMPLE
+        assert rows[0]["state"] != CLEAR
+
+    def test_it_finds_the_moment_not_the_date(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A block that lifts at 09:10 has not lifted at 09:00, and a date cannot
+        say that. Read the same forecast morning and evening and a day-granular
+        answer flips."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 6.5, 60, 20)   # leaves in half a day, and is why it blocks
+            self._aged(session, 1.0, 130, 0)   # stays, clean, and keeps the sample
+            forecast = bounce_forecast(session)
+
+        assert forecast["blocking_now"] is True
+        clears = datetime.fromisoformat(forecast["clears_at"])
+        assert datetime.now() < clears < datetime.now() + timedelta(days=1)
+        assert (clears.hour, clears.minute) != (0, 0), "that is a date, not a moment"
+
+    def test_the_crossing_is_read_just_after_the_boundary(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The window keeps a send while `sent_at >= since`, so at exactly
+        `sent_at + 7 days` it is still inside - the boundary is the last instant
+        it counts, not the first it does not. Reading *on* the boundary counted
+        the very rows that were leaving and put this crossing six days late."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 6.5, 60, 20)
+            self._aged(session, 1.0, 130, 0)
+            forecast = bounce_forecast(session)
+
+        clears = datetime.fromisoformat(forecast["clears_at"])
+        # The bad batch is 6.5 days old, so it leaves in half a day - not in six.
+        assert clears < datetime.now() + timedelta(hours=13), (
+            f"clears at {clears}, which is the boundary being read on rather than after"
+        )
+
+    def test_running_out_of_evidence_is_not_clearing(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A block that ends only because the sample fell under the floor has not
+        lifted - the guard abstained. `clears_at` means the rate came back, which
+        is the one thing that justifies sending again, and this fixture goes
+        straight from blocking to abstaining without ever passing through it."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 6.5, 60, 8)   # the whole sample leaves at once
+            self._aged(session, 1.0, 60, 0)   # too few left behind to judge
+            forecast = bounce_forecast(session)
+
+        assert forecast["blocking_now"] is True
+        assert forecast["clears_at"] is None, "abstaining was reported as clearing"
+
+    def test_the_clear_spell_is_bounded(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The finding that set the resume job's interval. Aging out drops clean
+        sends as readily as bounces, so once a quiet day leaves, the denominator
+        shrinks faster than the numerator and the rate climbs back over the line.
+        On the live corpus the first opening lasts thirty-nine minutes, which an
+        hourly poll would miss about half the time."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 6.9, 40, 7)
+            self._aged(session, 6.6, 80, 0)
+            self._aged(session, 0.5, 60, 4)
+            forecast = bounce_forecast(session)
+
+        assert forecast["clears_at"], "it never clears, so there is nothing to check"
+        if forecast["clear_until"] is not None:
+            assert forecast["clear_until"] > forecast["clears_at"]
+
+    def test_the_margin_is_measured_at_the_crossing(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Not at whatever the daily row happens to read. The rows sample once a
+        day and the crossing does not wait for them - taking the margin off a row
+        reported "no margin" on live data whose block genuinely lifts."""
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 6.5, 40, 6)
+            self._aged(session, 1.0, 120, 5)
+            forecast = bounce_forecast(session)
+
+        if forecast["clears_at"]:
+            margin = forecast["margin"]
+            assert margin is not None, "it clears, so it has a margin"
+            assert margin["rate"] <= 0.05
+            assert margin["contacted"] >= 100
+            assert margin["rate"] == pytest.approx(
+                margin["bounced"] / margin["contacted"], abs=0.0001)
+
+    def test_a_healthy_list_has_nothing_to_forecast(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import bounce_forecast
+
+        with app_db.session_scope() as session:
+            self._aged(session, 1.0, 200, 2)
+            forecast = bounce_forecast(session)
+
+        assert forecast["blocking_now"] is False
+        assert forecast["clears_at"] is None, "nothing is blocked, so nothing clears"

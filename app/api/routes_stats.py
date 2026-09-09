@@ -18,6 +18,7 @@ from app.campaigns.schedule import WARMUP_LADDER, warmup_quota
 from app.db.models import Campaign, Recipient, Send, Template
 from app.db.repositories import (
     DEBUG,
+    bounce_forecast,
     campaign_progress,
     daily_activity,
     followup_counts,
@@ -50,6 +51,7 @@ def _rate(part: int, whole: int) -> float:
 @router.get("/stats")
 def stats(
     session: SessionDep,
+    settings: SettingsDep,
     days: int | None = 30,
     campaign_id: int | None = None,
     step: int | None = None,
@@ -83,6 +85,13 @@ def stats(
         "sustained_threshold": limits.sustained_bounce_rate,
         "sustained_minimum": limits.min_sends_for_sustained_check,
         "warn_threshold": limits.warn_bounce_rate,
+        # When the guard stops blocking, and what it reads until then.
+        # Deliberately outside the `send_stats` spread above, because it is the
+        # one thing on this screen the three filters must *not* narrow: the guard
+        # reads the whole account, and a forecast filtered to one campaign would
+        # describe a rule that does not exist.
+        "forecast": bounce_forecast(session, limits),
+        "auto_resume": settings.auto_resume_enabled,
     }
 
 

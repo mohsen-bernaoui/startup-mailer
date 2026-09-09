@@ -452,6 +452,90 @@ export function kindChart(rows, { minSample = 30 } = {}) {
         : ` — at least ${pct(row.bounce_floor)} bounce allowing for the sample`)))));
 }
 
+/** When the bounce guard stops blocking, and the arithmetic behind it.
+ *
+ * Shows its working on purpose. These are projected numbers that decide whether
+ * sending restarts by itself, and a date with nothing under it is something you
+ * either take on faith or ignore - so every row carries the fraction it divided,
+ * the plausible range for that sample, and what left the window since the row
+ * above it. A reader can check the table against itself.
+ *
+ * Three states, not two. A row that stops blocking because the rate fell is a
+ * different fact from one that stops because the sample fell under the floor,
+ * and the second is not good news - it is the guard abstaining. They are never
+ * given the same colour. */
+export function forecastChart(forecast, threshold = 0.05) {
+  if (!forecast || !forecast.days?.length) return empty('Nothing sent yet.');
+  const rows = forecast.days;
+
+  const when = (iso) => {
+    const at = new Date(iso);
+    return at.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+      + ` at ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  };
+  const tone = { blocks: 'bad', clear: 'ok', no_sample: 'note' };
+  const word = {
+    blocks: 'over the line',
+    clear: 'under the line',
+    no_sample: 'not enough evidence',
+  };
+
+  const head = forecast.blocking_now
+    ? (forecast.clears_at
+        ? el('div', {},
+            el('div', { className: 'big' }, when(forecast.clears_at)),
+            el('div', { className: 'k' }, 'the bounce rate comes back under the line'),
+            forecast.clear_until
+              ? el('p', { className: 'note' },
+                  `Briefly — on these numbers it goes back over at ${when(forecast.clear_until)}. `
+                  + 'Sending is what keeps it under: every clean message widens the gap, '
+                  + 'and this projection assumes none are sent.')
+              : '')
+        : el('div', {},
+            el('div', { className: 'big bad' }, 'Not within ' + rows.length + ' days'),
+            el('div', { className: 'k' }, 'the rate does not come back under the line on its own')))
+    : el('div', {},
+        el('div', { className: 'big ok' }, 'Nothing is blocked'),
+        el('div', { className: 'k' },
+           `${pct(forecast.rate)} over the last ${forecast.window_days} days`));
+
+  // The sum, written out. A percentage on its own is a number to believe; a
+  // fraction beside it is one to check.
+  const sum = el('p', { className: 'note' },
+    `Right now: ${forecast.bounced} bounced ÷ ${forecast.contacted} contacted = `,
+    el('strong', {}, pct(forecast.rate)),
+    `, and the line is ${pct(threshold)}.`);
+
+  const margin = forecast.margin
+    ? el('p', { className: 'warn' },
+        `When it clears there is ${pct(forecast.margin.points_under)} of room: `
+        + `${forecast.margin.bounced}/${forecast.margin.contacted}. `
+        + (forecast.margin.one_more_bounce_repauses
+            ? `One more bounce takes it to ${pct(forecast.margin.rate_after_one_more_bounce)} `
+              + `and it stops again — expected, not a fault. It takes about `
+              + `${forecast.margin.clean_sends_for_headroom} clean sends before that `
+              + 'stops being true.'
+            : 'One more bounce would not put it back over.'))
+    : '';
+
+  const table = el('table', { 'aria-label': 'Projected bounce rate by day' },
+    el('thead', {}, el('tr', {},
+      el('th', {}, 'Day'), el('th', {}, 'Bounced ÷ contacted'), el('th', {}, 'Rate'),
+      el('th', {}, 'Plausibly'), el('th', {}, 'Leaves the window'), el('th', {}, ''))),
+    el('tbody', {}, ...rows.map((row) => el('tr', {},
+      el('td', { className: 'mono' }, row.day),
+      el('td', { className: 'mono' }, `${row.bounced} ÷ ${row.contacted}`),
+      el('td', { className: tone[row.state] === 'bad' ? 'warn' : '' }, pct(row.rate)),
+      el('td', { className: 'note' }, `${pct(row.low)}–${pct(row.high)}`),
+      el('td', { className: 'note' },
+         row.ages_out
+           ? `${row.ages_out.people} people, ${row.ages_out.bounced} bounced`
+           : '—'),
+      el('td', { className: tone[row.state] }, word[row.state])))));
+
+  return el('div', {}, head, sum, margin, el('div', { className: 'wide-scroll mt-3' }, table));
+}
+
 export function deliverabilityChart(days, threshold = 0.05) {
   const active = (days || []).filter((d) => d.sent > 0 || d.bounced > 0);
   if (!active.length) return empty('Nothing sent yet — no deliverability to plot.');

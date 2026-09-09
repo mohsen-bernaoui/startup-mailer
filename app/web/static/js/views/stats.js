@@ -7,6 +7,7 @@ import {
   cumulativeChart,
   dailyChart,
   deliverabilityChart,
+  forecastChart,
   funnelChart,
   kindChart,
   replierList,
@@ -73,9 +74,17 @@ export async function loadStats() {
     bounceSourceChart(data.by_source, threshold));
   $('st-deliverability').replaceChildren(
     deliverabilityChart(data.daily, threshold));
+  // Only when there is something to answer. A panel explaining when a block
+  // lifts, on a screen where nothing is blocked, is a worry the product invented
+  // for itself.
+  const forecast = data.forecast;
+  $('st-forecast-panel').hidden = !forecast?.blocking_now;
+  if (forecast?.blocking_now) {
+    $('st-forecast').replaceChildren(forecastChart(forecast, threshold));
+  }
   $('st-cumulative').replaceChildren(
     cumulativeChart(data.daily, data.list_total));
-  await showStatsCampaign();
+  await showStatsCampaign(forecast);
 
   $('st-totals').replaceChildren(
     stat(data.sent_total, 'sent'),
@@ -139,7 +148,7 @@ export async function loadStats() {
 /* The campaign's own status and controls, on the screen that reports on it.
    Rendered by the same two functions the campaign screen uses, so the two can
    never describe the same campaign differently. */
-async function showStatsCampaign() {
+async function showStatsCampaign(forecast) {
   const id = Number($('st-campaign').value) || null;
   const status = $('st-status');
   const controls = $('st-controls');
@@ -173,9 +182,28 @@ async function showStatsCampaign() {
     setGate($(control), on, `A ${campaign.state} campaign cannot be ${
       control.split('-')[1]}d`);
   }
-  $('st-lifecycle-hint').textContent = campaign.state === 'paused'
-    ? 'Resume re-checks every message before sending starts again.'
-    : `Campaign #${campaign.id} is ${campaign.state}.`;
+  $('st-lifecycle-hint').textContent = lifecycleHint(campaign, forecast);
+}
+
+/* What pressing Resume will actually do, at the moment you are looking at it.
+   Static text here said only that resume re-checks the message - true, and not
+   the thing that decides it. While the guard is blocking, resuming costs a
+   delivery attempt and stops again immediately, because the guard is re-checked
+   after every attempt rather than after every send. */
+function lifecycleHint(campaign, forecast) {
+  if (campaign.state !== 'paused') return `Campaign #${campaign.id} is ${campaign.state}.`;
+  if (!forecast?.blocking_now) {
+    return 'Resume re-checks every message before sending starts again.';
+  }
+  if (!forecast.clears_at) {
+    return 'The bounce rate is above the line, so resuming now stops again at the '
+      + 'first delivery attempt. Clean the list — it does not come back under on its own.';
+  }
+  const at = new Date(forecast.clears_at);
+  const day = at.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' });
+  const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  return `The bounce rate is above the line until ${day} at ${time}. Resuming before `
+    + 'then costs a delivery attempt and stops again straight away.';
 }
 
 for (const [id, action] of [['st-pause', 'pause'], ['st-resume', 'resume'], ['st-stop', 'stop']]) {

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from math import sqrt
 from pathlib import Path
+from typing import NamedTuple
 
 from app.campaigns.schedule import warmup_quota
 from app.settings import HARD_DAILY_CEILING, parse_time, parse_weekdays
@@ -250,15 +251,84 @@ def wilson_lower_bound(successes: int, trials: int, z: float = 1.96) -> float:
     needs only a little, and no arbitrary "enough data" constant has to be chosen
     to make that true.
     """
+    return _wilson(successes, trials, z)[0]
+
+
+def wilson_upper_bound(successes: int, trials: int, z: float = 1.96) -> float:
+    """The high end of the same interval.
+
+    Shown, never acted on. The screens report a projected bounce rate that
+    decides whether sending restarts by itself, and a bare percentage hides how
+    much of it is sampling noise: 6 bounces from 121 is 4.96%, and the honest
+    statement is "somewhere between 2.3% and 10.4%".
+
+    Deliberately not a gate. Requiring the *upper* bound to clear the threshold
+    before resuming would read as the rigorous choice and is in fact an
+    impossible one: a paused campaign sends nothing, so its sample can only
+    shrink, and a shrinking sample widens this bound. The condition could then
+    only be met by the sending it forbids. See the resume gate in
+    ``app.maintenance``.
+    """
+    return _wilson(successes, trials, z)[1]
+
+
+def _wilson(successes: int, trials: int, z: float) -> tuple[float, float]:
     if trials <= 0:
-        return 0.0
+        return 0.0, 1.0
     proportion = successes / trials
     denominator = 1 + z * z / trials
     centre = (proportion + z * z / (2 * trials)) / denominator
     spread = (z / denominator) * sqrt(
         proportion * (1 - proportion) / trials + z * z / (4 * trials * trials)
     )
-    return max(0.0, centre - spread)
+    return max(0.0, centre - spread), min(1.0, centre + spread)
+
+
+#: What the sustained check makes of a (bounced, contacted) pair.
+#:
+#: Three answers, not two, and the third is the one that matters. Under the
+#: sample floor the guard *abstains* - it neither blocks nor approves - and
+#: collapsing that into "not blocking" is how a campaign gets released because
+#: its evidence expired rather than because its list improved. On a real
+#: corpus that is not hypothetical: a week out from a pause the window can read
+#: 7.2% on 83 people, worse than the rate that stopped it, and still not block.
+BLOCKS, CLEAR, NO_SAMPLE = "blocks", "clear", "no_sample"
+
+
+def guard_state(bounced: int, contacted: int, limits: HealthLimits | None = None) -> str:
+    """``blocks``, ``clear`` or ``no_sample`` for one sustained-window reading.
+
+    One definition, called from two places: the forecast classifies each
+    projected day with it, and the auto-resume gate asks it about right now. The
+    screen promising a date the worker will not act on is precisely what two
+    copies of this comparison would produce - the same reason ``_kind_expr``
+    lives beside ``_kind_rank``.
+    """
+    limits = limits or HealthLimits()
+    if contacted < limits.min_sends_for_sustained_check:
+        return NO_SAMPLE
+    return BLOCKS if bounced / contacted > limits.sustained_bounce_rate else CLEAR
+
+
+#: Which check stopped a campaign. Recorded in the pause payload, because the
+#: only other way to recover it later is to parse the sentence back out of prose
+#: - and something does need it later: auto-resume must never clear a pause it
+#: did not cause, and it decides from this rather than from wording.
+CHECK_FAILURES, CHECK_HOURLY, CHECK_SUSTAINED = "failures", "hourly", "sustained"
+
+
+class PauseVerdict(NamedTuple):
+    """A reason to pause and the check that produced it.
+
+    Falsy when nothing fired, so ``if should_auto_pause(...)`` still reads the
+    way it did when this returned a bare string.
+    """
+
+    reason: str = ""
+    check: str = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.reason)
 
 
 def should_auto_pause(
@@ -268,8 +338,8 @@ def should_auto_pause(
     limits: HealthLimits | None = None,
     *,
     sustained: tuple[int, int] | None = None,
-) -> str:
-    """Return a reason to pause, or ``""`` to carry on.
+) -> PauseVerdict:
+    """Return a reason to pause and which check found it, or an empty verdict.
 
     ``contacted`` is people written to, bounced ones included, and it is the same
     denominator the dashboard and the Stats screen divide by. It used to be
@@ -281,27 +351,37 @@ def should_auto_pause(
     fired, because "bounce rate 6%" means two very different things depending on
     whether it describes the last hour or the last seven days, and the person
     reading it on a phone cannot tell them apart otherwise.
+
+    ``check`` says the same thing in a form a machine can act on. The sentences
+    below are unchanged to the byte: they are stored on ``campaign.last_error``,
+    quoted in the alert and shown in the status strip, and a rewording here would
+    silently change all three.
     """
     limits = limits or HealthLimits()
     if consecutive_failures >= limits.max_consecutive_failures:
-        return f"{consecutive_failures} consecutive send failures"
+        return PauseVerdict(
+            f"{consecutive_failures} consecutive send failures", CHECK_FAILURES
+        )
 
     if contacted >= limits.min_sends_for_bounce_check:
         rate = bounced / contacted
         if rate > limits.max_bounce_rate:
-            return f"bounce rate {rate:.0%} over the last hour ({bounced}/{contacted})"
+            return PauseVerdict(
+                f"bounce rate {rate:.0%} over the last hour ({bounced}/{contacted})",
+                CHECK_HOURLY,
+            )
 
     if sustained is not None:
         weekly_bounced, weekly_contacted = sustained
-        if weekly_contacted >= limits.min_sends_for_sustained_check:
+        if guard_state(weekly_bounced, weekly_contacted, limits) == BLOCKS:
             rate = weekly_bounced / weekly_contacted
-            if rate > limits.sustained_bounce_rate:
-                return (
-                    f"bounce rate {rate:.1%} over the last 7 days "
-                    f"({weekly_bounced}/{weekly_contacted}) - above the "
-                    f"{limits.sustained_bounce_rate:.0%} the list is held to"
-                )
-    return ""
+            return PauseVerdict(
+                f"bounce rate {rate:.1%} over the last 7 days "
+                f"({weekly_bounced}/{weekly_contacted}) - above the "
+                f"{limits.sustained_bounce_rate:.0%} the list is held to",
+                CHECK_SUSTAINED,
+            )
+    return PauseVerdict()
 
 
 def bounce_warning(bounced: int, contacted: int, limits: HealthLimits | None = None) -> str:

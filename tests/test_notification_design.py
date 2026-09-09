@@ -102,6 +102,48 @@ class TestASubjectSaysSomethingTheBodyDoesNot:
         assert "5 replies" in compose.campaign_stats(OUTCOME).subject
         assert "1 active" in compose.stats_overview(CAMPAIGNS).subject
 
+    def test_an_hourly_pause_reports_the_hour(self) -> None:
+        """The gap this closes. The figures were always the sustained window, so
+        a spike on a campaign whose week is fine produced
+
+            paused — 2.0% bounce rate over 7 days
+
+        above a reason saying 25% in the last hour: accurate in every part, and
+        reassuring in the two places that are read first."""
+        spike = compose.campaign_paused(
+            **{**PAUSE,
+               "reason": "bounce rate 25% over the last hour (3/12)",
+               "check": "hourly", "hourly": (3, 12),
+               "bounced": 3, "contacted": 150},
+        )
+        assert "25.0%" in spike.subject, f"the hour is not in the subject: {spike.subject!r}"
+        assert "2.0%" not in spike.subject, "the calm number is still the headline"
+        assert "hour" in spike.subject
+        # The week is still shown, because it is what the account is judged on.
+        assert "2.0%" in spike.text and "150" in spike.text
+
+    def test_a_sustained_pause_still_reports_the_week(self) -> None:
+        weekly = compose.campaign_paused(**{**PAUSE, "check": "sustained"})
+        assert "6.3%" in weekly.subject
+        assert "7 days" in weekly.subject
+
+    def test_it_says_when_the_block_lifts(self) -> None:
+        """The first question the alert provokes, and until now it could not
+        answer it. A moment rather than a date: the window is a rolling seven
+        days, so the block lifts partway through a day."""
+        answered = compose.campaign_paused(
+            **{**PAUSE, "clears_at": "2026-09-13T09:10:30", "auto_resume": True}
+        )
+        assert "13 Sep" in answered.text
+        assert "09:10" in answered.text
+        assert "on its own" in answered.text
+
+        manual = compose.campaign_paused(
+            **{**PAUSE, "clears_at": "2026-09-13T09:10:30", "auto_resume": False}
+        )
+        assert "Campaigns screen" in manual.text
+        assert "on its own" not in manual.text
+
     def test_the_pause_subject_carries_the_rate(self) -> None:
         """The one this rule was written for. It used to arrive as the body's
         first line cut at ninety characters - "...(10/159) - above the 5" - so

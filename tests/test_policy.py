@@ -217,17 +217,17 @@ class TestWarmupCountsSendingDaysNotCalendarDays:
 
 class TestAutoPause:
     def test_pauses_after_consecutive_failures(self) -> None:
-        assert "consecutive send failures" in should_auto_pause(5, 0, 0)
+        assert "consecutive send failures" in should_auto_pause(5, 0, 0).reason
 
     def test_pauses_on_a_high_bounce_rate(self) -> None:
-        assert "bounce rate" in should_auto_pause(0, 5, 15)
+        assert "bounce rate" in should_auto_pause(0, 5, 15).reason
 
     def test_ignores_bounce_rate_on_a_tiny_sample(self) -> None:
         # One bounce out of two is 50%, but two attempts prove nothing.
-        assert should_auto_pause(0, 1, 2) == ""
+        assert not should_auto_pause(0, 1, 2)
 
     def test_healthy_run_continues(self) -> None:
-        assert should_auto_pause(1, 1, 101) == ""
+        assert not should_auto_pause(1, 1, 101)
 
     def test_limits_are_configurable(self) -> None:
         limits = HealthLimits(max_consecutive_failures=2)

@@ -117,6 +117,51 @@
         <div id="st-kinds" class="mt-3"></div>
       </div>
 
+      <!-- A pause said sending stopped and nothing said when it ends. The
+           answer is not a date: the seven-day window is a rolling timestamp, so
+           the block lifts partway through a day and can close again the same
+           morning. Hidden entirely when nothing is blocked. -->
+      <div class="panel" id="st-forecast-panel" hidden>
+        <h2>When sending can start again</h2>
+        <p class="note">The bounce guard reads the last seven days ending
+           <em>now</em>, so a pause ends at a moment rather than on a date, and
+           these numbers assume nothing more is sent — resuming changes them, and
+           in the right direction. This covers the whole account, not the
+           campaign filter above: the guard does not look at one campaign.</p>
+        <div id="st-forecast" class="mt-3"></div>
+        <details class="mt-4">
+          <summary>How this is worked out</summary>
+          <div class="note mt-3">
+            <p><strong>The window is the last seven days ending now, not seven
+               calendar days.</strong> A send made at 09:10 leaves the window at
+               09:10 seven days later, so one day's sends fall out across two
+               rows of the table and the block can lift mid-morning. Reading this
+               panel tonight and again tomorrow will give different numbers for
+               the same date, and both are right.</p>
+            <p><strong>The rate counts people, not messages.</strong> Writing to
+               one company three times is one contact, which is why these totals
+               are smaller than “sent” above. The guard divides the same way, so
+               the number here is the number that stops a campaign.</p>
+            <p><strong>Under 100 contacted the guard abstains.</strong> A row can
+               stop blocking because the evidence expired rather than because the
+               list improved — a week after a pause the window can read
+               <em>worse</em> than the rate that caused it and still not block.
+               Those rows say “not enough evidence” and are never coloured as
+               good news.</p>
+            <p><strong>The range is shown, but the decision uses the rate.</strong>
+               “Plausibly” is the 95% interval for that sample — 6 bounces in 121
+               people is 4.96%, and the honest statement is 2.3% to 10.4%.
+               Requiring the <em>top</em> of that range to clear the line would
+               sound stricter and is in fact impossible: a paused campaign sends
+               nothing, so its sample only shrinks, and a smaller sample widens
+               the range. The condition could only ever be met by the sending it
+               forbids. So the same rule that stopped the campaign is the rule
+               that releases it, the uncertainty is printed rather than hidden,
+               and a resume is attempted at most once a day.</p>
+          </div>
+        </details>
+      </div>
+
       <div class="panel">
         <h2>Deliverability</h2>
         <p class="note">The number that pauses every campaign, before it fires. Until

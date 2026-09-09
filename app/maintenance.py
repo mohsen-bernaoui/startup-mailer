@@ -27,6 +27,7 @@ from app.db.engine import session_scope
 from app.db.models import Campaign, CampaignState, Event
 from app.db.repositories import (
     MAX_NOTIFY_ATTEMPTS,
+    bounce_forecast,
     campaign_outcome,
     record_event,
     send_stats,
@@ -320,6 +321,8 @@ class Maintenance:
             campaign = session.get(Campaign, campaign_id)
             if campaign is None:
                 return None
+            hourly = payload.get("hourly_contacted")
+            forecast = bounce_forecast(session)
             return compose.campaign_paused(
                 campaign_id=campaign.id,
                 name=campaign.name,
@@ -327,6 +330,17 @@ class Maintenance:
                 bounced=int(payload.get("bounced", 0)),
                 contacted=int(contacted),
                 window_days=int(payload.get("window_days", 7)),
+                check=str(payload.get("check", "")),
+                hourly=(
+                    (int(payload.get("hourly_bounced", 0)), int(hourly))
+                    if hourly
+                    else None
+                ),
+                # Answered from the forecast rather than left hanging: "when does
+                # this end" is the first thing the alert makes you ask, and until
+                # now the message could not say.
+                clears_at=forecast["clears_at"] or "",
+                auto_resume=self.settings.auto_resume_enabled,
             )
 
     def _pending_event_alerts(self) -> list[tuple[int, str, str, str]]:

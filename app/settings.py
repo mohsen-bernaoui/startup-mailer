@@ -157,6 +157,18 @@ class Settings(BaseSettings):
     include_suspect_by_default: bool = False
     confirm_threshold: int = Field(default=100, ge=1)
 
+    #: Let a campaign the bounce guard stopped start itself again, once the rate
+    #: it was stopped for has come back under the line.
+    #:
+    #: On by default, because a pause that only a person can lift means a bad
+    #: week costs however long it takes you to notice it ended. Off is the switch
+    #: for turning autonomous sending back off without a deploy - and it is worth
+    #: having, because this is the one thing here that puts mail on the wire with
+    #: nobody watching. What it will and will not clear is in
+    #: ``maintenance.run_auto_resume``; it never touches a pause you made, or one
+    #: caused by anything other than the bounce rate.
+    auto_resume_enabled: bool = True
+
     # --- follow-ups --------------------------------------------------------
     followup_enabled: bool = True
     followup_days: str = "7,21"

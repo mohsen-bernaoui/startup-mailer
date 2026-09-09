@@ -792,7 +792,10 @@ def pause(
         "campaign.paused",
         f"Campaign #{campaign.id} paused" + (f": {reason}" if reason else ""),
         level="high" if reason else "info",
-        payload={"campaign_id": campaign.id, **(facts or {})},
+        # `reason` is in the payload as well as in the message and on
+        # `campaign.last_error`, so a later reader can compare the pause it found
+        # against the one still in force without slicing prose out of a sentence.
+        payload={"campaign_id": campaign.id, "reason": reason, **(facts or {})},
     )
     session.flush()
 

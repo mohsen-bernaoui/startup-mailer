@@ -225,6 +225,10 @@ def campaign_paused(
     bounced: int,
     contacted: int,
     window_days: int,
+    check: str = "",
+    hourly: tuple[int, int] | None = None,
+    clears_at: str = "",
+    auto_resume: bool = False,
 ) -> Message:
     """A campaign that stopped itself.
 
@@ -240,31 +244,64 @@ def campaign_paused(
     checks fired, and rewriting it here would be a second account of the same
     decision.
 
-    The figures are the sustained window whichever check paused the campaign. It
-    is the rate the account is judged on either way, and it is labelled with its
-    own window so it cannot be read as something narrower.
+    ``check`` decides which figures are shown. Always reporting the week read
+    calm at exactly the wrong moment: an hourly spike on a campaign whose weekly
+    rate is fine produced *"paused - 2.0% bounce over 7 days"* above a reason
+    saying 25% in the last hour - accurate in every part, and reassuring in the
+    two places that are read first.
+
+    ``clears_at`` answers the question the alert provokes and could not
+    previously answer. It is a moment rather than a date because the window is a
+    rolling seven days: the block lifts partway through a day, and can close
+    again the same morning as clean sends age out.
     """
-    rate = _pct(bounced, contacted)
-    window = f"{window_days} days" if window_days != 1 else "day"
+    spike = check == "hourly" and hourly is not None
+    window = "the last hour" if spike else (
+        f"{window_days} days" if window_days != 1 else "day"
+    )
+    shown_bounced, shown_contacted = (
+        hourly if (spike and hourly is not None) else (bounced, contacted)
+    )
+    rate = _pct(shown_bounced, shown_contacted)
+
+    blocks: list[Any] = [
+        Lead(
+            f"Campaign #{campaign_id} paused itself. Nothing more will be sent "
+            "from it until it starts again."
+        ),
+        Figures([
+            (rate, f"bounced, {window}" if spike else f"bounced, last {window}", "bad"),
+            (str(shown_bounced), "bounced", "bad"),
+            (f"{shown_contacted:,}", "contacted", "plain"),
+        ]),
+        Status("bad", reason),
+    ]
+    # The week beside the hour, when the hour is what fired. One says what just
+    # happened, the other says what the account is judged on, and a spike alert
+    # that hides a healthy week reads far worse than it is.
+    if spike and contacted:
+        blocks.append(Note(
+            f"Over the last {window_days} days it is {_pct(bounced, contacted)} "
+            f"({bounced}/{contacted}), which is the rate the account is judged on."
+        ))
+
+    if clears_at:
+        when = _short(clears_at)
+        blocks.append(Status(
+            "warn",
+            f"On current numbers the bounce rate comes back under the line at {when}"
+            + (", and it will start again on its own." if auto_resume
+               else ". Resume it from the Campaigns screen from then."),
+        ))
+
     return Message(
-        subject=f"{name} paused — {rate} bounce rate over {window}",
+        subject=f"{name} paused — {rate} bounce rate over {window.replace('the ', '')}",
         title=f"{name} stopped itself",
-        blocks=[
-            Lead(
-                f"Campaign #{campaign_id} paused itself. Nothing more will be sent "
-                "from it until you start it again."
-            ),
-            Figures([
-                (rate, f"bounced, last {window}", "bad"),
-                (str(bounced), "bounced", "bad"),
-                (f"{contacted:,}", "contacted", "plain"),
-            ]),
-            Status("bad", reason),
-        ],
+        blocks=blocks,
         footer=[Note(
-            "Resume from the Campaigns screen when the list is better. While the "
-            "rate is still above the line it will pause again after one message, "
-            "so resuming early costs a send and changes nothing."
+            "Resuming before then costs a delivery attempt and changes nothing: "
+            "the guard is re-checked after every one, so it stops again "
+            "immediately while the rate is still above the line."
         )],
     )
 

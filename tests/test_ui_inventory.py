@@ -925,6 +925,59 @@ class TestTheBounceChartsExist:
     def test_the_per_file_table_reports_bounces(self) -> None:
         assert "row.bounce_rate" in JS and "row.bounced" in JS
 
+
+class TestTheForecastPanelExplainsItself:
+    """A pause said sending stopped, and nothing said when it ends.
+
+    These are projected numbers that decide whether sending restarts by itself,
+    so a date with no working shown is something you either take on faith or
+    ignore. The panel prints the fraction it divided, the plausible range for
+    that sample, and what left the window since the row above.
+    """
+
+    def test_it_has_somewhere_to_render(self) -> None:
+        assert 'id="st-forecast"' in HTML
+        assert 'id="st-forecast-panel"' in HTML
+        assert "$('st-forecast')" in JS
+
+    def test_it_hides_when_nothing_is_blocked(self) -> None:
+        """A panel explaining when a block lifts, on a screen where nothing is
+        blocked, is a worry the product invented for itself."""
+        assert "hidden = !forecast?.blocking_now" in JS
+
+    def test_it_shows_the_sum_not_only_the_percentage(self) -> None:
+        """A percentage alone is a number to believe; the fraction beside it is
+        one to check."""
+        assert "bounced ÷" in JS
+        assert "forecast.contacted" in JS and "forecast.bounced" in JS
+
+    def test_it_distinguishes_abstaining_from_clearing(self) -> None:
+        """Three states, not two. A row that stops blocking because the sample
+        fell under the floor has not improved - the guard gave up on it, and
+        colouring that like good news would say the opposite of what happened."""
+        assert "no_sample" in JS
+        assert "not enough evidence" in JS
+
+    def test_it_shows_the_range_beside_the_rate(self) -> None:
+        assert "row.low" in JS and "row.high" in JS
+
+    def test_the_explanation_covers_what_is_counter_intuitive(self) -> None:
+        """Four rules that are all easy to get backwards, and all load-bearing
+        for reading the table at all."""
+        panel = HTML.split('id="st-forecast-panel"', 1)[1].split("</div>\n\n", 1)[0]
+        assert "people, not messages" in panel
+        assert "abstains" in panel
+        assert "rolling" in panel or "ending now" in panel
+        assert "impossible" in panel, "the range is shown but does not decide - say why"
+
+    def test_the_resume_hint_is_not_static(self) -> None:
+        """The note beside the Resume button is where the decision is actually
+        made. While the guard blocks, resuming costs a delivery attempt and stops
+        again immediately - and the old text said only that resume re-checks the
+        message, which is true and not the thing that decides it."""
+        assert "function lifecycleHint" in JS
+        assert "delivery attempt" in JS
+
     def test_the_daily_panel_shows_numbers_not_blocks(self) -> None:
         """It was a row of block characters scaled to the busiest day, directly
         under a real chart of the same series - so the one thing it could add,
