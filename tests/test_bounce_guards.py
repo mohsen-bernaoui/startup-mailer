@@ -603,8 +603,9 @@ class TestWhenTheBlockLifts:
         """The finding that set the resume job's interval. Aging out drops clean
         sends as readily as bounces, so once a quiet day leaves, the denominator
         shrinks faster than the numerator and the rate climbs back over the line.
-        On the live corpus the first opening lasts thirty-nine minutes, which an
-        hourly poll would miss about half the time."""
+        The opening is therefore bounded, and how long it lasts depends entirely
+        on how the sends are spread - which is why the job polls in minutes and
+        why the forecast reports both ends rather than only the start."""
         from app.db.repositories import bounce_forecast
 
         with app_db.session_scope() as session:

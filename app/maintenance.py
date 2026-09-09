@@ -20,8 +20,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from app.campaigns import summary
+from app.campaigns import service, summary
 from app.campaigns.summary import RESULTS_AFTER_DAYS
 from app.db.engine import session_scope
 from app.db.models import Campaign, CampaignState, Event
@@ -29,6 +30,8 @@ from app.db.repositories import (
     MAX_NOTIFY_ATTEMPTS,
     bounce_forecast,
     campaign_outcome,
+    last_event,
+    recent_bounce_rate,
     record_event,
     send_stats,
 )
@@ -129,6 +132,30 @@ class Maintenance:
                 timedelta(hours=1),
                 self.send_campaign_results,
                 now + timedelta(minutes=3),
+            ),
+            # Here rather than in the worker, which never sees a paused campaign:
+            # `_current_campaign` returns running-or-queued only, so nothing in
+            # the send loop would ever look at one again.
+            #
+            # Every ten minutes, not hourly, and the interval is load-bearing.
+            #
+            # The block lifts at a moment rather than on a date, and it is a
+            # *window* rather than a state: aging out drops clean sends as
+            # readily as bounces, so once a quiet day leaves, the denominator can
+            # shrink faster than the numerator and the rate climbs back over.
+            # `bounce_forecast` reports both ends for that reason. How long the
+            # opening lasts depends entirely on how the sends are spread - on the
+            # corpus this was written against it is about a day, but a batch of
+            # bounces followed closely by clean sends closes it in minutes.
+            #
+            # Missing it means waiting for the next one, which can be days. Ten
+            # minutes is cheap insurance: one query for paused campaigns, and an
+            # immediate return when there are none.
+            Job(
+                "auto-resume",
+                timedelta(minutes=10),
+                self.run_auto_resume,
+                now + timedelta(minutes=5),
             ),
         ]
 
@@ -399,6 +426,190 @@ class Maintenance:
                 log.warning(
                     "notify.undelivered", event_id=event.id, kind=event.kind
                 )
+
+    async def run_auto_resume(self) -> None:
+        """Start a campaign the bounce guard stopped, once the rate has come back.
+
+        The pause is the point of the guard and this must not weaken it, so the
+        gate is a **positive list**: it resumes a campaign only when it can say
+        affirmatively that this pause was a bounce pause and that the bounce rate
+        is now good on real evidence. Anything it cannot classify - including
+        every pause recorded before the payload carried ``check`` - stays paused,
+        which is the safe direction for a rule about sending mail unattended.
+
+        What it will never clear, and why:
+
+        * **A pause you made.** It has no reason and no ``check``; you stopped it
+          and only you know when that ends.
+        * **A failure pause.** Five consecutive send failures means the
+          *infrastructure* is broken, not the list. Resuming into a refused SMTP
+          connection spends an attempt and pauses again.
+        * **A template that will not render, or a rejected app password.**
+          Neither is something time repairs.
+
+        Announced at ``high`` like the pause was. Sending restarting on its own
+        is at least as worth knowing as sending stopping.
+        """
+        if not self.settings.auto_resume_enabled:
+            return
+        await asyncio.to_thread(self._try_auto_resume)
+
+    def _try_auto_resume(self) -> list[int]:
+        """Resume what qualifies, and return which campaigns were started.
+
+        The announcement is a ``high`` event rather than a call to the
+        dispatcher, so ``drain_event_alerts`` carries it exactly as it carries
+        the pause. Doing both would send it twice, which is the note
+        ``service.pause`` already leaves on the same decision.
+        """
+        from app.sending import policy
+        from app.sending.scheduler import SUSTAINED_WINDOW_DAYS
+
+        limits = policy.HealthLimits()
+        resumed: list[int] = []
+
+        with session_scope() as session:
+            paused = list(
+                session.execute(
+                    select(Campaign).where(Campaign.state == CampaignState.PAUSED.value)
+                ).scalars()
+            )
+            if not paused:
+                return []
+
+            # Read once for all of them: the guard is a property of the account,
+            # not of any one campaign.
+            hourly = recent_bounce_rate(session)
+            sustained = recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS)
+
+            for campaign in paused:
+                why = self._auto_resume_refusal(session, campaign, limits, hourly, sustained)
+                if why:
+                    log.debug("auto_resume.refused", campaign_id=campaign.id, reason=why)
+                    continue
+                try:
+                    service.resume(session, campaign, self.settings)
+                except Exception as exc:
+                    # `resume` re-runs the whole approval check and raises when
+                    # the message, preview or selection no longer pass. That is a
+                    # refusal, not a fault: it is the same gate that would stop
+                    # you resuming by hand.
+                    log.info(
+                        "auto_resume.refused",
+                        campaign_id=campaign.id,
+                        reason=f"approval: {exc}",
+                    )
+                    continue
+
+                record_event(
+                    session,
+                    "campaign.auto_resumed",
+                    self._auto_resume_message(campaign, limits, sustained),
+                    level="high",
+                    payload={
+                        "campaign_id": campaign.id,
+                        "bounced": sustained[0],
+                        "contacted": sustained[1],
+                    },
+                )
+                session.flush()
+                log.info("campaign.auto_resumed", campaign_id=campaign.id)
+                resumed.append(campaign.id)
+
+        return resumed
+
+    def _auto_resume_refusal(
+        self,
+        session: Session,
+        campaign: Campaign,
+        limits: Any,
+        hourly: tuple[int, int],
+        sustained: tuple[int, int],
+    ) -> str:
+        """Why this campaign is not being resumed, or ``""`` to go ahead."""
+        from app.sending import policy
+
+        pause = self._last_pause(session, campaign.id)
+        if pause is None:
+            return "no recorded pause"
+        payload = pause.payload or {}
+
+        check = payload.get("check")
+        if check not in (policy.CHECK_HOURLY, policy.CHECK_SUSTAINED):
+            return f"pause was {check or 'unclassified'}, not a bounce guard"
+
+        # The pause we are clearing has to be the one still in force. A hand
+        # pause after an automatic one leaves the campaign paused for a reason
+        # this job knows nothing about.
+        if (campaign.last_error or "") != (payload.get("reason") or ""):
+            return "the pause reason changed since"
+
+        # Stricter than asking `should_auto_pause`, deliberately. That returns
+        # nothing both when the rate is good and when the sample is too thin to
+        # judge, and the second is not permission: a week after a pause the
+        # window can read worse than the rate that caused it and still abstain,
+        # because the sends that proved it have aged out. Releasing a campaign
+        # because its evidence expired is the false positive this guard exists
+        # to avoid.
+        state = policy.guard_state(*sustained, limits)
+        if state != policy.CLEAR:
+            return f"sustained window is {state} ({sustained[0]}/{sustained[1]})"
+
+        # And the other two checks, from the same function the worker uses, so a
+        # resume cannot disagree with the thing that would re-pause it a minute
+        # later.
+        verdict = policy.should_auto_pause(0, *hourly, limits, sustained=sustained)
+        if verdict:
+            return f"would pause again: {verdict.reason}"
+
+        # A rolling 24 hours, not a calendar date. "Once a day" read as a date
+        # allows 23:30 and 00:30 - an hour apart, and exactly the oscillation
+        # this bound exists to prevent.
+        last = last_event(session, "campaign.auto_resumed")
+        if last is not None and datetime.now() - last < timedelta(days=1):
+            return f"resumed already at {last:%Y-%m-%d %H:%M}"
+
+        return ""
+
+    def _last_pause(self, session: Session, campaign_id: int) -> Event | None:
+        """The most recent pause recorded for this campaign.
+
+        Matched on the payload rather than a foreign key because that is where
+        `service.pause` writes it, and there are a handful of these events.
+        """
+        for event in session.execute(
+            select(Event).where(Event.kind == "campaign.paused").order_by(Event.id.desc())
+        ).scalars():
+            if (event.payload or {}).get("campaign_id") == campaign_id:
+                return event
+        return None
+
+    def _auto_resume_message(
+        self, campaign: Campaign, limits: Any, sustained: tuple[int, int]
+    ) -> str:
+        """What the alert says, including how little room there is.
+
+        The margin is in here because on the day this first fires there will be
+        almost none: the rate crosses back under the line by a hundredth of a
+        point, and one more bounce puts it straight back over. Saying so turns a
+        second pause an hour later into the design working rather than the
+        automation thrashing.
+        """
+        bounced, contacted = sustained
+        rate = bounced / contacted if contacted else 0.0
+        after = (bounced + 1) / (contacted + 1) if contacted else 0.0
+        lines = [
+            f"Campaign #{campaign.id} '{campaign.name}' started again on its own.",
+            f"Bounce rate is {rate:.2%} over the last 7 days ({bounced}/{contacted}), "
+            f"back under the {limits.sustained_bounce_rate:.0%} it was stopped at.",
+        ]
+        if after > limits.sustained_bounce_rate:
+            lines.append(
+                f"There is very little room: one more bounce takes it to {after:.2%} "
+                "and it will stop again. That is expected, not a fault."
+            )
+        lines.append("Reply 'pause' or 'stop' to this message to control it.")
+        return "\n\n".join(lines)
 
     async def send_campaign_results(self) -> None:
         """The reply rate, once it means something.

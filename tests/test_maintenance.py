@@ -17,10 +17,11 @@ import os
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
-from app.db.models import Event
+from app.db.models import Event, RecipientStatus, SelectionMode
 from app.db.repositories import MAX_NOTIFY_ATTEMPTS
 from app.maintenance import Maintenance
 from app.notify import NotificationDispatcher
@@ -345,6 +346,251 @@ class TestAPauseReachesYou:
         assert len(first) == 1
         maintenance._settle_event_alerts([p[0] for p in first], "sent")
         assert self._paused(maintenance) == []
+
+
+class TestAutoResume:
+    """Sending starting again with nobody watching, so the gate is a positive
+    list: it acts only when it can say affirmatively that this pause was a bounce
+    pause and that the rate is now good on real evidence. Everything it cannot
+    classify stays paused, which is the safe direction.
+
+    Each refusal has its own test. A gate that is never asserted is a gate that
+    quietly stops holding, and the cost of this one failing open is mail.
+    """
+
+    def _paused(self, app_db, reason: str, facts=None, sends=(200, 4)) -> int:  # type: ignore[no-untyped-def]
+        """A genuinely approvable campaign, paused for ``reason``, over a corpus
+        that is currently healthy.
+
+        Approved for real rather than forced into ``running``, because
+        ``service.resume`` re-runs the whole approval check and this job leans on
+        that as one of its gates - a campaign that could never be resumed by hand
+        would make every test here pass for the wrong reason.
+
+        Default 4 bounces in 200 people: 2%, comfortably clear and well past the
+        sample floor, so any refusal below is the gate rather than the numbers.
+        """
+        from app.campaigns import service
+        from app.campaigns.schedule import ScheduleRequest
+        from app.db.models import (
+            Recipient,
+            RecipientSource,
+            Send,
+            SendStatus,
+            Source,
+            Template,
+        )
+        from app.settings import get_settings
+
+        count, bounced = sends
+        settings = get_settings()
+        with app_db.session_scope() as session:
+            template = session.query(Template).filter(Template.name == "en_initial").one()
+
+            # The bounce history the guard reads. Deliberately a different kind
+            # of address from the fresh ones below: `build_queue` also applies
+            # the per-kind gate, so a history bad enough to pause the campaign
+            # would otherwise stop the very addresses it needs to queue, and
+            # every test here would fail on an empty queue rather than on the
+            # thing it is asserting.
+            for index in range(count):
+                is_bounce = index < bounced
+                recipient = Recipient(
+                    email=f"contact{index}@auto{index}.tn", domain=f"auto{index}.tn",
+                    local_part="contact", quality="clean",
+                    status="bounced" if is_bounce else "sent",
+                )
+                session.add(recipient)
+                session.flush()
+                session.add(Send(
+                    recipient_id=recipient.id, template_id=template.id, step=0,
+                    status=SendStatus.BOUNCED.value if is_bounce else SendStatus.SENT.value,
+                ))
+
+            # Fresh addresses for the campaign to have something queued.
+            source = Source(filename="auto.pdf", sha256="auto", kind="pdf")
+            session.add(source)
+            session.flush()
+            for index in range(5):
+                recipient = Recipient(
+                    email=f"rh@fresh{index}.tn", source_id=source.id,
+                    domain=f"fresh{index}.tn", local_part="rh", quality="clean",
+                    status=RecipientStatus.NEW.value,
+                )
+                session.add(recipient)
+                session.flush()
+                session.add(RecipientSource(recipient_id=recipient.id, source_id=source.id))
+            session.flush()
+
+            campaign = service.create_campaign(session, "autoresume", template.id)
+            campaign.dry_run = True
+            service.add_selection(
+                session, campaign, SelectionMode.INCLUDE_SOURCE, {"source": "auto.pdf"}
+            )
+            service.set_schedule(
+                session, campaign, ScheduleRequest(daily_quota=10), settings, 5
+            )
+            service.build_queue(session, campaign, settings)
+            campaign.previewed_at = datetime.now()
+            session.flush()
+            service.approve(session, campaign, settings)
+            service.pause(session, campaign, reason, facts)
+            return campaign.id
+
+    def _state(self, app_db, campaign_id: int) -> str:  # type: ignore[no-untyped-def]
+        from app.db.models import Campaign
+
+        with app_db.session_scope() as session:
+            return session.get(Campaign, campaign_id).state
+
+    def _run(self, maintenance) -> None:  # type: ignore[no-untyped-def]
+        asyncio.run(maintenance.run_auto_resume())
+
+    #: A pause the guard made, with everything the gate needs to recognise it.
+    BOUNCE_PAUSE: ClassVar[dict[str, object]] = {
+        "check": "sustained", "bounced": 10, "contacted": 159, "window_days": 7,
+    }
+    REASON = "bounce rate 6.3% over the last 7 days (10/159) - above the 5% the list is held to"
+
+    def test_it_resumes_a_bounce_pause_once_the_rate_is_back(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE)
+        self._run(maintenance)
+        # `queued`, not `running`: resume puts a campaign back in the queue and
+        # the worker promotes it on the next tick, exactly as a hand resume does.
+        assert self._state(app_db, campaign) == "queued"
+
+    def test_it_says_so_at_high_so_the_alert_reaches_you(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Sending restarting on its own is at least as worth knowing as sending
+        stopping. Recorded rather than dispatched, so `drain_event_alerts`
+        carries it exactly as it carries the pause - both would send it twice."""
+        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE)
+        self._run(maintenance)
+
+        with app_db.session_scope() as session:
+            events = session.query(Event).filter(Event.kind == "campaign.auto_resumed").all()
+        assert len(events) == 1
+        assert events[0].level == "high"
+
+    def test_the_alert_says_how_little_room_there_is(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """On the day this first fires the rate crosses back under the line by a
+        hundredth of a point and one more bounce puts it over again. Saying so
+        turns a second pause an hour later into the design working rather than
+        the automation thrashing."""
+        # 5 of 100 is exactly 5%, so it clears - and a sixth bounce takes it to
+        # 5.94%, straight back over. That is the shape of the real first resume.
+        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(100, 5))
+        self._run(maintenance)
+
+        with app_db.session_scope() as session:
+            event = session.query(Event).filter(Event.kind == "campaign.auto_resumed").one()
+        assert "little room" in event.message
+        assert "expected, not a fault" in event.message
+
+    # --- everything it refuses ---------------------------------------------
+
+    def test_it_never_resumes_a_pause_you_made(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """No reason and no check: you stopped it, and only you know when that
+        ends."""
+        campaign = self._paused(app_db, "", None)
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_never_resumes_a_failure_pause(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Consecutive send failures mean the infrastructure is broken, not the
+        list. Resuming into a refused SMTP connection spends an attempt and
+        pauses again."""
+        campaign = self._paused(
+            app_db, "5 consecutive send failures", {"check": "failures"}
+        )
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_never_resumes_a_template_error(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        campaign = self._paused(app_db, "template en_initial failed to render: x", {})
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_never_resumes_an_auth_failure(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        campaign = self._paused(app_db, "Gmail rejected the credentials (535)", {})
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_a_pause_from_before_check_existed_stays_paused(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The positive list doing its job. Every pause recorded before the
+        payload carried `check` is unclassifiable, and unclassifiable means
+        leave it alone."""
+        campaign = self._paused(
+            app_db, self.REASON, {"bounced": 10, "contacted": 159, "window_days": 7}
+        )
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_refuses_while_the_rate_is_still_over_the_line(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(200, 20))
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_refuses_when_the_evidence_merely_expired(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The false positive this gate exists to avoid, and the reason it does
+        not simply ask `should_auto_pause` - that returns nothing both when the
+        rate is good and when the sample is too thin to judge.
+
+        6 bounces in 83 people is 7.2%: *worse* than the rate that stopped the
+        campaign, and not blocking, because the sends that proved it aged out.
+        Releasing a campaign because its proof expired is not the same as
+        releasing one whose list improved."""
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(83, 6))
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_it_refuses_when_the_pause_reason_changed_since(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A hand pause laid over an automatic one leaves the campaign stopped
+        for a reason this job knows nothing about."""
+        from app.db.models import Campaign
+
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE)
+        with app_db.session_scope() as session:
+            session.get(Campaign, campaign).last_error = "leave this alone"
+
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_the_setting_turns_it_off(self, maintenance, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The switch that stops autonomous sending without a deploy."""
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE)
+        monkeypatch.setattr(maintenance.settings, "auto_resume_enabled", False)
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_the_cap_is_a_rolling_day_not_a_calendar_one(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """"Once a day" read as a date allows 23:30 and 00:30 - an hour apart,
+        and exactly the oscillation this bound exists to prevent. Asserted
+        directly, because a calendar reading passes every test that does not
+        cross midnight."""
+        from app.campaigns import service
+        from app.db.models import Campaign, CampaignState
+
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE)
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "queued"
+
+        # Same campaign stopped again, and the earlier resume back-dated to
+        # 23:30 "yesterday" - a different calendar date, twenty minutes ago.
+        with app_db.session_scope() as session:
+            row = session.get(Campaign, campaign)
+            row.state = CampaignState.RUNNING.value
+            service.pause(session, row, self.REASON, self.BOUNCE_PAUSE)
+            event = (
+                session.query(Event)
+                .filter(Event.kind == "campaign.auto_resumed")
+                .one()
+            )
+            event.ts = datetime.now() - timedelta(minutes=20)
+
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused", (
+            "it resumed twenty minutes after the last one, on a calendar-day reading"
+        )
 
 
 class TestThePauseAlertIsWorthReading:

@@ -1074,11 +1074,11 @@ def bounce_forecast(
     #
     # And it is a *window*, not a state it settles into. Aging out removes clean
     # sends as readily as bounces, so once a quiet day leaves the denominator can
-    # shrink faster than the numerator and the rate climbs back: on the corpus
-    # this was written against, the block lifts at 09:10 and returns at 09:49,
-    # thirty-nine minutes later. Reporting only the opening would have promised a
-    # clearance that had closed before anything looked at it - and it is why the
-    # resume job polls in minutes rather than hours.
+    # shrink faster than the numerator and the rate climbs back over the line.
+    # How long the opening lasts depends on how the sends are spread, and it can
+    # be short. Reporting only its start would promise a clearance that may have
+    # closed before anything looked at it - which is also why the resume job
+    # polls in minutes rather than hours.
     #
     # All of it is conditional on nothing being sent. Resuming is what refills
     # the window and keeps it open; that is the point of knowing when to resume.
