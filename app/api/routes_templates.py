@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import SessionDep, SettingsDep
 from app.db.models import Campaign, CampaignState, QueueEntry, Send, Template
 from app.db.repositories import record_event
-from app.sending import selftest
+from app.sending import linter, selftest
 from app.sending.templates import (
     MOCK_EMAIL,
     approval_state,
@@ -317,4 +317,16 @@ def render_preview(
         "company": company_from_domain(email.split("@")[-1]),
         "subject": rendered.subject,
         "body": rendered.body,
+        # Scored here, on the rendered text, because that is the only place the
+        # real message exists: `{% if company %}` is not four words, and a count
+        # taken off the template source reads both branches of every conditional.
+        #
+        # This product measures the sending exhaustively and measured nothing
+        # about the messages, which is the one input fully under your control.
+        "score": linter.score(
+            rendered.subject,
+            rendered.body,
+            sender_name=settings.sender_name,
+            step=template.step,
+        ),
     }

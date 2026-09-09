@@ -245,7 +245,32 @@ onClick('t-render', async () => {
     el('p', { className: 'note mono' }, `Subject: ${result.subject}`),
     el('pre', {}, result.body),
   );
+  $('t-score').replaceChildren(scoreCard(result.score));
 }, { busy: 'Rendering…' });
+
+/* How this message reads, against what gets cold outreach answered.
+ *
+ * Everything else on this screen measures the sending. This is the only thing
+ * that measures the message, which is the one input entirely under your control
+ * - and the findings are consistently counter-intuitive, so each one carries the
+ * figure it comes from rather than asserting a rule.
+ *
+ * It scores and does not rewrite, and nothing acts on the result. A low score
+ * has never stopped a send. */
+function scoreCard(score) {
+  if (!score) return el('p', { className: 'note' }, 'Press Preview to score this message.');
+  const tone = score.score >= 0.8 ? 'ok' : score.score >= 0.5 ? 'warn' : 'bad';
+  return el('div', {},
+    el('div', { className: 'kv' },
+      el('span', {}, el('strong', { className: tone }, `${score.passed} of ${score.total}`)),
+      el('span', { className: 'note' },
+        `${score.words} words · subject ${score.subject_words} · `
+        + `grade ${score.grade || '—'} · ${score.you} you / ${score.me} I`)),
+    el('div', { className: 'mini mt-2' },
+      ...score.notes.map((note) => el('div', { className: note.ok ? 'note' : 'warn' },
+        el('strong', {}, note.ok ? '✓ ' : '! '),
+        el('span', {}, `${note.check} — ${note.detail}`)))));
+}
 
 /* The whole editor is one form, so Enter in any field saves and the browser's
    own required-field handling is available. `novalidate` keeps the native

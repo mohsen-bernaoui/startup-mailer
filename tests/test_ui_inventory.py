@@ -68,6 +68,9 @@ CONTROLS = {
         # Writing your own message, rather than only rewording the four bundled
         # ones. POST /templates existed and nothing in the browser called it.
         "t-new", "t-duplicate", "t-delete", "t-name", "t-step", "t-variant", "t-active",
+        # How the message itself reads. Everything else here measures the
+        # sending; this is the one panel that measures what is being sent.
+        "t-score",
     ],
     "suspects": ["sus-reason", "sus-prev", "sus-next"],
     "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
@@ -1060,3 +1063,45 @@ class TestTheStatsControlsExplainThemselves:
         block = JS.split("async function showStatsCampaign(", 1)[1].split("\n}", 1)[0]
         assert "setGate(" in block
         assert ".disabled = " not in block and ".title = " not in block
+
+
+class TestTheMessageIsScoredToo:
+    """Every other panel in this product measures the sending. This one measures
+    the message, which is the single input entirely under the owner's control and
+    the only one nothing could previously say anything about."""
+
+    def test_it_has_somewhere_to_render(self) -> None:
+        assert 'id="t-score"' in HTML
+        assert "$('t-score')" in JS
+
+    def test_it_scores_the_rendered_message(self) -> None:
+        """`{% if company %}` is not four words. A count taken off the template
+        source reads both branches of every conditional and counts Jinja as
+        prose, so the score comes back with the render."""
+        assert "result.score" in JS
+
+    def test_every_check_shows_the_figure_behind_it(self) -> None:
+        """The findings here are counter-intuitive - shorter wins, boring
+        subjects win - so a bare pass/fail would read as opinion. The panel
+        renders each note's detail, which is where the number lives."""
+        assert "note.detail" in JS
+
+    def test_it_never_blocks_a_send(self) -> None:
+        """A second opinion, not a gate. A message that scores badly and that you
+        have read and approved is still yours to send, so nothing that decides
+        whether a campaign may run is allowed to consult it.
+
+        Asserted against the source rather than the browser, because that is
+        where a gate would actually be added."""
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent / "app"
+        gatekeepers = [
+            root / "campaigns" / "service.py",     # check_approval, approve, resume
+            root / "sending" / "scheduler.py",     # the send loop
+            root / "campaigns" / "selection.py",   # who gets written to
+        ]
+        for path in gatekeepers:
+            assert "linter" not in path.read_text(encoding="utf-8"), (
+                f"{path.name} consults the message score - it is advice, not a gate"
+            )
