@@ -51,12 +51,23 @@ def build_message(
     settings: Settings,
     attachment: Path | None = None,
     message_id: str | None = None,
+    in_reply_to: str = "",
+    references: str = "",
 ) -> EmailMessage:
     """Assemble a plain-text message with the CV attached.
 
     Deliberately plain text with no HTML part, no tracking pixel and no shortened
     links: for a personal application from a personal Gmail, those are what push
-    a message into spam, and they buy nothing here.
+    a message into spam, and they buy nothing here. **That is still true.** The
+    threading headers below are addressing, not content - they add nothing to
+    render and nothing to track, and this function must never learn HTML.
+
+    ``in_reply_to`` and ``references`` put a follow-up in the thread it
+    continues. Without them the follow-up subjects - which begin ``Re:`` - were
+    starting a new conversation while claiming to answer one, and the recipient
+    saw two unrelated messages instead of a thread. A ``Re:`` that is not a reply
+    is a small dishonesty, and mail clients and spam filters both read these
+    headers to decide what a message is.
     """
     message = EmailMessage()
     message["From"] = formataddr((settings.sender_name, settings.gmail_user))
@@ -68,6 +79,12 @@ def build_message(
     message["Message-ID"] = message_id or make_msgid(
         domain=settings.gmail_user.split("@")[-1] or "localhost"
     )
+    if in_reply_to:
+        message["In-Reply-To"] = in_reply_to
+        # The whole chain, not only the parent: a client that reads only
+        # In-Reply-To threads correctly, one that reads References threads
+        # reliably. Same reasoning as `build_notification`.
+        message["References"] = references or in_reply_to
     if settings.reply_to:
         message["Reply-To"] = settings.reply_to
     message.set_content(body)

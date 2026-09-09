@@ -458,6 +458,20 @@ class Send(Base):
     status: Mapped[str] = mapped_column(String(16), index=True)
     smtp_response: Mapped[str] = mapped_column(Text, default="")
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
+    #: The ``Message-ID`` this message went out with.
+    #:
+    #: Kept so a reply can name the message it answers. ``Reply.in_reply_to`` was
+    #: recorded from the first day the replies table existed and matched against
+    #: nothing, because the id we sent was generated inside ``build_message`` and
+    #: discarded - so a reply was attributed to the recipient's most recent send,
+    #: which credits the follow-up for an answer to the initial message.
+    #:
+    #: It also makes threading possible: a follow-up that carries this in
+    #: ``In-Reply-To`` groups with the message it follows, which is what the
+    #: ``Re:`` in those subjects has been claiming all along.
+    #:
+    #: Empty on a row that never reached SMTP, and not unique for that reason.
+    message_id: Mapped[str] = mapped_column(String(998), default="", index=True)
 
     recipient: Mapped[Recipient] = relationship()
 
@@ -508,6 +522,13 @@ class Reply(Base):
     from_email: Mapped[str] = mapped_column(String(320), index=True)
     message_id: Mapped[str] = mapped_column(String(998), unique=True, index=True)
     in_reply_to: Mapped[str] = mapped_column(String(998), default="")
+    #: How ``send_id`` was resolved: ``in_reply_to``, ``references`` or
+    #: ``recent``. The first two are exact - the reply names the message. The
+    #: third is the old guess, kept as a fallback and labelled as one, so a
+    #: per-template figure can say how much of it is inference. Empty on rows
+    #: written before sends recorded their ``Message-ID``, which is honest: they
+    #: were matched by recency and there is no way to know better now.
+    matched_by: Mapped[str] = mapped_column(String(16), default="")
     subject: Mapped[str] = mapped_column(Text, default="")
     body: Mapped[str] = mapped_column(Text, default="")
     kind: Mapped[str] = mapped_column(

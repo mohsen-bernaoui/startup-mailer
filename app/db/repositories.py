@@ -976,6 +976,39 @@ def recent_bounce_rate(
     return bounced, contacted
 
 
+def thread_of(session: Session, recipient_id: int) -> tuple[str, str]:
+    """``(in_reply_to, references)`` for the next message to this person.
+
+    The parent is the most recent message we actually sent them; the chain is
+    every message in the conversation, oldest first, which is what ``References``
+    is defined to carry. A client that reads only ``In-Reply-To`` threads
+    correctly from the first; one that reads ``References`` threads reliably
+    even when a message in the middle was deleted.
+
+    Both empty when there is nothing to answer - a first message starts its own
+    thread, and an empty ``In-Reply-To`` header is worse than no header at all.
+
+    Rows with no ``message_id`` are skipped rather than dropping the chain: those
+    are sends from before ids were recorded, and threading onto what remains is
+    better than starting a new conversation because the oldest link is missing.
+    """
+    ids = [
+        message_id
+        for (message_id,) in session.execute(
+            select(Send.message_id)
+            .where(
+                Send.recipient_id == recipient_id,
+                Send.status == SendStatus.SENT.value,
+                Send.message_id != "",
+            )
+            .order_by(Send.sent_at)
+        ).all()
+    ]
+    if not ids:
+        return "", ""
+    return ids[-1], " ".join(ids)
+
+
 #: How far ahead the forecast looks. Long enough to cover a week aging out twice
 #: over, short enough that the tail - where the window holds almost nothing and
 #: the guard has abstained for days - is not presented as a plan.
@@ -1401,26 +1434,37 @@ def variant_performance(
 ) -> list[dict[str, Any]]:
     """Sent and replies per template variant, narrowed the same way as the rest.
 
-    A reply is ``Recipient.status == 'replied'``, which is a *current* status
-    rather than a record of which message was answered - so someone mailed by two
-    campaigns counts as a reply for both. That has always been true here; knowing
-    which message earned a reply would mean recording it in the IMAP scanner,
-    which is a different piece of work.
+    **A reply counted here is a reply to *this message*.** It used to be
+    ``Recipient.status == 'replied'``, a current fact about a person rather than
+    a record of what they answered - so one reply credited every template that
+    person had ever received, initial and both follow-ups together, and a
+    four-template campaign reported four replies for one. The docstring here used
+    to say attributing it properly was "a different piece of work"; ``Send``
+    records the ``Message-ID`` it went out with now, and ``Reply.send_id`` names
+    the message, so it is this piece of work.
+
+    That distinction is the whole reason two counts exist in this module and it
+    is worth stating once: **"did this company answer" is a fact about a person**
+    and belongs to ``Recipient.status`` - the headline reply rate, the funnel and
+    ``outcomes_by_kind`` all ask that and are unchanged. **"which message earned
+    it" is a fact about a message** and only this join can answer it.
+
+    Automatic replies are excluded. An out-of-office proves the address works and
+    nothing about the writing, and a template cannot take credit for one.
     """
     stmt = (
         select(
             Template.name,
             Template.variant,
-            func.count(Send.id),
-            func.coalesce(
-                func.sum(
-                    case((Recipient.status == RecipientStatus.REPLIED.value, 1), else_=0)
-                ),
-                0,
-            ),
+            func.count(func.distinct(Send.id)),
+            func.count(func.distinct(Reply.id)),
         )
         .join(Send, Send.template_id == Template.id)
-        .join(Recipient, Send.recipient_id == Recipient.id)
+        .join(
+            Reply,
+            (Reply.send_id == Send.id) & (Reply.kind != ReplyKind.AUTO.value),
+            isouter=True,
+        )
         .where(
             Send.status == SendStatus.SENT.value,
             *send_filters(days=days, campaign_id=campaign_id, step=step),
@@ -1428,6 +1472,21 @@ def variant_performance(
         .group_by(Template.name, Template.variant)
         .order_by(Template.variant)
     )
+    # Imported here rather than at module scope for the reason `outcomes_by_kind`
+    # documents: `app.sending`'s package __init__ pulls in the worker, which
+    # imports this module.
+    from app.sending.policy import verdict_distance
+
+    rows = session.execute(stmt).all()
+
+    # One baseline for all of them, taken across every variant together. A
+    # variant's own rate on twenty sends is not a baseline - it is the thing
+    # being measured, and using it would make a lucky variant look easier to
+    # prove than an unlucky one.
+    total_sent = sum(sent for _, _, sent, _ in rows)
+    total_replied = sum(replied for _, _, _, replied in rows)
+    baseline = total_replied / total_sent if total_sent else 0.0
+
     return [
         {
             "template": name,
@@ -1435,8 +1494,11 @@ def variant_performance(
             "sent": sent,
             "replied": replied,
             "reply_rate": round(replied / sent, 4) if sent else 0.0,
+            # What a verdict would cost, so the panel can say whether one is
+            # available rather than implying a winner from five sends.
+            **verdict_distance(replied, sent, baseline=baseline),
         }
-        for name, variant, sent, replied in session.execute(stmt).all()
+        for name, variant, sent, replied in rows
     ]
 
 

@@ -220,10 +220,28 @@ export function replierList(repliers, { withCampaign = false, limit = 50 } = {})
 /** Reply rate per variant, with the sample size beside it.
     A rate on nine sends is noise, and showing it without the count invites
     acting on it. */
+/** Which message earns replies — and whether that question can be answered yet.
+ *
+ * Two changes of substance sit behind this. The replies counted are now replies
+ * to *this message*, matched by Message-ID, rather than "this person has replied
+ * to something" — which used to credit an initial and both follow-ups with the
+ * same single answer. And every row now carries how far a verdict is, because
+ * the honest answer is usually "not from here": at fifty sends a day, a small
+ * copy change is not a testable question, and a bare "20.0%" over five sends was
+ * the same acting-on-noise failure the kind table was taught out of. */
 export function variantChart(rows) {
   const withSends = (rows || []).filter((r) => r.sent > 0);
   if (!withSends.length) return empty('Nothing sent yet — no variants to compare.');
   const best = Math.max(...withSends.map((r) => r.reply_rate), 0.0001);
+
+  const distance = (row) => {
+    if (row.decided) return 'enough sent to compare this fairly';
+    if (!row.sample_needed) return '';
+    const days = row.days_remaining;
+    const wait = days > 60 ? 'more than two months' : `about ${days} sending days`;
+    return `${row.sends_remaining.toLocaleString()} more would be the earliest a `
+      + `doubling could be called — ${wait} away, and that is the optimistic end`;
+  };
 
   return el('div', { className: 'vbars' }, ...withSends.map((row) => el('div', {},
     el('div', { className: 'kv' },
@@ -232,9 +250,14 @@ export function variantChart(rows) {
         `${row.replied}/${row.sent} · ${pct(row.reply_rate)}`)),
     el('div', { className: 'bar' },
       el('span', { style: `width:${Math.round((row.reply_rate / best) * 100)}%` })),
-    row.sent < 30
-      ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
-      : '')));
+    // The interval, always. A rate without one invites reading five sends as a
+    // finding, which is exactly what this panel used to do.
+    row.low !== undefined
+      ? el('div', { className: 'note' },
+          `plausibly ${pct(row.low)}–${pct(row.high)} — ${distance(row)}`)
+      : (row.sent < 30
+          ? el('div', { className: 'note' }, `only ${row.sent} sent — too few to trust yet`)
+          : ''))));
 }
 
 /* Four charts, each answering a question the screen could not answer before.

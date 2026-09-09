@@ -912,3 +912,121 @@ class TestTheFeedKeepsWhatHappened:
         with app_db.session_scope() as session:
             shown = recent_events(session, limit=15, exclude_levels=(DEBUG,))
         assert [e.kind for e in shown] == ["reply.received"]
+
+
+class TestWhichMessageEarnedTheReply:
+    """One reply used to credit every template that person had received.
+
+    `variant_performance` counted `Recipient.status == 'replied'` per template - a
+    current fact about a person, not a record of what they answered - so an
+    initial message and two follow-ups each scored the same single reply, and a
+    four-template campaign reported four replies for one. Its own docstring
+    called fixing that "a different piece of work"; `Send.message_id` is what
+    made it this one.
+    """
+
+    def _thread(self, session, *, answered_step: int | None):  # type: ignore[no-untyped-def]
+        """One person, three messages, and a reply to whichever step is named."""
+        from app.db.models import (
+            Recipient,
+            RecipientStatus,
+            Reply,
+            ReplyKind,
+            Send,
+            SendStatus,
+            Template,
+        )
+
+        templates = {
+            step: session.query(Template).filter(Template.step == step).first()
+            for step in (0, 1, 2)
+        }
+        recipient = Recipient(
+            email="rh@threaded.tn", domain="threaded.tn", local_part="rh",
+            quality="clean", status=RecipientStatus.REPLIED.value,
+        )
+        session.add(recipient)
+        session.flush()
+
+        sends = {}
+        for step in (0, 1, 2):
+            send = Send(
+                recipient_id=recipient.id, template_id=templates[step].id, step=step,
+                status=SendStatus.SENT.value, message_id=f"<step{step}@mailer.test>",
+            )
+            session.add(send)
+            session.flush()
+            sends[step] = send
+
+        if answered_step is not None:
+            session.add(Reply(
+                recipient_id=recipient.id, send_id=sends[answered_step].id,
+                from_email="rh@threaded.tn", message_id="<their-reply@theirs>",
+                kind=ReplyKind.INTEREST.value, matched_by="in_reply_to",
+            ))
+        session.flush()
+        return sends
+
+    def test_only_the_message_answered_gets_the_credit(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The defect, stated directly: they replied to the initial message, and
+        all three templates used to score a reply."""
+        with app_db.session_scope() as session:
+            self._thread(session, answered_step=0)
+            rows = {row["template"]: row for row in variant_performance(session)}
+
+        answered = [name for name, row in rows.items() if row["replied"]]
+        assert len(answered) == 1, f"one reply credited to {len(answered)} templates"
+        assert rows[answered[0]]["replied"] == 1
+
+    def test_a_reply_to_a_follow_up_credits_the_follow_up(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The measurement this unlocks. `cold-email` reports 55% of replies come
+        from follow-ups rather than the initial email, and until now this product
+        could not tell you whether that held for you - a reply to follow-up 1
+        also credited the initial."""
+        with app_db.session_scope() as session:
+            self._thread(session, answered_step=1)
+            rows = {row["template"]: row for row in variant_performance(session)}
+
+        scored = {name: row["replied"] for name, row in rows.items() if row["replied"]}
+        assert len(scored) == 1
+        assert "followup1" in next(iter(scored)), f"credited {scored} instead"
+
+    def test_an_automatic_reply_is_not_a_result(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """An out-of-office proves the address works and nothing about the
+        writing. A template cannot take credit for one."""
+        from app.db.models import Reply, ReplyKind
+
+        with app_db.session_scope() as session:
+            self._thread(session, answered_step=0)
+            session.query(Reply).one().kind = ReplyKind.AUTO.value
+            session.flush()
+            rows = variant_performance(session)
+
+        assert sum(row["replied"] for row in rows) == 0
+
+    def test_the_person_level_count_is_untouched(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The split this rests on. "Did this company answer" is a fact about a
+        person and stays on `Recipient.status`; only "which message earned it"
+        moved. If the headline reply rate had moved too, the change would have
+        been a redefinition rather than an attribution."""
+        from app.db.repositories import send_stats
+
+        with app_db.session_scope() as session:
+            self._thread(session, answered_step=0)
+            stats = send_stats(session)
+
+        assert stats["replied"] == 1, "one person replied, however many messages they got"
+
+    def test_every_row_says_how_far_a_verdict_is(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The variant table used to render "5 sent, 1 replied, 20.0%" with no
+        qualifier - the same acting-on-noise failure the kind table was taught
+        out of. At a 3% baseline a doubling needs about 1,400 per variant."""
+        with app_db.session_scope() as session:
+            self._thread(session, answered_step=0)
+            rows = variant_performance(session)
+
+        for row in rows:
+            assert row["sample_needed"] > row["sent"], "three sends is not a verdict"
+            assert row["decided"] is False
+            assert row["days_remaining"] > 0
+            assert row["low"] <= row["reply_rate"] <= row["high"]

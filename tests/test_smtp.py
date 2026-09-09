@@ -56,6 +56,50 @@ class TestBuildMessage:
         types = {part.get_content_type() for part in message.walk()}
         assert "text/html" not in types
 
+    def test_threading_headers_do_not_bring_html_with_them(
+        self, settings: Settings, resume: Path
+    ) -> None:
+        """This function's docstring promises the campaign sender stays plain
+        text, and threading is the first thing ever added to its signature.
+        Addressing is not content: In-Reply-To adds nothing to render and nothing
+        to track."""
+        message = build_message(
+            to="rh@x.tn", subject="Re: s", body=BODY, settings=settings,
+            attachment=resume,
+            in_reply_to="<initial@mailer.test>",
+            references="<initial@mailer.test>",
+        )
+        types = {part.get_content_type() for part in message.walk()}
+        assert "text/html" not in types
+
+    def test_a_follow_up_names_the_thread_it_continues(self, settings: Settings) -> None:
+        """The follow-up subjects have always begun "Re:" while the message
+        carried no threading headers at all - a new conversation claiming to
+        answer one that was not there."""
+        message = build_message(
+            to="rh@x.tn", subject="Re: Application", body=BODY, settings=settings,
+            in_reply_to="<initial@mailer.test>",
+            references="<initial@mailer.test> <followup1@mailer.test>",
+        )
+        assert message["In-Reply-To"] == "<initial@mailer.test>"
+        assert message["References"] == "<initial@mailer.test> <followup1@mailer.test>"
+
+    def test_references_falls_back_to_the_parent(self, settings: Settings) -> None:
+        """A client that reads only In-Reply-To threads correctly; one that reads
+        References threads reliably. Never send the first without the second."""
+        message = build_message(
+            to="rh@x.tn", subject="Re: s", body=BODY, settings=settings,
+            in_reply_to="<initial@mailer.test>",
+        )
+        assert message["References"] == "<initial@mailer.test>"
+
+    def test_a_first_message_starts_its_own_thread(self, settings: Settings) -> None:
+        """An empty In-Reply-To header is worse than no header at all - some
+        filters read a malformed one as a forgery attempt."""
+        message = build_message(to="rh@x.tn", subject="s", body=BODY, settings=settings)
+        assert message["In-Reply-To"] is None
+        assert message["References"] is None
+
     def test_attaches_the_cv(self, settings: Settings, resume: Path) -> None:
         message = build_message(
             to="rh@x.tn", subject="s", body=BODY, settings=settings, attachment=resume

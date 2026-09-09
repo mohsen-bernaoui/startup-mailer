@@ -62,6 +62,7 @@ from app.db.repositories import (
     send_stats,
     sending_days_before,
     sends_today,
+    thread_of,
 )
 from app.logging import get_logger
 from app.notify import NotificationDispatcher, Severity
@@ -363,12 +364,21 @@ class Worker:
             log.warning("followup.template_error", template=template.name, error=str(exc))
             return ERROR_BACKOFF_SECONDS
 
+        # The thread this follow-up continues. Its subject already begins "Re:";
+        # until now nothing carried the headers that make that true, so the
+        # recipient got a new conversation claiming to answer one that was not
+        # there. Now it groups with the message it follows.
+        token = make_msgid(domain=self.settings.gmail_user.split("@")[-1] or "localhost")
+        parent, chain = thread_of(session, recipient.id)
         message = build_message(
             to=recipient.email,
             subject=rendered.subject,
             body=rendered.body,
             settings=self.settings,
             attachment=self._attachment(),
+            message_id=token,
+            in_reply_to=parent,
+            references=chain,
         )
 
         # Claim the follow-up in its own committed transaction *before* the SMTP
@@ -443,6 +453,7 @@ class Worker:
             status=SendStatus.SENT,
             response=f"follow-up {followup.step} sent",
             step=next_send_step(session, recipient.id),
+            message_id=token,
         )
         bump_daily_counter(session, now.date())
         record_event(
@@ -648,12 +659,17 @@ class Worker:
             service.pause(session, campaign, f"template {template.name} failed to render: {exc}")
             return "template-error"
 
+        # Chosen here rather than left to `build_message` to invent, because it
+        # has to be written down: a reply names the message it answers by this
+        # id, and an id we never recorded is one no reply can be matched to.
+        token = make_msgid(domain=self.settings.gmail_user.split("@")[-1] or "localhost")
         message = build_message(
             to=recipient.email,
             subject=rendered.subject,
             body=rendered.body,
             settings=self.settings,
             attachment=self._attachment(),
+            message_id=token,
         )
         entry.attempts += 1
 
@@ -767,6 +783,7 @@ class Worker:
             status=SendStatus.SENT,
             response=result.response,
             step=next_send_step(session, recipient.id),
+            message_id=result.message_id or token,
         )
         self._settle(session, entry, QueueState.SENT, "")
         recipient.status = RecipientStatus.SENT.value
@@ -790,6 +807,7 @@ class Worker:
         status: SendStatus,
         response: str,
         step: int = 0,
+        message_id: str = "",
     ) -> None:
         """Write the send row, tolerating a duplicate without losing the rest.
 
@@ -797,6 +815,11 @@ class Worker:
         discarded the entire transaction - the queue-entry state, the daily
         counter, the recipient status - so a message that had genuinely been
         delivered could vanish from the log along with everything around it.
+
+        ``message_id`` is what a reply will name when it answers this message.
+        Empty on the rows that never reached a mailbox - a permanent SMTP
+        failure, a message given up on after three attempts - because there is
+        no message out there to answer.
         """
         savepoint = session.begin_nested()
         session.add(
@@ -807,6 +830,7 @@ class Worker:
                 step=step,
                 status=status.value,
                 smtp_response=response[:2000],
+                message_id=message_id[:998],
             )
         )
         try:

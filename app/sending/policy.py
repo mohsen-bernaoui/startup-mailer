@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from math import sqrt
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from app.campaigns.schedule import warmup_quota
 from app.settings import HARD_DAILY_CEILING, parse_time, parse_weekdays
@@ -282,6 +282,80 @@ def _wilson(successes: int, trials: int, z: float) -> tuple[float, float]:
         proportion * (1 - proportion) / trials + z * z / (4 * trials * trials)
     )
     return max(0.0, centre - spread), min(1.0, centre + spread)
+
+
+#: The lift a comparison here has any hope of resolving.
+#:
+#: Not a preference - arithmetic. Detecting a 50%% improvement on a 3% reply rate
+#: needs roughly 5,200 messages per variant, which is over 200 sending days at
+#: fifty a day. A doubling needs about 1,400, which is about eight weeks. Below
+#: that, the honest report is "no verdict yet", and this is the lift the estimate
+#: below is quoted against.
+DETECTABLE_LIFT = 1.0
+
+#: Sends a day, for turning a sample into a wait. Read from the schedule where
+#: one exists; this is the fallback so the arithmetic never divides by nothing.
+ASSUMED_DAILY_SENDS = 50
+
+
+def sample_for_lift(baseline: float, lift: float = DETECTABLE_LIFT) -> int:
+    """The **fewest** messages per variant that could call a ``lift`` improvement.
+
+    The textbook two-proportion sample size at 95% confidence and 80% power,
+    written out rather than looked up so the number on the screen and the number
+    in the reasoning cannot drift apart.
+
+    A floor, and labelled one wherever it is shown. Published tables - including
+    the one this was checked against - run roughly double for the same inputs,
+    because they carry more conservative assumptions than they state. Where the
+    two disagree the honest report is "no sooner than this", since the failure
+    that matters here is believing a question is settled when it is not. The
+    direction of the error is disclosed rather than tuned away with a constant
+    nobody could derive.
+
+    It exists because the variant panel was quietly reporting noise. "5 sent, 1
+    replied, 20.0%" is not a result, and the product spent a week teaching the
+    *kind* table to say so while the *variant* table went on implying winners
+    from single-digit samples.
+    """
+    if baseline <= 0 or baseline >= 1 or lift <= 0:
+        return 0
+    treated = min(baseline * (1 + lift), 0.999)
+    gap = treated - baseline
+    if gap <= 0:
+        return 0
+    # z(0.975) = 1.96 for significance, z(0.80) = 0.84 for power.
+    pooled = (baseline + treated) / 2
+    numerator = (1.96 * sqrt(2 * pooled * (1 - pooled)) + 0.84 * sqrt(
+        baseline * (1 - baseline) + treated * (1 - treated)
+    )) ** 2
+    return int(numerator / (gap * gap)) + 1
+
+
+def verdict_distance(
+    replied: int, sent: int, *, daily: int = ASSUMED_DAILY_SENDS, baseline: float = 0.0
+) -> dict[str, Any]:
+    """How far this comparison is from being able to say anything.
+
+    ``baseline`` defaults to the observed rate, which is the right reference when
+    there is nothing better; a caller that knows the campaign's overall rate
+    should pass it, since a variant's own rate on twenty sends is not a baseline.
+
+    Reported rather than hidden because the answer is often "not from here". At
+    fifty sends a day a small copy change is not a testable question, and knowing
+    that is worth more than a percentage that looks like an answer.
+    """
+    rate = baseline or (replied / sent if sent else 0.0)
+    needed = sample_for_lift(rate or 0.03)
+    remaining = max(0, needed - sent)
+    return {
+        "low": round(wilson_lower_bound(replied, sent), 4),
+        "high": round(wilson_upper_bound(replied, sent), 4),
+        "sample_needed": needed,
+        "sends_remaining": remaining,
+        "days_remaining": (remaining + daily - 1) // daily if daily > 0 else 0,
+        "decided": sent >= needed,
+    }
 
 
 #: What the sustained check makes of a (bounced, contacted) pair.

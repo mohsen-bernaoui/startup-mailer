@@ -44,7 +44,9 @@ from app.sending.policy import (
     HealthLimits,
     bounce_warning,
     guard_state,
+    sample_for_lift,
     should_auto_pause,
+    verdict_distance,
     wilson_lower_bound,
     wilson_upper_bound,
 )
@@ -646,3 +648,68 @@ class TestWhenTheBlockLifts:
 
         assert forecast["blocking_now"] is False
         assert forecast["clears_at"] is None, "nothing is blocked, so nothing clears"
+
+
+class TestHowFarAVerdictIs:
+    """The variant panel was reporting noise as a result.
+
+    "5 sent, 1 replied, 20.0%" is not a finding, and the product spent a week
+    teaching the *kind* table to say so while the *variant* table went on
+    implying winners from single-digit samples. These numbers are the honest
+    answer to "can this question be settled from here?" - and often it is no.
+    """
+
+    @pytest.mark.parametrize(("baseline", "expected"), [
+        (0.03, 748),    # the reply rate this product actually runs at
+        (0.05, 434),
+        (0.10, 199),
+    ])
+    def test_the_arithmetic_is_pinned(self, baseline: float, expected: int) -> None:
+        """The textbook two-proportion size at 95% confidence and 80% power,
+        derived rather than looked up, so a change to the maths cannot pass
+        quietly."""
+        assert sample_for_lift(baseline, 1.0) == pytest.approx(expected, abs=2)
+
+    def test_it_is_a_floor_and_the_published_tables_are_higher(self) -> None:
+        """`ab-testing/references/sample-size-guide.md` puts a doubling on a 3%
+        baseline at 1,400 per variant; the derivation gives 748. The tables carry
+        assumptions they do not state, and rather than tune a constant nobody
+        could derive, this reports the smaller number and calls it a minimum -
+        the direction of the error is then visible instead of hidden.
+
+        The conclusion that matters survives either number: at fifty sends a day
+        both are months away, so a small copy change is not a testable question
+        here."""
+        floor = sample_for_lift(0.03, 1.0)
+        assert floor < 1400, "this is the optimistic end and must be labelled so"
+        assert floor / 50 > 14, "still weeks away at fifty a day, on the kind figure"
+
+    def test_a_smaller_lift_costs_far_more(self) -> None:
+        """Why small copy tweaks are not testable here. Halving the lift you want
+        to detect roughly quadruples the sample."""
+        doubling = sample_for_lift(0.03, 1.0)
+        half = sample_for_lift(0.03, 0.5)
+        assert half > 3 * doubling
+
+    def test_it_reports_the_wait_not_only_the_sample(self) -> None:
+        """A sample size is abstract; "about eight weeks from here" is the thing
+        that decides whether to bother."""
+        verdict = verdict_distance(1, 5, daily=50, baseline=0.03)
+        assert verdict["decided"] is False
+        assert verdict["sends_remaining"] == verdict["sample_needed"] - 5
+        assert verdict["days_remaining"] == -(-verdict["sends_remaining"] // 50)
+
+    def test_it_carries_the_interval_so_a_rate_is_never_bare(self) -> None:
+        """1 of 5 is 20%, and is also anywhere from 1% to 62%."""
+        verdict = verdict_distance(1, 5)
+        assert verdict["low"] < 0.05 and verdict["high"] > 0.5
+
+    def test_a_finished_comparison_says_so(self) -> None:
+        with_enough = verdict_distance(60, 2000, baseline=0.03)
+        assert with_enough["decided"] is True
+        assert with_enough["days_remaining"] == 0
+
+    def test_nothing_sent_does_not_divide_by_zero(self) -> None:
+        verdict = verdict_distance(0, 0)
+        assert verdict["decided"] is False
+        assert verdict["sample_needed"] > 0

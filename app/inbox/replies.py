@@ -343,18 +343,18 @@ def _store(
     if existing is not None:
         return None
 
-    last_send = session.execute(
-        select(Send)
-        .where(Send.recipient_id == recipient.id, Send.status == SendStatus.SENT.value)
-        .order_by(Send.sent_at.desc())
-    ).scalars().first()
+    in_reply_to = str(message.get("In-Reply-To", "")).strip()
+    send, matched_by = _answered_send(
+        session, recipient, in_reply_to, str(message.get("References", ""))
+    )
 
     reply = Reply(
         recipient_id=recipient.id,
-        send_id=last_send.id if last_send else None,
+        send_id=send.id if send else None,
+        matched_by=matched_by,
         from_email=sender[:320],
         message_id=message_id[:998],
-        in_reply_to=str(message.get("In-Reply-To", ""))[:998],
+        in_reply_to=in_reply_to[:998],
         subject=subject[:2000],
         # Quoted history removed: it is our own message coming back, it is the
         # bulk of the bytes, and keeping it would mean every reply stores a copy
@@ -367,6 +367,63 @@ def _store(
     session.add(reply)
     session.flush()
     return reply
+
+
+#: How ``Reply.send_id`` was arrived at. The first two are the reply telling us;
+#: the third is us guessing.
+BY_IN_REPLY_TO, BY_REFERENCES, BY_RECENT = "in_reply_to", "references", "recent"
+
+_MESSAGE_ID_RE = re.compile(r"<[^<>@\s]+@[^<>\s]+>")
+
+
+def _answered_send(
+    session: Session, recipient: Recipient, in_reply_to: str, references: str
+) -> tuple[Send | None, str]:
+    """The message this reply answers, and how confidently we know it.
+
+    ``In-Reply-To`` names the message being answered, and every mail client sets
+    it. It was read into ``Reply.in_reply_to`` from the day the replies table
+    existed and compared against nothing, because sends did not record the id
+    they went out with - so the answer was always "the most recent thing we sent
+    them", which credits the follow-up for a reply to the initial message. Every
+    per-template and per-step figure inherited that.
+
+    ``References`` is the fallback because a few clients thread on it alone, and
+    a forwarded-then-answered message can carry the original there while
+    ``In-Reply-To`` names the forward. Searched newest-first: the last id in the
+    chain is the message most recently replied to.
+
+    Recency remains as the last resort. It is what this always did, it is right
+    far more often than not, and losing the attribution entirely would be worse
+    than labelling it a guess - which is what ``matched_by`` is for.
+    """
+
+    def by_id(message_id: str) -> Send | None:
+        if not message_id:
+            return None
+        return session.execute(
+            select(Send).where(
+                Send.recipient_id == recipient.id,
+                Send.message_id == message_id,
+                Send.status == SendStatus.SENT.value,
+            )
+        ).scalars().first()
+
+    exact = by_id(in_reply_to.strip())
+    if exact is not None:
+        return exact, BY_IN_REPLY_TO
+
+    for candidate in reversed(_MESSAGE_ID_RE.findall(references or "")):
+        found = by_id(candidate)
+        if found is not None:
+            return found, BY_REFERENCES
+
+    recent = session.execute(
+        select(Send)
+        .where(Send.recipient_id == recipient.id, Send.status == SendStatus.SENT.value)
+        .order_by(Send.sent_at.desc())
+    ).scalars().first()
+    return recent, BY_RECENT if recent is not None else ""
 
 
 def _received_at(message: Message) -> datetime:

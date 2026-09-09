@@ -30,6 +30,8 @@ from app.settings import NOTIFICATION_HEADER, Settings, get_settings
 
 OWN = "owner@gmail.com"
 DEAD = "rh@deadcompany.tn"
+#: A company we wrote to, who writes back.
+REPLIER = "rh@replied.tn"
 
 
 def dsn(human: str, status: str = "5.1.1", final_recipient: str = DEAD) -> Message:
@@ -798,3 +800,118 @@ class TestLastInboxScanMeansWhatItSays:
             assert last_event(session, "inbox.scanned") is not None, (
                 "the dashboard would still report the inbox as never scanned"
             )
+
+
+class TestAReplyNamesTheMessageItAnswers:
+    """`Reply.in_reply_to` was read from every reply and compared against nothing,
+    because sends did not record the id they went out with.
+
+    So a reply was attributed to the recipient's *most recent* send - which is
+    the wrong one in exactly the case that matters: someone answers the initial
+    message a fortnight later, after a follow-up has already gone out, and the
+    follow-up takes the credit. Every per-template and per-step figure inherited
+    it.
+    """
+
+    def _thread(self, app_db, address: str) -> tuple[int, int]:  # type: ignore[no-untyped-def]
+        """Two sends to one person, initial then follow-up, each with an id."""
+        with app_db.session_scope() as session:
+            local, domain = address.split("@")
+            recipient = Recipient(
+                email=address, domain=domain, local_part=local,
+                quality="clean", status=RecipientStatus.SENT.value,
+            )
+            session.add(recipient)
+            session.flush()
+            initial = Send(
+                recipient_id=recipient.id, step=0, status=SendStatus.SENT.value,
+                message_id="<initial@mailer.test>",
+                sent_at=datetime.now() - timedelta(days=14),
+            )
+            followup = Send(
+                recipient_id=recipient.id, step=1, status=SendStatus.SENT.value,
+                message_id="<followup@mailer.test>",
+                sent_at=datetime.now() - timedelta(days=1),
+            )
+            session.add_all([initial, followup])
+            session.flush()
+            return initial.id, followup.id
+
+    def _reply(self, monkeypatch, headers: dict[str, str]) -> None:  # type: ignore[no-untyped-def]
+        lines = [f"From: {REPLIER}", f"To: {OWN}", "Subject: Re: Application"]
+        lines += [f"{name}: {value}" for name, value in headers.items()]
+        lines += ["", "Thanks, we will be in touch."]
+        _fake_mailbox(monkeypatch, [email.message_from_string("\n".join(lines))])
+
+    def _stored(self, app_db):  # type: ignore[no-untyped-def]
+        with app_db.session_scope() as session:
+            return session.execute(select(Reply)).scalars().one()
+
+    def test_in_reply_to_beats_recency(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The defect, stated directly. They answered the initial message; a
+        follow-up went out in between; the follow-up used to take the credit."""
+        initial, _followup = self._thread(app_db, REPLIER)
+        self._reply(monkeypatch, {"In-Reply-To": "<initial@mailer.test>"})
+
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+        reply = self._stored(app_db)
+        assert reply.send_id == initial, "the follow-up took credit for the initial"
+        assert reply.matched_by == "in_reply_to"
+
+    def test_references_is_read_when_in_reply_to_is_absent(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A few clients thread on References alone, and a forwarded-then-answered
+        message carries the original there while In-Reply-To names the forward."""
+        initial, _followup = self._thread(app_db, REPLIER)
+        self._reply(
+            monkeypatch,
+            {"References": "<somebody-else@elsewhere> <initial@mailer.test>"},
+        )
+
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+        reply = self._stored(app_db)
+        assert reply.send_id == initial
+        assert reply.matched_by == "references"
+
+    def test_recency_remains_the_fallback_and_says_so(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A reply naming nothing we sent is still worth attributing - losing it
+        would be worse than guessing. It is labelled a guess, which is the whole
+        point of recording how the match was made."""
+        _initial, followup = self._thread(app_db, REPLIER)
+        self._reply(monkeypatch, {})
+
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+        reply = self._stored(app_db)
+        assert reply.send_id == followup, "the most recent send is the best guess left"
+        assert reply.matched_by == "recent"
+
+    def test_an_id_we_never_sent_does_not_match(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """A thread they started themselves, or a quoted id from another
+        conversation, must not be read as an answer to one of ours."""
+        _initial, _followup = self._thread(app_db, REPLIER)
+        self._reply(monkeypatch, {"In-Reply-To": "<not-ours@somewhere.else>"})
+
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+        assert self._stored(app_db).matched_by == "recent"
+
+    def test_a_reply_never_matches_another_persons_send(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The id lookup is scoped to the recipient. Message-IDs are unique in
+        practice, but an attribution that could cross recipients on a collision
+        is one that silently credits the wrong company."""
+        initial, _followup = self._thread(app_db, REPLIER)
+        other = _contacted(app_db, "someone@elsewhere.tn")
+        self._reply(monkeypatch, {"In-Reply-To": "<initial@mailer.test>"})
+
+        with app_db.session_scope() as session:
+            scan_replies(session, get_settings())
+
+        reply = self._stored(app_db)
+        assert reply.send_id == initial
+        assert reply.recipient_id != other
