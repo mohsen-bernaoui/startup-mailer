@@ -116,30 +116,53 @@ _REASON_BY_PHRASE = (
                   "does not exist", "recipient rejected", "mailbox unavailable",
                   "adresse introuvable", "n'existe pas")),
     (MAILBOX_FULL, ("mailbox full", "over quota", "quota exceeded", "boîte pleine")),
-    (BLOCKED, ("blocked", "spam", "blacklist", "policy", "reputation",
-               "rejected due to", "not authorized")),
+    # A server declining to route for an address at all. Their configuration,
+    # not our reputation and not a dead domain - the MX resolves fine. Recorded
+    # as unreadable on purpose: it is the honest answer, and both neighbouring
+    # buckets would give advice that does not apply.
+    (UNKNOWN_REASON, ("relay access denied", "relaying denied", "relay denied",
+                      "unable to relay")),
+    # Deliberately narrow, and narrower than it first was. This bucket means
+    # "the problem is us" - it is the one that says stop sending rather than
+    # clean the list, and a false positive here tells you to halt a campaign
+    # over a guessed address. Generic words like "blocked", "policy" and
+    # "not authorized" were catching recipient-side refusals and had to go:
+    # `550 5.7.1 Relay access denied` is a server declining to accept mail for
+    # an address, not a verdict on the sender.
+    (BLOCKED, ("spam", "blacklist", "blocklist", "reputation", "rate limit",
+               "too many messages", "bulk mail", "dmarc", "spf ", "unsolicited",
+               # Phrases, not the bare word "blocked": that alone matched
+               # recipient-side refusals like "relay access denied" and turned
+               # somebody else's DNS into a verdict on this sender.
+               "message blocked", "blocked due to", "sender denied")),
 )
 
 
 def bounce_reason(code: str, text: str) -> str:
-    """Classify one bounce, code first and prose second.
+    """Classify one bounce: a specific code, then the prose, then the code class.
 
-    ``5.7.x`` is handled as a range rather than listed: the whole class is
-    policy and reputation, and that is the one bucket whose meaning is not "fix
-    the list" but "stop sending". It is the reason this classification is worth
-    recording - today a bounce rate of guessed addresses and a bounce rate of a
-    blocked sender look identical.
+    The order is the whole design, and the first version had it wrong. A
+    ``5.7.x`` code means "refused by policy" and says nothing about *whose*
+    policy - real servers use it for everything from a spam verdict to a missing
+    mailbox they would rather not confirm. Trusting the class over the wording
+    read ``550 5.7.0 Requested action not taken: mailbox unavailable`` as a
+    reputation problem, on a domain with a perfectly live MX record. That is the
+    most expensive way to be wrong here: ``blocked`` is the bucket that says stop
+    sending, and a false one halts a campaign over a guessed address.
+
+    So a specific code wins, the wording wins next, and the ``5.7.x`` class is
+    the fallback for a refusal that explains itself no other way.
     """
-    if code:
-        if code in _REASON_BY_CODE:
-            return _REASON_BY_CODE[code]
-        if code.startswith("5.7") or code.startswith("4.7"):
-            return BLOCKED
+    if code and code in _REASON_BY_CODE:
+        return _REASON_BY_CODE[code]
 
     lowered = text.lower()
     for reason, phrases in _REASON_BY_PHRASE:
         if any(phrase in lowered for phrase in phrases):
             return reason
+
+    if code.startswith(("5.7", "4.7")):
+        return BLOCKED
     return UNKNOWN_REASON
 
 

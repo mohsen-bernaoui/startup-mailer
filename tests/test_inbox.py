@@ -260,6 +260,45 @@ class TestFailedRecipient:
         assert result is not None
         assert result.reason == expected
 
+    def test_the_wording_beats_a_policy_code(self) -> None:
+        """The correction the live data forced, and the most expensive way this
+        could be wrong.
+
+        `5.7.x` means "refused by policy" and says nothing about *whose* policy;
+        real servers use it for everything from a spam verdict to a missing
+        mailbox they would rather not confirm. Trusting the class over the
+        wording read `550 5.7.0 Requested action not taken: mailbox unavailable`
+        as a reputation problem - on a domain with a live MX record. `blocked` is
+        the bucket that says stop sending, so a false one halts a campaign over
+        an address that was simply guessed wrong.
+        """
+        from app.inbox.bounces import bounce_reason
+
+        assert bounce_reason("5.7.0", "550 Requested action not taken: mailbox "
+                                      "unavailable") == "no_mailbox"
+        assert bounce_reason("5.7.1", "550 rejected: message looks like spam") == "blocked"
+        # A refusal that explains itself no other way still lands in `blocked`,
+        # because a policy code with nothing to read is what that bucket is for.
+        assert bounce_reason("5.7.1", "554 refused") == "blocked"
+
+    def test_a_recipient_side_refusal_is_not_a_reputation_problem(self) -> None:
+        """`Relay access denied` is a server declining to route for an address.
+        Their configuration, not our reputation, and the MX resolves fine - so
+        neither `blocked` nor `no_domain` gives advice that applies, and the
+        honest answer is that this one cannot be read.
+
+        Asserted **with the code**, which is the whole point. The first version
+        of this test passed an empty code and only proved the wording did not
+        match, while the real DSN carries `5.7.1` and reached `blocked` through
+        the policy-class fallback anyway. A test that cannot see the live
+        behaviour is worse than no test, because it reports confidence.
+        """
+        from app.inbox.bounces import bounce_reason
+
+        real = "554 5.7.1 <contact@sample-time.com>: Relay access denied"
+        assert bounce_reason("5.7.1", real) == "unknown"
+        assert bounce_reason("5.7.1", real) != "blocked"
+
     def test_prose_classifies_when_there_is_no_code(self) -> None:
         """The fallback, and only the fallback: it works on English Gmail wording
         and nothing else, which is why the code is tried first."""
