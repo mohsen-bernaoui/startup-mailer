@@ -22,6 +22,7 @@ from app.db.repositories import (
     campaign_progress,
     daily_activity,
     followup_counts,
+    followup_sends_today,
     last_event,
     overall_progress,
     queued_campaigns,
@@ -292,6 +293,23 @@ def dashboard(session: SessionDep, settings: SettingsDep) -> dict[str, Any]:
             "variants": variant_performance(session, campaign.id),
         },
         "queued": queued_campaigns(session),
+        # Follow-ups are not campaign work and the screen could not say so.
+        #
+        # `active_campaign` is null for a paused campaign, which the dashboard
+        # renders as "Nothing running" - while the worker happily sends
+        # follow-ups, because `_tick` runs them before it ever looks at a
+        # campaign and they are gated on the recipient, not on campaign state.
+        # So a paused campaign sent fifty messages under a heading saying
+        # nothing was happening.
+        "followups_sending": {
+            "sent_today": followup_sends_today(session, now.date()),
+            # Said plainly, because the two facts are genuinely independent and
+            # reading one as the other is what made this confusing.
+            "note": (
+                "Follow-ups go to people already contacted and run whether or not "
+                "a campaign is active - pausing a campaign does not stop them."
+            ),
+        },
         # --- charts ----------------------------------------------------------
         # Served with the rest of the page rather than from their own endpoint:
         # they are read on every refresh, and a second round trip would let the

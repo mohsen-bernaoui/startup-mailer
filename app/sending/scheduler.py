@@ -48,6 +48,7 @@ from app.db.models import (
     Template,
 )
 from app.db.repositories import (
+    DEBUG,
     blocked_share,
     bump_daily_counter,
     campaign_outcome,
@@ -636,6 +637,24 @@ class Worker:
         if outcome in ("auth-failed", "template-error"):
             return IDLE_SECONDS
 
+        # Only a real delivery may be judged by the bounce guard, and this is the
+        # bug that taught it. A transient SMTP error - a connection that dropped,
+        # a resolver that was not ready yet - records no send row and no event
+        # and returned "transient", which fell through to the check below. The
+        # guard then re-read the *existing* seven-day rate and paused the
+        # campaign on it.
+        #
+        # That is how campaign 9 came to be paused at 09:11 one morning with a
+        # reason quoting 10 bounces out of 159, when nothing had been sent since
+        # the previous afternoon and nothing had bounced at all. The rate was
+        # true and stale; the moment of asking was the accident. Every tick after
+        # a failed connection was a fresh chance to trip an old number.
+        #
+        # A permanent failure still counts: the address really was refused, which
+        # is exactly the kind of thing this rate is for.
+        if outcome not in ("sent", "failed"):
+            return self._pace(schedule)
+
         # Two windows, two questions. The hour catches a bad batch within
         # minutes; the week is the rate the account is actually judged on, and
         # nothing measured it - a list at a steady 8% would have run to the end.
@@ -836,6 +855,23 @@ class Worker:
                 self._settle(
                     session, entry, QueueState.PENDING, f"attempt {entry.attempts}: {exc}"[:200]
                 )
+            # Written down, which it never was. A transient failure recorded no
+            # send row, raised no event and only whispered to any console that
+            # happened to be open - so when one of them paused a campaign by
+            # falling through to the bounce guard, there was nothing left behind
+            # to explain it and the pause looked like it came from nowhere.
+            #
+            # At DEBUG, so a flaky minute does not crowd the activity feed. The
+            # escalation for a real outage is `_consecutive_failures`, which the
+            # reputation check reads at the top of every tick.
+            record_event(
+                session,
+                "send.transient",
+                f"Delivery to {recipient.email} failed and will be retried: {exc}"[:200],
+                level=DEBUG,
+                payload={"email": recipient.email, "attempt": entry.attempts,
+                         "campaign_id": campaign.id},
+            )
             self._publish(
                 {"type": "retry", "email": recipient.email, "attempt": entry.attempts,
                  "campaign_id": campaign.id}

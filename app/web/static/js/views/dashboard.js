@@ -88,6 +88,19 @@ export async function loadDashboard() {
   );
 
   // --- campaigns ----------------------------------------------------------
+  // Follow-ups are not campaign work, and this panel could not say so. A paused
+  // campaign leaves `active_campaign` null, which rendered as "Nothing running"
+  // while the worker sent fifty follow-ups underneath it — they run before the
+  // campaign check in `_tick` and are gated on the recipient, not on campaign
+  // state. Two independent facts, now shown as two.
+  const followups = data.followups_sending || {};
+  const alsoSending = followups.sent_today
+    ? el('div', { className: 'mini' },
+        el('div', { className: 'ok' },
+          `Follow-ups: ${followups.sent_today} sent today`),
+        el('div', { className: 'note' }, followups.note || ''))
+    : '';
+
   const campaign = data.active_campaign;
   $('dash-campaign').replaceChildren(
     campaign
@@ -104,14 +117,26 @@ export async function loadDashboard() {
             `${campaign.progress.failed} failed · ${campaign.progress.skipped} skipped`),
           campaign.starts
             ? el('p', { className: 'warn' }, `Scheduled to start ${campaign.starts}.`) : '',
+          // Dated, because it is a snapshot and was being read as a live
+          // measurement. Campaign 9 sat for five days showing "bounce rate 6.3%
+          // (10/159)" while the same check read 6/89 and would not have fired —
+          // a paused campaign never reaches the guard again, so the sentence
+          // stays frozen at the moment it was written.
           campaign.last_error
-            ? el('p', { className: 'bad' }, `Paused: ${campaign.last_error}`) : '',
+            ? el('p', { className: 'bad' }, `Paused: ${campaign.last_error}`,
+                el('span', { className: 'note' },
+                  '  — what it read when it paused, not what it reads now'))
+            : '',
           campaign.variants.length > 1
             ? el('div', { className: 'mini note' }, ...campaign.variants.map((v) =>
                 el('div', {}, `variant ${v.variant}: ${v.sent} sent, ` +
                               `${v.replied} replies (${pct(v.reply_rate)})`)))
             : '')
-      : el('span', { className: 'note' }, 'Nothing running.'),
+      : el('span', { className: 'note' },
+          followups.sent_today
+            ? 'No campaign running — follow-ups only.'
+            : 'Nothing running.'),
+    alsoSending,
   );
 
   $('dash-queued').replaceChildren(

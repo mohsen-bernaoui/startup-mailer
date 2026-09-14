@@ -1088,6 +1088,27 @@ def bounces_by_reason(
     ]
 
 
+def followup_sends_today(session: Session, day: date) -> int:
+    """Messages sent today that were follow-ups rather than campaign sends.
+
+    The dashboard counts every send in one number and shows "Nothing running"
+    beside it whenever no campaign is active - so a paused campaign could send
+    fifty follow-ups under a heading saying nothing was happening. They are
+    genuinely different work: a campaign send goes to somebody new, a follow-up
+    goes to somebody already written to, and only the first is stopped by
+    pausing a campaign.
+    """
+    return int(
+        session.execute(
+            select(func.count(Send.id)).where(
+                Send.status == SendStatus.SENT.value,
+                Send.step > 0,
+                func.date(Send.sent_at) == day,
+            )
+        ).scalar_one()
+    )
+
+
 def blocked_share(session: Session, *, days: int = 7) -> tuple[int, int]:
     """``(blocked, bounced)`` over the window - the reputation half of a rate.
 
