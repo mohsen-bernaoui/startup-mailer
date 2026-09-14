@@ -234,6 +234,14 @@ def sending_days_before(session: Session, day: date) -> int:
     - defeating the main protection against getting the account suspended. Days
     on which nothing was sent do not count as warm-up progress, and a long gap
     resets the ramp entirely.
+
+    **Including the gap to** ``day`` **itself**, which this promised and did not
+    do. The chain below only ever compared past sending days with each other, so
+    the silence that matters most - the one between the last message and now -
+    was the one gap it could not see. Stopping for six months and starting again
+    returned the same index as stopping for one night, and the account went
+    straight back to a full day's quota while cold. A mailbox provider judges the
+    account by what it is doing this week, not by what it did before the break.
     """
     days = list(
         session.execute(
@@ -243,6 +251,8 @@ def sending_days_before(session: Session, day: date) -> int:
         ).scalars()
     )
     if not days:
+        return 0
+    if (day - days[-1]).days > WARMUP_RESET_AFTER_DAYS:
         return 0
 
     recent = [days[-1]]
@@ -1076,6 +1086,32 @@ def bounces_by_reason(
         }
         for reason, count in sorted(rows, key=lambda r: -int(r[1]))
     ]
+
+
+def blocked_share(session: Session, *, days: int = 7) -> tuple[int, int]:
+    """``(blocked, bounced)`` over the window - the reputation half of a rate.
+
+    A bounce rate answers "how many", and two rates of the same size can mean
+    opposite things. Addresses that do not exist are a fact about the list and
+    the response is a better list. Messages refused as *policy* are a fact about
+    the sender, and the response is to stop sending on every path at once.
+
+    Only this second number may gate follow-ups, and the reason is a deadlock.
+    Follow-ups go to addresses that accepted a message a week ago, so they rarely
+    fail - which means they are the cheapest way to add contacted recipients and
+    bring a sustained rate back under its line. Gate them on that rate and the
+    list freezes above the line permanently, held there by the guard meant to
+    protect it. Gate them on refusals and nothing is frozen: a refused sender
+    should stop, and a list of guesses should not stop the messages that are
+    already landing.
+    """
+    rows = session.execute(
+        select(Send.bounce_reason, func.count(Send.id))
+        .where(Send.status == SendStatus.BOUNCED.value, *send_filters(days=days))
+        .group_by(Send.bounce_reason)
+    ).all()
+    counts = {str(reason or ""): int(count) for reason, count in rows}
+    return counts.get("blocked", 0), sum(counts.values())
 
 
 def bounces_by_mx(

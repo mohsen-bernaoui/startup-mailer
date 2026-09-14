@@ -355,7 +355,17 @@ class TestCampaignEditing:
         campaign held back to start next Monday, cloned, began the moment it was
         approved - silently.
         """
-        from datetime import date
+        from datetime import date, timedelta
+
+        # Derived from the real clock, never a literal. This pinned
+        # `date(2026, 9, 10)`, passed for as long as that was still ahead, and
+        # began failing the morning it was not: `validate` refuses a start date
+        # in the past and reads the real `date.today()`. The identical mistake is
+        # documented in `test_schedule.py`, which is the argument for deriving it
+        # here too - a test that expires on a calendar date is worse than no
+        # test, because it fails for a reason that has nothing to do with the
+        # code it guards.
+        start = date.today() + timedelta(days=7)
 
         settings = get_settings()
         with seeded.session_scope() as session:
@@ -373,7 +383,7 @@ class TestCampaignEditing:
                     batch_size=3,
                     batch_pause_minutes=12,
                     per_domain_cap=2,
-                    start_date=date(2026, 9, 10),
+                    start_date=start,
                     timezone="Africa/Tunis",
                 ),
                 settings,

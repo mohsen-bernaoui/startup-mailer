@@ -179,3 +179,60 @@ class TestSendStepsNeverCollide:
                   / "app" / "sending" / "scheduler.py").read_text(encoding="utf-8")
         assert "step=followup.step" not in source
         assert "step=next_send_step(session, recipient.id)" in source
+
+
+class TestAReIsOnlyTrueWhenThereIsAThread:
+    """The follow-up subjects begin "Re:", and for most of this product's life
+    nothing carried the headers that made that true.
+
+    Threading was added once sends began recording their `Message-ID`. It cannot
+    work for anyone written to before that column existed: their initial send
+    recorded no id, `thread_of` has nothing to return, and the follow-up goes out
+    claiming to answer a conversation it cannot reference.
+
+    That is not hypothetical. Every one of the 161 initial sends in the live
+    database predates the column, so the first batch of follow-ups after it
+    shipped was still the anti-pattern the threading work removed.
+    """
+
+    def test_it_keeps_the_prefix_when_there_is_something_to_answer(self) -> None:
+        from app.sending.scheduler import _honest_subject
+
+        assert _honest_subject(
+            "Re: Application for X", "<initial@mailer.test>"
+        ) == "Re: Application for X"
+
+    def test_it_drops_the_prefix_when_there_is_not(self) -> None:
+        """The honest version of "Re: Application for X" is "Application for X",
+        and a second message ten days later is an ordinary thing to send."""
+        from app.sending.scheduler import _honest_subject
+
+        assert _honest_subject("Re: Application for X", "") == "Application for X"
+
+    @pytest.mark.parametrize("written", ["Re: ", "RE: ", "re:", "Fwd: ", "FW: "])
+    def test_it_recognises_the_prefix_however_it_was_typed(self, written: str) -> None:
+        from app.sending.scheduler import _honest_subject
+
+        assert _honest_subject(f"{written}Application", "") == "Application"
+
+    def test_it_only_strips_the_leading_one(self) -> None:
+        """"Re:" inside a subject is part of the subject. Stripping every
+        occurrence would rewrite the message rather than correct a claim."""
+        from app.sending.scheduler import _honest_subject
+
+        assert _honest_subject("Re: Re: Application", "") == "Re: Application"
+        assert _honest_subject("Application: re: hiring", "") == "Application: re: hiring"
+
+    def test_a_subject_with_no_prefix_is_untouched(self) -> None:
+        from app.sending.scheduler import _honest_subject
+
+        assert _honest_subject("Application for X", "") == "Application for X"
+
+    def test_the_send_path_uses_it(self) -> None:
+        """Asserted against the source, because the alternative is a full SMTP
+        round trip to prove one argument is wired up."""
+        from pathlib import Path
+
+        source = (Path(__file__).resolve().parent.parent
+                  / "app" / "sending" / "scheduler.py").read_text(encoding="utf-8")
+        assert "subject=_honest_subject(rendered.subject, parent)" in source

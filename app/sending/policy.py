@@ -405,6 +405,61 @@ class PauseVerdict(NamedTuple):
         return bool(self.reason)
 
 
+#: Refusals this far into recent bounces mean the account is the problem.
+#:
+#: A share rather than a count, because one policy rejection out of forty is a
+#: fussy server and a third of them is a pattern. Paired with a floor, because
+#: one refusal out of one is not a trend.
+BLOCKED_SHARE_LIMIT = 0.30
+MIN_BOUNCES_FOR_REPUTATION = 5
+
+#: What the reputation check found. Named separately from the pause checks so a
+#: reader can tell "the account is refused" from "this list is bad".
+CHECK_REFUSED = "refused"
+
+
+def reputation_verdict(
+    consecutive_failures: int,
+    blocked: int,
+    bounced: int,
+    limits: HealthLimits | None = None,
+) -> PauseVerdict:
+    """Is the **account** in trouble - as opposed to this particular list?
+
+    Two questions live in this module and conflating them breaks one of them.
+    :func:`should_auto_pause` asks whether a list is bad, and its answer is to
+    pause the campaign sending it; that is right, because addresses that do not
+    exist are a property of the list. This asks whether the sender is being
+    refused, and its answer is to stop everything, because a refused sender is
+    refused on every path.
+
+    The distinction is not pedantry, it is what keeps the guards from
+    deadlocking. Follow-ups go to addresses that accepted a message a week ago,
+    so they are both low-risk and the cheapest way to bring a sustained bounce
+    rate back under its line. Gate them on list quality and the rate can never
+    recover: nothing is allowed to send, so nothing dilutes, and the list stays
+    above the line for ever, held there by the guard. Gate them on refusals and
+    nothing is frozen.
+
+    ``consecutive_failures`` belongs here rather than beside the bounce rates for
+    the same reason: an SMTP connection that keeps failing is a fact about this
+    account, not about who is being written to.
+    """
+    limits = limits or HealthLimits()
+    if consecutive_failures >= limits.max_consecutive_failures:
+        return PauseVerdict(
+            f"{consecutive_failures} consecutive send failures", CHECK_REFUSED
+        )
+    if bounced >= MIN_BOUNCES_FOR_REPUTATION and blocked / bounced > BLOCKED_SHARE_LIMIT:
+        return PauseVerdict(
+            f"{blocked} of the last {bounced} bounces were refused as policy "
+            f"({blocked / bounced:.0%}) - that is the account being blocked, not "
+            "the list being wrong",
+            CHECK_REFUSED,
+        )
+    return PauseVerdict()
+
+
 def should_auto_pause(
     consecutive_failures: int,
     bounced: int,

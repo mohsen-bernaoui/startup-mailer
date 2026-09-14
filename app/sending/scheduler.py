@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+import re
 from datetime import date, datetime, timedelta
 from email.utils import make_msgid
 from pathlib import Path
@@ -47,6 +48,7 @@ from app.db.models import (
     Template,
 )
 from app.db.repositories import (
+    blocked_share,
     bump_daily_counter,
     campaign_outcome,
     campaign_progress,
@@ -101,6 +103,29 @@ MAX_IDLE_SLEEP_SECONDS = 3600
 #: how long a reputation signal takes to matter, and short enough that a list
 #: fixed on Monday is not still being judged for it a month later.
 SUSTAINED_WINDOW_DAYS = 7
+
+
+_RE_PREFIX = re.compile(r"^(?:re|fwd|fw)\s*:\s*", re.IGNORECASE)
+
+
+def _honest_subject(subject: str, parent: str) -> str:
+    """Drop a leading ``Re:`` when there is no thread to join.
+
+    The follow-up templates begin ``Re:`` because a follow-up normally *is* a
+    reply to our own earlier message, and since sends started recording their
+    ``Message-ID`` it threads properly and the prefix is true.
+
+    It is not true for anyone written to before that column existed. Their
+    initial send recorded no id, so ``thread_of`` has nothing to hand back, and
+    the message goes out claiming to answer a conversation it cannot reference -
+    which is the exact anti-pattern the threading work removed, and one both mail
+    clients and spam filters read.
+
+    One line of subject rather than a second template: the honest version of
+    "Re: Application for X" is "Application for X", and a second message ten days
+    later is a perfectly ordinary thing to send.
+    """
+    return subject if parent else _RE_PREFIX.sub("", subject, count=1)
 
 
 class Worker:
@@ -230,6 +255,22 @@ class Worker:
         """Do at most one unit of work.  Returns how long to sleep afterwards."""
         self.last_tick = datetime.now()
         with session_scope() as session:
+            # Before either path, because it is the one question that applies to
+            # both: is this *account* being refused? The bounce-rate guard below
+            # asks whether a list is bad and answers by pausing the campaign
+            # sending it, which is right and is campaign-shaped. A refused sender
+            # is refused on every path, and the follow-up path had no guard at
+            # all - it runs first, returns early, and never reaches `_process`.
+            #
+            # Deliberately *not* the sustained bounce rate. Follow-ups go to
+            # addresses that accepted a message a week ago; they are the cheapest
+            # way to pull a sustained rate back under its line, and gating them
+            # on that rate freezes the list above it for ever. See
+            # `reputation_verdict`.
+            halt = self._halted(session)
+            if halt:
+                return IDLE_SECONDS
+
             # Follow-ups come first when any are due.  They used to run only
             # when no campaign existed at all, so with campaigns queued back to
             # back they never went out - and follow-ups are where most replies
@@ -297,6 +338,37 @@ class Worker:
         return bool(
             self.settings.followup_enabled and due_followups(session, datetime.now(), limit=1)
         )
+
+    def _halted(self, session: Session) -> bool:
+        """Stop everything while the account itself is being refused.
+
+        Announced once a day rather than once a tick - the same shape
+        `_warn_on_drift` uses, and for the same reason: a worker halted for an
+        afternoon would otherwise say so every ninety seconds until the channel
+        stopped being read.
+
+        A running campaign is paused as well as halted, so the state on screen
+        matches what is happening. The halt alone is in memory and a restart
+        re-evaluates it; the pause is durable and needs a person, which is the
+        right asymmetry for something this serious.
+        """
+        verdict = policy.reputation_verdict(
+            self._consecutive_failures, *blocked_share(session, days=SUSTAINED_WINDOW_DAYS)
+        )
+        if not verdict:
+            return False
+
+        campaign = running_campaign(session)
+        if campaign is not None:
+            service.pause(session, campaign, verdict.reason)
+
+        already = last_event(session, "sending.halted")
+        if already is None or already.date() != datetime.now().date():
+            record_event(
+                session, "sending.halted", f"Sending halted: {verdict.reason}", level="high"
+            )
+            session.flush()
+        return True
 
     def _send_due_followup(self, session: Session) -> float | None:
         """Send at most one due follow-up.
@@ -372,7 +444,7 @@ class Worker:
         parent, chain = thread_of(session, recipient.id)
         message = build_message(
             to=recipient.email,
-            subject=rendered.subject,
+            subject=_honest_subject(rendered.subject, parent),
             body=rendered.body,
             settings=self.settings,
             attachment=self._attachment(),

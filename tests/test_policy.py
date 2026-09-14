@@ -214,6 +214,56 @@ class TestWarmupCountsSendingDaysNotCalendarDays:
             # Three months idle: the account is cold again, so start over.
             assert sending_days_before(session, _date(2026, 9, 2)) == 1
 
+    def test_the_gap_to_today_resets_it_too(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The gap this could not see, and the one that matters most.
+
+        The chain above only ever compared past sending days with each other, so
+        the silence between the last message and *now* was invisible. Five solid
+        days and then six months of nothing returned the same index as five solid
+        days and then one night - and the account went straight back to a full
+        day's quota while completely cold, which is the exact thing the ladder
+        exists to prevent.
+        """
+        from datetime import date as _date
+
+        from app.db.models import DailyCounter
+        from app.db.repositories import sending_days_before
+
+        with app_db.session_scope() as session:
+            for offset in range(5):
+                session.add(DailyCounter(day=_date(2026, 9, 1 + offset), count=50))
+
+        with app_db.session_scope() as session:
+            # Back the next morning: nothing has changed, the ramp continues.
+            assert sending_days_before(session, _date(2026, 9, 6)) == 5
+            # Back a fortnight later: still inside the tolerance.
+            assert sending_days_before(session, _date(2026, 9, 19)) == 5
+            # Back after a real absence: cold account, start the ladder again.
+            assert sending_days_before(session, _date(2026, 9, 21)) == 0
+            assert sending_days_before(session, _date(2027, 3, 1)) == 0
+            assert sending_day_index(sending_days_before(session, _date(2027, 3, 1))) == 0
+
+    def test_the_reset_does_not_move_a_live_account(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Pinned in both directions on purpose. A change to the warm-up quietly
+        capping a healthy account at ten messages would be a worse bug than the
+        one it fixes, and would look like the mailer had simply stopped."""
+        from datetime import date as _date
+        from datetime import timedelta
+
+        from app.db.models import DailyCounter
+        from app.db.repositories import WARMUP_RESET_AFTER_DAYS, sending_days_before
+
+        with app_db.session_scope() as session:
+            for offset in range(5):
+                session.add(DailyCounter(day=_date(2026, 9, 1 + offset), count=50))
+
+        last = _date(2026, 9, 5)
+        with app_db.session_scope() as session:
+            for gap in range(1, WARMUP_RESET_AFTER_DAYS + 1):
+                assert sending_days_before(session, last + timedelta(days=gap)) == 5, (
+                    f"a {gap}-day gap moved the ramp"
+                )
+
 
 class TestAutoPause:
     def test_pauses_after_consecutive_failures(self) -> None:

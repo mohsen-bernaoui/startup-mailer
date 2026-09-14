@@ -38,12 +38,14 @@ from app.sending.policy import (
     BLOCKS,
     CHECK_FAILURES,
     CHECK_HOURLY,
+    CHECK_REFUSED,
     CHECK_SUSTAINED,
     CLEAR,
     NO_SAMPLE,
     HealthLimits,
     bounce_warning,
     guard_state,
+    reputation_verdict,
     sample_for_lift,
     should_auto_pause,
     verdict_distance,
@@ -713,3 +715,62 @@ class TestHowFarAVerdictIs:
         verdict = verdict_distance(0, 0)
         assert verdict["decided"] is False
         assert verdict["sample_needed"] > 0
+
+
+class TestTwoQuestionsNotOne:
+    """"Is this list bad?" and "is this account refused?" are different, and
+    merging them breaks one of them.
+
+    The bounce guard lived on the campaign path only. The follow-up path runs
+    first in `_tick`, returns early, and never reaches it - so follow-ups sent
+    with no guard at all. The obvious repair is to apply the sustained bounce
+    rate to both paths, and it is a trap.
+    """
+
+    def test_a_bad_list_never_freezes_the_follow_ups(self) -> None:
+        """The deadlock, stated as a test.
+
+        Follow-ups go to addresses that accepted a message a week ago. They
+        rarely fail, which makes them the cheapest way to add contacted
+        recipients and pull a sustained rate back under its line. Gate them on
+        that rate and nothing may send, so nothing dilutes, and the list stays
+        above the line for ever - held there by the guard that exists to protect
+        it.
+
+        This is the assertion that should stop a future reader tidying the two
+        guards into one.
+        """
+        # A week badly over the line, entirely addresses that do not exist.
+        assert should_auto_pause(0, 0, 0, sustained=(30, 400)), "the list guard should fire"
+        assert not reputation_verdict(0, blocked=0, bounced=30), (
+            "a list of guesses halted the messages that were already landing"
+        )
+
+    def test_a_refused_account_stops_everything(self) -> None:
+        """The other half. A sender being refused is refused on every path, so
+        this one is allowed to halt the follow-ups."""
+        verdict = reputation_verdict(0, blocked=20, bounced=30)
+        assert verdict
+        assert verdict.check == CHECK_REFUSED
+        assert "blocked" in verdict.reason
+
+    def test_one_fussy_server_is_not_a_pattern(self) -> None:
+        """A share with a floor under it. One policy rejection out of one would
+        otherwise halt all sending on a single strict recipient."""
+        assert not reputation_verdict(0, blocked=1, bounced=1)
+        assert not reputation_verdict(0, blocked=1, bounced=4)
+
+    def test_smtp_failing_repeatedly_is_about_the_account(self) -> None:
+        """Consecutive failures moved here rather than staying beside the bounce
+        rates: a connection that keeps failing is a fact about this account, not
+        about who is being written to."""
+        assert reputation_verdict(5, blocked=0, bounced=0).check == CHECK_REFUSED
+
+    def test_the_reasons_read_as_different_problems(self) -> None:
+        """Both land on `campaign.last_error` and in an alert read on a phone.
+        If they sounded alike the distinction would be lost exactly where it
+        needs to be clearest."""
+        listy = should_auto_pause(0, 0, 0, sustained=(30, 400)).reason
+        refused = reputation_verdict(0, blocked=20, bounced=30).reason
+        assert "bounce rate" in listy and "the list is held to" in listy
+        assert "the account being blocked, not" in refused
