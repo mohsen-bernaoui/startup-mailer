@@ -93,12 +93,17 @@ export async function loadDashboard() {
   // while the worker sent fifty follow-ups underneath it — they run before the
   // campaign check in `_tick` and are gated on the recipient, not on campaign
   // state. Two independent facts, now shown as two.
-  const followups = data.followups_sending || {};
-  const alsoSending = followups.sent_today
+  // Named for what it is, not `followups` — that name is already taken above by
+  // `followup_counts` (due today, scheduled, sent, cancelled), which the stat
+  // block further down reads. Declaring it twice in one scope is a SyntaxError,
+  // the module never parsed, and since app.js imports this one the whole console
+  // went blank: every asset fetched, not one endpoint called.
+  const followupSending = data.followups_sending || {};
+  const alsoSending = followupSending.sent_today
     ? el('div', { className: 'mini' },
         el('div', { className: 'ok' },
-          `Follow-ups: ${followups.sent_today} sent today`),
-        el('div', { className: 'note' }, followups.note || ''))
+          `Follow-ups: ${followupSending.sent_today} sent today`),
+        el('div', { className: 'note' }, followupSending.note || ''))
     : '';
 
   const campaign = data.active_campaign;
@@ -133,7 +138,7 @@ export async function loadDashboard() {
                               `${v.replied} replies (${pct(v.reply_rate)})`)))
             : '')
       : el('span', { className: 'note' },
-          followups.sent_today
+          followupSending.sent_today
             ? 'No campaign running — follow-ups only.'
             : 'Nothing running.'),
     alsoSending,

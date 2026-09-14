@@ -19,6 +19,8 @@ without importing it linked perfectly and failed only when the user clicked.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -268,3 +270,66 @@ class TestTheEntryStaysTheEntry:
 def test_the_registries_exist(name: str) -> None:
     """Each replaced a place where lower-level code called into a view."""
     assert (JS_DIR / name).is_file()
+
+
+class TestEveryModuleParses:
+    """The gap both of the other checks leave open.
+
+    `test_ui_inventory.py` reads the frontend as text and `TestTheGraphLinks`
+    above reads the imports and exports as text. Neither parses anything, so a
+    plain syntax error passes both: every control it greps for is still named,
+    every import still resolves to a file that still exports the name, and the
+    page is blank because the module never compiled.
+
+    That is not hypothetical. `dashboard.js` shipped with
+
+        const { today, progress, replies, bounces, health, followups } = data;
+        ...
+        const followups = data.followups_sending || {};
+
+    - two declarations of one name in one scope. `app.js` imports that module, so
+    the whole graph failed to load. The browser fetched every asset, called no
+    endpoint at all, and the only symptom was an absence in the log.
+    """
+
+    @staticmethod
+    def _parse(source: str) -> str:
+        """Node's complaint about ``source``, or an empty string.
+
+        Piped through stdin as a module, which parses the file completely before
+        resolving a single import - so a syntax error surfaces first and
+        everything downstream of it does not matter. `ERR_MODULE_NOT_FOUND` is
+        the normal outcome for a module with imports (a relative specifier has
+        no base path when the source arrives on stdin) and a `ReferenceError`
+        for `document` is the normal outcome for one without, because then there
+        is nothing to stop the top level running. Both mean it parsed.
+
+        Only `SyntaxError` is a failure here, and that narrowness is deliberate:
+        a check that also failed on those two would be red on a healthy tree and
+        would last about a week.
+        """
+        # `encoding` explicitly, not bare `text=True`. That takes the locale
+        # encoding, which is cp1252 on Windows, and these modules contain `✓` and
+        # `…` - so the first version of this failed on three healthy files with a
+        # UnicodeEncodeError from its own pipe rather than anything about them.
+        result = subprocess.run(
+            [shutil.which("node") or "node", "--input-type=module"],
+            input=source, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        output = result.stdout + result.stderr
+        return output if "SyntaxError" in output else ""
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+    @pytest.mark.parametrize("path", list(SOURCES), ids=rel)
+    def test_it_compiles(self, path: Path) -> None:
+        complaint = self._parse(SOURCES[path])
+        assert not complaint, f"{rel(path)} does not parse:\n{complaint}"
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+    def test_the_check_can_actually_fail(self) -> None:
+        """A test that has never failed has not been tested. This one only earns
+        its place if it would have caught the bug that prompted it, so it is
+        handed that exact bug."""
+        broken = "const a = 1;\nconst a = 2;\n"
+        assert "SyntaxError" in self._parse(broken)
+        assert not self._parse("export const a = 1;\n")

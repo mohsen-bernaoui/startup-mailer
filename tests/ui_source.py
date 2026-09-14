@@ -12,8 +12,19 @@ sites whether they sit in one file or in twelve.
 
 What this cannot do is notice that the module graph no longer links. A missing
 export or a mistyped path leaves every string in place and still renders a blank
-page, so ``test_ui_modules.py`` checks the graph itself. The two together are
-what "the UI is intact" means; neither is sufficient alone.
+page, so ``test_ui_modules.py`` checks the graph itself.
+
+**Nor can either of them notice that the JavaScript does not compile**, and this
+sentence used to claim the two were sufficient together. They are not. Both are
+text checks: a duplicate ``const`` leaves every control still named here and
+every import still resolving there, and the page is blank because the module
+never parsed. That shipped - the console served every asset and called no
+endpoint at all, and the only symptom was an absence in the log. So
+``test_ui_modules.py`` now also parses each module with Node.
+
+Three checks, then, and the same symptom behind all of them: strings, graph, and
+parse. A blank page is what any one of them failing looks like from outside, and
+none of the three is sufficient alone.
 """
 
 from __future__ import annotations
