@@ -4,16 +4,23 @@ import { $, el, setGate, toast } from '../core/dom.js';
 import { pct, stat } from '../core/format.js';
 import {
   attributionNote,
+  beliefBar,
   bounceMxChart,
   bounceReasonChart,
   bounceSourceChart,
+  cohortTable,
+  controlChart,
   cumulativeChart,
   dailyChart,
   deliverabilityChart,
+  driftChart,
   forecastChart,
   funnelChart,
   kindChart,
+  lockedList,
+  owedNote,
   replierList,
+  replyCurveChart,
   replyMixChart,
   sourceChart,
   stepChart,
@@ -76,6 +83,18 @@ export async function loadStats() {
   // What kind of bounce problem this is, which the rate alone cannot say.
   $('st-bounce-reason').replaceChildren(bounceReasonChart(data.by_bounce_reason));
   $('st-bounce-mx').replaceChildren(bounceMxChart(data.by_bounce_mx));
+
+  // The models. Computed server-side under the same three filters as every
+  // count above, so the curve, the chart and the posterior describe exactly the
+  // slice the tables do rather than quietly describing everything.
+  const models = data.models || {};
+  $('st-reply-curve').replaceChildren(replyCurveChart(models.reply_curve));
+  $('st-owed').replaceChildren(owedNote(models.still_owed));
+  $('st-belief').replaceChildren(beliefBar(models.reply_rate));
+  $('st-control').replaceChildren(controlChart(models.bounce_control));
+  $('st-drift').replaceChildren(driftChart(models.bounce_control));
+  $('st-cohorts').replaceChildren(cohortTable(models.cohorts));
+  $('st-locked').replaceChildren(lockedList(models.locked));
   $('st-source-chart').replaceChildren(sourceChart(data.by_source));
   $('st-bounce-source').replaceChildren(
     bounceSourceChart(data.by_source, threshold));

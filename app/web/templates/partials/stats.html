@@ -96,6 +96,122 @@
         </details>
       </div>
 
+      <!-- Everything above this point counts what happened. Everything below it
+           estimates something: a curve fitted to incomplete observations, limits
+           derived from a process, a rate reported as a range. They are separated
+           deliberately, and each says on the page what it is doing, because a
+           chart with a confidence band invites more trust than a bar chart and
+           has to earn it. -->
+      <h2 class="mt-5">What the numbers imply</h2>
+      <p class="note">The panels above count what happened. These estimate what
+         it means — and each says how, and where it stops being able to tell you
+         anything.</p>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>When replies arrive</h2>
+          <p class="note">Most people written to have not replied
+             <em>yet</em>, and "yet" is a different length for each of them:
+             somebody contacted this morning has had hours, somebody contacted a
+             fortnight ago has had a fortnight. Averaging only the people who
+             replied ignores everyone else; counting everyone else as a refusal
+             pretends those two are the same observation.</p>
+          <p class="note">This curve keeps both. Every recipient counts for
+             exactly as long as they have genuinely been waiting, then drops out
+             without being scored as a no — which is why the number still in play
+             falls partway along as a recent batch ages out. The line steps
+             rather than slopes because nothing happens between replies, and a
+             smooth curve would draw arrivals that never occurred.</p>
+          <div id="st-reply-curve" class="mt-3"></div>
+        </div>
+        <div class="panel">
+          <h2>Replies still owed</h2>
+          <p class="note">Every message already sent still carries some chance of
+             an answer, and how much depends entirely on how long ago it went —
+             which is what the curve beside this measures. An hour ago: nearly all
+             of that chance is still ahead. Three weeks ago: almost none of it is.</p>
+          <p class="note">Adding those up is the number below. It can never
+             exceed what the curve levels off at, because most companies never
+             reply at all — assuming everyone eventually does would turn a 3%
+             reply rate into a promise of two hundred.</p>
+          <div id="st-owed" class="mt-3"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>What the reply rate actually is</h2>
+        <p class="note">A percentage taken from a handful of replies claims a
+           precision it does not have. What the evidence supports is a range, and
+           the range is wide — so it is shown as one, with the single number
+           marked inside it rather than standing alone.</p>
+        <p class="note">The estimate sits a little off the plain fraction on
+           purpose. It barely moves a rate with thousands of messages behind it
+           and moves a thin one noticeably, which is the point: at zero replies
+           from twenty-five, the plain fraction says "0%" and this says "probably
+           under 10%, and nothing has ruled out 5%". The second is true; the first
+           only looks precise.</p>
+        <div id="st-belief" class="mt-3"></div>
+      </div>
+
+      <div class="dash-row">
+        <div class="panel">
+          <h2>Is the bounce rate stable</h2>
+          <p class="note">The guard compares the rate to one fixed line, which
+             answers only "are we over?". This asks a different question: does
+             today look like the other days?</p>
+          <p class="note">The limits are recomputed from each day's own sample,
+             and that is the whole idea — two bounces from ten and twenty from a
+             hundred are both 20%, and only the second is evidence of anything.
+             Light days get wide limits, heavy days narrow ones. A point outside
+             them is a day that does not belong with the rest, which is a
+             stronger statement than "above 5%" and a more useful one. Run rules
+             catch what no line can: nine days each slightly high never cross
+             anything, and are a process that has moved.</p>
+          <div id="st-control" class="mt-3"></div>
+        </div>
+        <div class="panel">
+          <h2>Is it drifting</h2>
+          <p class="note">The same days, smoothed. Each point is a fifth of
+             today and four fifths of everything before it, so one bad day barely
+             registers and four in a row move it a long way.</p>
+          <p class="note">A day-by-day chart needs roughly forty-four days to
+             notice a small sustained shift. This needs about ten. That gap is
+             the difference between watching a list decay and being told about it
+             afterwards — and it is the instrument that would have seen the
+             bounce rate climbing before the guard stopped the campaign.</p>
+          <div id="st-drift" class="mt-3"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Day by day, as cohorts</h2>
+        <p class="note">Each day's sending followed through to what it produced.
+           A single lifetime rate cannot tell a list that is getting worse from
+           one bad afternoon; reading down this column can. A rising bounce rate
+           is a list problem, one bad row is one bad file.</p>
+        <div id="st-cohorts" class="mt-3"></div>
+      </div>
+
+      <!-- Shown rather than quietly omitted. "There is no model for this" and
+           "this needs thirty replies and you have four" are different statements,
+           and only the second tells you what to do about it. -->
+      <div class="panel">
+        <h2>Not enough evidence yet</h2>
+        <p class="note">Two things this could answer and cannot, with the exact
+           amount of evidence that would change that.</p>
+        <p class="note">A model that predicts <em>which</em> addresses reply needs
+           roughly ten replies for every factor it weighs, and the count that
+           matters is replies, not messages sent — three factors means thirty
+           replies, however many thousand messages that takes. A day-of-week
+           pattern needs about a dozen sending days before it can be told apart
+           from chance. Fitting either one early does not produce a weak answer;
+           it produces a confident-looking chart built from noise, which is worse
+           than this panel.</p>
+        <div id="st-locked" class="mt-3"></div>
+      </div>
+
+      <h2 class="mt-5">The rest</h2>
+
       <div class="panel">
         <h2>How far through the list</h2>
         <p class="note">Contacted so far against everyone extracted — the

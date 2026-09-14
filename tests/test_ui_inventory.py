@@ -76,7 +76,11 @@ CONTROLS = {
     "blocklist": ["b-pattern", "b-reason", "b-add", "b-import"],
     "stats": ["st-campaign", "st-period", "st-step", "st-apply", "st-scope",
               "st-funnel", "st-cumulative", "st-source-chart", "st-steps",
-              "st-status", "st-controls", "st-pause", "st-resume", "st-stop"],
+              "st-status", "st-controls", "st-pause", "st-resume", "st-stop",
+              # The estimated panels. Everything above counts what happened;
+              # these say what it implies, and each carries its own limits.
+              "st-reply-curve", "st-owed", "st-belief", "st-control",
+              "st-drift", "st-cohorts", "st-locked"],
     "settings": ["set-smtp", "set-notify", "set-extract", "set-export", "set-suppression",
                  "set-save-suppression"],
     "global": ["kill", "health", "palette-open"],
@@ -1180,3 +1184,76 @@ class TestTheMessageIsScoredToo:
             assert "linter" not in path.read_text(encoding="utf-8"), (
                 f"{path.name} consults the message score - it is advice, not a gate"
             )
+
+
+class TestTheEstimatedPanelsExplainThemselves:
+    """A chart with a confidence band invites more trust than a bar chart does,
+    and has to earn it.
+
+    Everything above these panels counts what happened. These estimate what it
+    means, which is a different kind of claim - so each one states on the page
+    what it is doing, what it is built from, and where it stops being able to
+    tell you anything. A reader who cannot tell a measurement from a model will
+    act on the model as though it were one.
+    """
+
+    def _panel(self, heading: str) -> str:
+        body = HTML.split(f"<h2>{heading}</h2>", 1)[1].split("</div>", 1)[0]
+        return " ".join(body.split())
+
+    def test_the_reply_curve_explains_censoring(self) -> None:
+        """The one idea a reader must have to read the chart at all: people who
+        have not replied yet are still counted, and for how long."""
+        panel = self._panel("When replies arrive")
+        assert "not replied" in panel and "yet" in panel
+        assert "refusal" in panel, "the mistake it avoids is not named"
+
+    def test_the_owed_panel_says_it_cannot_exceed_the_plateau(self) -> None:
+        """Otherwise the obvious reading is that everyone eventually replies,
+        which would turn a 3% reply rate into a promise of two hundred."""
+        panel = self._panel("Replies still owed")
+        assert "never reply" in panel
+
+    def test_the_rate_panel_justifies_not_showing_a_bare_percentage(self) -> None:
+        panel = self._panel("What the reply rate actually is")
+        assert "range" in panel
+        assert "0%" in panel, "the zero-replies case is what earns the whole approach"
+
+    def test_the_control_chart_explains_why_the_limits_move(self) -> None:
+        """Limits that change per day look like a bug unless the reason is
+        stated: ten messages say much less than a hundred."""
+        panel = self._panel("Is the bounce rate stable")
+        assert "two bounces from ten" in panel.lower() or "from ten" in panel
+        assert "recomputed" in panel
+
+    def test_the_drift_panel_gives_the_number_that_justifies_it(self) -> None:
+        """Without "forty-four days against ten" this is just a second line on
+        the same data."""
+        panel = self._panel("Is it drifting")
+        assert "forty-four" in panel and "ten" in panel
+
+    def test_the_locked_panel_says_what_would_unlock_each_model(self) -> None:
+        """"There is no model for this" and "this needs thirty replies and you
+        have four" are different statements, and only the second is actionable."""
+        panel = self._panel("Not enough evidence yet")
+        assert "replies, not messages" in panel
+        assert "noise" in panel, "the reason for not fitting it anyway is missing"
+
+    @pytest.mark.parametrize("container", [
+        "st-reply-curve", "st-owed", "st-belief",
+        "st-control", "st-drift", "st-cohorts", "st-locked",
+    ])
+    def test_every_estimated_panel_is_rendered(self, container: str) -> None:
+        assert f"$('{container}')" in JS
+
+    def test_the_models_come_from_the_filtered_endpoint(self) -> None:
+        """Not from `/dashboard`, which knows nothing about the three filters -
+        the mistake that once left the charts showing everything while the tables
+        below them narrowed."""
+        assert "data.models" in JS
+
+    def test_the_new_chart_styles_exist(self) -> None:
+        """A chart referencing a class the stylesheet does not define renders
+        invisibly and fails nothing."""
+        for name in (".c-band", ".c-limit", ".c-dot"):
+            assert name in CSS, f"{name} is used by a chart and not styled"

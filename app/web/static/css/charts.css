@@ -110,3 +110,28 @@
   stroke-width: 1;
   stroke-dasharray: 4 3;
 }
+
+
+/* The estimated charts: a curve with a band, limits that move per day, a point
+   with an interval around it.
+
+   The band is deliberately faint. It is the widest part of these charts and the
+   least certain thing on them, and drawn at the weight of a data series it would
+   read as the finding rather than as the doubt around one. */
+.c-band {
+  fill: var(--accent);
+  opacity: 0.13;
+  stroke: none;
+}
+
+/* A limit is not a measurement. Dashed for the same reason `.c-threshold` is -
+   so a reader can see at a glance which lines are data and which are the rules
+   the data is being judged against. */
+.c-limit {
+  stroke: var(--text-3);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  fill: none;
+}
+
+.c-dot { fill: var(--accent); }
