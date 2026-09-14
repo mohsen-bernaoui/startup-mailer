@@ -1088,6 +1088,120 @@ def bounces_by_reason(
     ]
 
 
+def reply_observations(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> tuple[list[tuple[float, bool]], list[float]]:
+    """``(observations, still_waiting)`` in hours, for the reply curve.
+
+    Every message sent is one observation. For the ones that were answered the
+    clock stops at the reply; for the rest it stops *now*, and those are the
+    censored ones - not refusals, just people who have not replied yet. The
+    distinction is the whole reason a survival estimator is used here rather than
+    a rate.
+
+    ``still_waiting`` is the elapsed time of the unanswered ones on their own,
+    because ``still_to_come`` needs to ask of each "how much of the curve has
+    this person not yet had a chance to move through?".
+
+    Automatic replies are not answers and do not stop the clock. An
+    out-of-office proves the address works and tells you nothing about whether
+    the company will write back, so those recipients stay under observation.
+
+    Timed from the **most recent** message, not the first. A follow-up is a
+    fresh chance at a reply, and measuring from first contact instead puts
+    somebody written to again this morning three weeks along the curve - past
+    every point where a reply has ever been seen, contributing nothing to what
+    is still expected. That is how a batch of fifty follow-ups sent hours ago
+    came out as zero replies owed.
+    """
+    # Each reply timed against the message it actually answers, which
+    # `Reply.send_id` names - so a reply to a follow-up is measured from that
+    # follow-up rather than from a first message three weeks earlier.
+    answered: dict[int, float] = {}
+    for recipient_id, replied_at, sent_at in session.execute(
+        select(Send.recipient_id, Reply.received_at, Send.sent_at)
+        .join(Reply, Reply.send_id == Send.id)
+        .where(Reply.kind != ReplyKind.AUTO.value, *send_filters(
+            days=days, campaign_id=campaign_id, step=step))
+    ).all():
+        if replied_at is None or sent_at is None:
+            continue
+        hours = (replied_at - sent_at).total_seconds() / 3600
+        # A reply cannot predate its send. Migration 0011 put the two timestamps
+        # on one clock, so anything still negative is a reply matched to the
+        # wrong message by the recency fallback - dropped rather than allowed to
+        # bend the curve backwards.
+        if hours < 0:
+            continue
+        # Their quickest answer, if a company somehow answered twice.
+        previous = answered.get(int(recipient_id))
+        answered[int(recipient_id)] = min(previous, hours) if previous else hours
+
+    now = datetime.now()
+    observations: list[tuple[float, bool]] = []
+    waiting: list[float] = []
+
+    for recipient_id, sent_at in session.execute(
+        select(Send.recipient_id, func.max(Send.sent_at))
+        .where(Send.status == SendStatus.SENT.value, *send_filters(
+            days=days, campaign_id=campaign_id, step=step))
+        .group_by(Send.recipient_id)
+    ).all():
+        if sent_at is None:
+            continue
+        replied = answered.get(int(recipient_id))
+        if replied is not None:
+            observations.append((round(replied, 3), True))
+            continue
+        hours = (now - sent_at).total_seconds() / 3600
+        if hours >= 0:
+            observations.append((round(hours, 3), False))
+            waiting.append(round(hours, 3))
+
+    return (observations, waiting)
+
+
+def daily_outcomes(
+    session: Session,
+    *,
+    days: int | None = None,
+    campaign_id: int | None = None,
+    step: int | None = None,
+) -> list[tuple[str, int, int, int]]:
+    """``(day, contacted, bounced, replied)`` per sending day, oldest first.
+
+    The subgroups the control chart reads and the rows the cohort table shows.
+    Contacted counts people reached that day - sent plus bounced, the same
+    denominator every other rate here divides by, so the chart and the screens
+    cannot disagree about what a day's bounce rate was.
+    """
+    day = func.date(Send.sent_at)
+    rows = session.execute(
+        select(
+            day,
+            func.count(func.distinct(Send.recipient_id)),
+            func.count(func.distinct(
+                case((Send.status == SendStatus.BOUNCED.value, Send.recipient_id))
+            )),
+            func.count(func.distinct(
+                case((Recipient.status == RecipientStatus.REPLIED.value, Send.recipient_id))
+            )),
+        )
+        .join(Recipient, Recipient.id == Send.recipient_id)
+        .where(
+            Send.status.in_((SendStatus.SENT.value, SendStatus.BOUNCED.value)),
+            *send_filters(days=days, campaign_id=campaign_id, step=step),
+        )
+        .group_by(day)
+        .order_by(day)
+    ).all()
+    return [(str(d), int(c), int(b), int(r)) for d, c, b, r in rows]
+
+
 def followup_sends_today(session: Session, day: date) -> int:
     """Messages sent today that were follow-ups rather than campaign sends.
 

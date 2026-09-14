@@ -1211,3 +1211,150 @@ class TestAreTheFollowUpsWorthIt:
 
         assert "bounce_rate" in rows["initial"]
         assert rows["initial"]["bounced"] == 0
+
+
+class TestWhatTheModelsAreFed:
+    """The queries behind the curve and the control chart.
+
+    The maths is tested against worked examples in `test_analysis.py`. What is
+    tested here is the harder half: that the right observations reach it, with
+    the right clocks, and that nobody who has simply not replied *yet* is
+    recorded as a refusal.
+    """
+
+    def _wrote_to(self, session, email: str, hours_ago: float, step: int = 0):  # type: ignore[no-untyped-def]
+        from datetime import timedelta
+
+        local, domain = email.split("@")
+        recipient = session.query(Recipient).filter(Recipient.email == email).first()
+        if recipient is None:
+            recipient = Recipient(
+                email=email, domain=domain, local_part=local,
+                quality="clean", status=RecipientStatus.SENT.value,
+            )
+            session.add(recipient)
+            session.flush()
+        send = Send(
+            recipient_id=recipient.id, step=step, status=SendStatus.SENT.value,
+            sent_at=datetime.now() - timedelta(hours=hours_ago),
+            message_id=f"<{email}-{step}@t>",
+        )
+        session.add(send)
+        session.flush()
+        return recipient, send
+
+    def _answered(self, session, recipient, send, hours_after: float, kind: str):  # type: ignore[no-untyped-def]
+        from datetime import timedelta
+
+        from app.db.models import Reply
+
+        session.add(Reply(
+            recipient_id=recipient.id, send_id=send.id, from_email=recipient.email,
+            message_id=f"<reply-{recipient.email}-{send.step}@theirs>",
+            received_at=send.sent_at + timedelta(hours=hours_after), kind=kind,
+        ))
+        recipient.status = RecipientStatus.REPLIED.value
+        session.flush()
+
+    def test_someone_who_has_not_replied_yet_is_censored_not_refused(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The distinction the whole survival model rests on. Counting them as
+        refusals understates the rate; dropping them overstates it."""
+        from app.db.repositories import reply_observations
+
+        with app_db.session_scope() as session:
+            self._wrote_to(session, "quiet@one.tn", hours_ago=5)
+            observations, waiting = reply_observations(session)
+
+        assert observations == [(pytest.approx(5.0, abs=0.1), False)]
+        assert waiting == [pytest.approx(5.0, abs=0.1)]
+
+    def test_a_reply_is_timed_from_the_message_it_answers(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Not from first contact. `Reply.send_id` names the message, and a
+        reply to a follow-up measured from an initial three weeks earlier is a
+        three-week latency that never happened."""
+        from app.db.models import ReplyKind
+        from app.db.repositories import reply_observations
+
+        with app_db.session_scope() as session:
+            recipient, _initial = self._wrote_to(session, "slow@two.tn", hours_ago=500)
+            _, followup = self._wrote_to(session, "slow@two.tn", hours_ago=10, step=1)
+            self._answered(session, recipient, followup, 2.0, ReplyKind.INTEREST.value)
+            observations, _ = reply_observations(session)
+
+        assert observations == [(pytest.approx(2.0, abs=0.05), True)], (
+            "measured from the wrong message"
+        )
+
+    def test_the_clock_for_the_unanswered_runs_from_their_latest_message(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """A follow-up is a fresh chance at a reply. Timing from first contact
+        puts somebody written to again this morning three weeks along the curve,
+        past every point a reply has ever been seen - which is how a batch of
+        fifty follow-ups came out as zero replies still owed."""
+        from app.db.repositories import reply_observations
+
+        with app_db.session_scope() as session:
+            self._wrote_to(session, "chased@three.tn", hours_ago=400)
+            self._wrote_to(session, "chased@three.tn", hours_ago=3, step=1)
+            _, waiting = reply_observations(session)
+
+        assert waiting == [pytest.approx(3.0, abs=0.1)], "the follow-up did not reset the clock"
+
+    def test_an_automatic_reply_does_not_stop_the_clock(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """An out-of-office proves the address works and says nothing about
+        whether the company will write back."""
+        from app.db.models import ReplyKind
+        from app.db.repositories import reply_observations
+
+        with app_db.session_scope() as session:
+            recipient, send = self._wrote_to(session, "robot@four.tn", hours_ago=9)
+            self._answered(session, recipient, send, 0.1, ReplyKind.AUTO.value)
+            observations, waiting = reply_observations(session)
+
+        assert observations == [(pytest.approx(9.0, abs=0.1), False)]
+        assert waiting, "an auto-reply retired them from the risk set"
+
+    def test_a_reply_that_predates_its_send_is_dropped(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Migration 0011 put the two timestamps on one clock, so a negative
+        latency now means the recency fallback matched the wrong message. It is
+        dropped rather than allowed to bend the curve backwards."""
+        from datetime import timedelta
+
+        from app.db.models import Reply, ReplyKind
+        from app.db.repositories import reply_observations
+
+        with app_db.session_scope() as session:
+            recipient, send = self._wrote_to(session, "impossible@five.tn", hours_ago=4)
+            session.add(Reply(
+                recipient_id=recipient.id, send_id=send.id, from_email=recipient.email,
+                message_id="<backwards@theirs>",
+                received_at=send.sent_at - timedelta(hours=2),
+                kind=ReplyKind.INTEREST.value,
+            ))
+            session.flush()
+            observations, _ = reply_observations(session)
+
+        assert observations == [(pytest.approx(4.0, abs=0.1), False)]
+
+    def test_the_daily_subgroups_match_the_rates_elsewhere(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The control chart must divide by the same denominator the rest of the
+        screen does, or it will draw limits around a number no table shows."""
+        from app.db.repositories import daily_outcomes, send_stats
+
+        with app_db.session_scope() as session:
+            self._wrote_to(session, "a@six.tn", hours_ago=2)
+            self._wrote_to(session, "b@six.tn", hours_ago=2)
+            days = daily_outcomes(session)
+            stats = send_stats(session)
+
+        assert sum(n for _, n, _, _ in days) == stats["contacted"]
+
+    def test_it_narrows_with_the_filters(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.db.repositories import daily_outcomes, reply_observations
+
+        with app_db.session_scope() as session:
+            self._wrote_to(session, "initial@seven.tn", hours_ago=5)
+            self._wrote_to(session, "chased@seven.tn", hours_ago=5, step=1)
+
+            assert len(reply_observations(session)[0]) == 2
+            assert len(reply_observations(session, step=0)[0]) == 1
+            assert sum(n for _, n, _, _ in daily_outcomes(session, step=0)) == 1

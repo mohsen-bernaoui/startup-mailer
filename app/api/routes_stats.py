@@ -10,8 +10,10 @@ from typing import Any
 from fastapi import APIRouter, Response
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import blocklist
+from app.analysis import bayes, spc, survival
 from app.api.deps import SessionDep, SettingsDep, runtime
 from app.campaigns import service
 from app.campaigns.schedule import WARMUP_LADDER, warmup_quota
@@ -21,6 +23,7 @@ from app.db.repositories import (
     bounce_forecast,
     campaign_progress,
     daily_activity,
+    daily_outcomes,
     followup_counts,
     followup_sends_today,
     last_event,
@@ -30,6 +33,7 @@ from app.db.repositories import (
     recent_events,
     recent_replies,
     recipients_by_status,
+    reply_observations,
     running_campaign,
     send_stats,
     sending_days_before,
@@ -72,6 +76,12 @@ def stats(
     limits = HealthLimits()
     return {
         **send_stats(session, days=days or None, campaign_id=campaign_id, step=step),
+        # The models, under the same filters as the counts above them - so the
+        # curve, the control chart and the posterior all describe exactly the
+        # slice the tables do, rather than quietly describing everything.
+        "models": _models(
+            session, days=days or None, campaign_id=campaign_id, step=step
+        ),
         # The rate that pauses every campaign, and the sample it needs before it
         # will act. A deliverability chart without them draws a percentage
         # against nothing; the threshold is the only reason the number matters,
@@ -94,6 +104,132 @@ def stats(
         "forecast": bounce_forecast(session, limits),
         "auto_resume": settings.auto_resume_enabled,
     }
+
+
+#: Sends a reply-propensity model would need before it could be fitted.
+#:
+#: The events-per-variable rule counts **outcome events**, not sample size: ten
+#: per predictor, and the events here are replies. Three predictors - address
+#: kind, source file, message step - therefore need thirty replies, which at the
+#: rate this list actually runs at is about a thousand messages.
+REPLY_MODEL_PREDICTORS = 3
+EVENTS_PER_PREDICTOR = 10
+
+#: Sending days a day-of-week model would need: `m + 5` for a weekly period,
+#: after Hyndman & Kostenko (2007).
+SEASONAL_DAYS_NEEDED = 12
+
+
+def _models(session: Session, **filters: Any) -> dict[str, Any]:
+    """Everything the Stats screen shows that is a model rather than a count.
+
+    Assembled in one place so each piece is computed from the same filtered view
+    as the tables above it - the property `send_filters` exists to guarantee, and
+    the reason a statistic added here is correct by default.
+    """
+    observations, waiting = reply_observations(session, **filters)
+    curve = survival.kaplan_meier(observations)
+    days = daily_outcomes(session, **filters)
+
+    contacted = len(observations)
+    replied = sum(1 for _, event in observations if event)
+    belief = bayes.posterior(replied, contacted)
+    expected, owed_low, owed_high = survival.still_to_come(curve, waiting)
+
+    points, centre = spc.control_chart([(d, n, b) for d, n, b, _ in days])
+    drift = spc.ewma([(d, n, b) for d, n, b, _ in days])
+
+    return {
+        "reply_curve": {
+            "steps": [
+                {"hours": s.hours, "replied_by": s.replied_by, "low": s.low,
+                 "high": s.high, "at_risk": s.at_risk, "replied": s.replied}
+                for s in curve
+            ],
+            "median_hours": survival.median_wait(curve),
+            "observed": contacted,
+            "events": replied,
+            "within_24h": round(survival.replied_by(curve, 24), 4),
+            "within_7d": round(survival.replied_by(curve, 24 * 7), 4),
+        },
+        "reply_rate": {
+            "observed": belief.observed,
+            "mean": belief.mean,
+            "low": belief.low,
+            "high": belief.high,
+            "events": belief.events,
+            "trials": belief.trials,
+            # What the rate implies for work not yet done, which is the only
+            # forward-looking thing a rate can honestly say.
+            "next_500": bayes.expected_from(replied, contacted, 500),
+        },
+        "still_owed": {
+            "expected": expected,
+            "low": owed_low,
+            "high": owed_high,
+            "waiting": len(waiting),
+        },
+        "bounce_control": {
+            "centre": centre,
+            "points": [
+                {"label": p.label, "sample": p.sample, "events": p.events,
+                 "rate": p.rate, "upper": p.upper, "lower": p.lower,
+                 "trustworthy": p.trustworthy, "signal": p.signal}
+                for p in points
+            ],
+            "drift": [
+                {"label": d.label, "value": d.value, "upper": d.upper,
+                 "lower": d.lower, "alarming": d.alarming}
+                for d in drift
+            ],
+            "min_expected": spc.MIN_EXPECTED_EVENTS,
+        },
+        "cohorts": [
+            {"day": d, "contacted": n, "bounced": b, "replied": r,
+             "bounce_rate": round(b / n, 4) if n else 0.0,
+             "reply_rate": round(r / n, 4) if n else 0.0}
+            for d, n, b, r in days
+        ],
+        # What cannot be fitted yet, and exactly what would unlock it. The
+        # alternative is fitting it anyway and drawing a confident line through
+        # six events.
+        "locked": _locked(replied, len(days), belief.mean),
+    }
+
+
+def _locked(replies: int, sending_days: int, rate: float) -> list[dict[str, Any]]:
+    """Models the data cannot support, with the threshold that changes that."""
+    needed_replies = REPLY_MODEL_PREDICTORS * EVENTS_PER_PREDICTOR
+    sends_for_replies = int((needed_replies - replies) / rate) if rate > 0 else 0
+    return [
+        {
+            "name": "Which kind of address replies",
+            "why": (
+                f"A model with {REPLY_MODEL_PREDICTORS} inputs needs "
+                f"{needed_replies} replies to fit without inventing its own "
+                "answer. The rule counts replies, not messages."
+            ),
+            "have": replies,
+            "need": needed_replies,
+            "unlocks": (
+                f"about {sends_for_replies:,} more messages at the current rate"
+                if sends_for_replies > 0 else "now"
+            ),
+        },
+        {
+            "name": "Best day of the week to send",
+            "why": (
+                f"A weekly pattern needs {SEASONAL_DAYS_NEEDED} sending days "
+                "before it can be told apart from noise."
+            ),
+            "have": sending_days,
+            "need": SEASONAL_DAYS_NEEDED,
+            "unlocks": (
+                f"{SEASONAL_DAYS_NEEDED - sending_days} more sending days"
+                if sending_days < SEASONAL_DAYS_NEEDED else "now"
+            ),
+        },
+    ]
 
 
 @router.get("/defaults")
