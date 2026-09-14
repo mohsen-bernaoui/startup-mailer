@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from email.message import Message
 from email.utils import parseaddr, parsedate_to_datetime
 from hashlib import sha1
@@ -43,7 +43,7 @@ from app.inbox.client import (
 )
 from app.logging import get_logger
 from app.sending import followups
-from app.settings import Settings
+from app.settings import Settings, get_settings
 
 log = get_logger(__name__)
 
@@ -426,13 +426,26 @@ def _answered_send(
     return recent, BY_RECENT if recent is not None else ""
 
 
-def _received_at(message: Message) -> datetime:
-    """The message's own Date, falling back to now.
+def _received_at(message: Message, settings: Settings | None = None) -> datetime:
+    """The message's own Date, falling back to now - in **local** wall-clock.
 
     From the header rather than the clock, for the same reason the reconciler
     takes it from the header: a reply read three days late did not arrive today,
     and stamping it now would put it out of order with the send it answers.
+
+    Local, because every other timestamp in this schema is. This used to convert
+    to UTC and drop the offset, while `Send.sent_at` stores local wall-clock via
+    `models._now` - two time bases in one column type, and the column gives no
+    hint which. Every send-to-reply duration was therefore wrong by the offset,
+    which on Africa/Tunis is a full hour: an auto-reply that arrived in seconds
+    measured as **minus one hour**, and the replies list on the dashboard has
+    been an hour out since the day it shipped.
+
+    Naive on purpose, matching `models._now`. The column is `DateTime` without a
+    timezone, so an aware value would be silently truncated on the way in - the
+    exact silence that hid this.
     """
+    zone = (settings or get_settings()).timezone
     raw = str(message.get("Date", "")).strip()
     if raw:
         try:
@@ -440,8 +453,13 @@ def _received_at(message: Message) -> datetime:
         except (TypeError, ValueError):
             parsed = None
         if parsed is not None:
-            return parsed.astimezone(UTC).replace(tzinfo=None)
-    return datetime.now(UTC).replace(tzinfo=None)
+            # A `Date` header without an offset is already local by convention,
+            # and `astimezone` on a naive value would assume the *process*
+            # timezone rather than the configured one.
+            if parsed.tzinfo is None:
+                return parsed
+            return parsed.astimezone(zone).replace(tzinfo=None)
+    return datetime.now(zone).replace(tzinfo=None)
 
 
 #: Nothing older than this is searched, however long the gap.  A database whose

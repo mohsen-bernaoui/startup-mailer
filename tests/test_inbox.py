@@ -1121,3 +1121,72 @@ class TestAReplyNamesTheMessageItAnswers:
         reply = self._stored(app_db)
         assert reply.send_id == initial
         assert reply.recipient_id != other
+
+
+class TestARepliedCannotPredateItsSend:
+    """The property that found a bug five days of reading the screen did not.
+
+    `Send.sent_at` stores local wall-clock through `models._now`.
+    `Reply.received_at` stored UTC. Both columns are `DateTime` with no timezone,
+    so nothing recorded which base a value was in and every send-to-reply
+    duration was wrong by the offset - a full hour on Africa/Tunis.
+
+    Invisible while you only read the two numbers separately, and obvious the
+    moment you subtract them: an automatic reply arriving within seconds
+    measured as minus one hour.
+    """
+
+    def test_a_reply_arriving_now_is_not_in_the_past(self, app_db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        """The exact failure, reproduced. Gmail stamps `Date` with an offset; if
+        that is normalised to UTC while the send is local, the subtraction is
+        negative for anything that answers quickly - and auto-replies all do."""
+        from datetime import timedelta
+        from email.utils import format_datetime
+
+        settings = get_settings()
+        sent_at = datetime.now(settings.timezone).replace(tzinfo=None)
+        # Their clock, as a real header: the same instant, carrying its offset.
+        header = format_datetime(datetime.now(settings.timezone) + timedelta(seconds=30))
+
+        recipient_id = _contacted(app_db, REPLIER)
+        with app_db.session_scope() as session:
+            session.query(Send).filter(Send.recipient_id == recipient_id).one().sent_at = sent_at
+
+        lines = [f"From: {REPLIER}", f"To: {OWN}", "Subject: Re: Application",
+                 f"Date: {header}", "", "Out of office."]
+        _fake_mailbox(monkeypatch, [email.message_from_string("\n".join(lines))])
+        with app_db.session_scope() as session:
+            scan_replies(session, settings)
+
+        with app_db.session_scope() as session:
+            reply = session.execute(select(Reply)).scalars().one()
+            send = session.query(Send).filter(Send.recipient_id == recipient_id).one()
+            latency = (reply.received_at - send.sent_at).total_seconds()
+
+        assert latency >= 0, (
+            f"the reply lands {latency / 3600:.1f}h before the message it answers - "
+            "the two timestamps are on different clocks again"
+        )
+        assert latency < 3600, f"{latency}s is too far off for a reply sent 30s later"
+
+    def test_a_header_without_an_offset_is_taken_as_local(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Some web forms omit the offset. `astimezone` on a naive value assumes
+        the *process* timezone, which in a container is UTC and is not what the
+        rest of this schema means by a timestamp."""
+        from app.inbox.replies import _received_at
+
+        message = email.message_from_string(
+            "Date: Mon, 14 Sep 2026 10:30:00\n\nbody\n"
+        )
+        assert _received_at(message, get_settings()).hour == 10
+
+    def test_an_unreadable_date_falls_back_to_local_now(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        from app.inbox.replies import _received_at
+
+        settings = get_settings()
+        message = email.message_from_string("Date: not a date\n\nbody\n")
+        drift = abs(
+            (_received_at(message, settings)
+             - datetime.now(settings.timezone).replace(tzinfo=None)).total_seconds()
+        )
+        assert drift < 60, "the fallback is on a different clock from the rest"
