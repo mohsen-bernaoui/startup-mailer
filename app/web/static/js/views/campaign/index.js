@@ -1,7 +1,7 @@
 import { guard, onClick, submitting } from '../../core/actions.js';
 import { api } from '../../core/api.js';
 import { $, el, setGate, toast } from '../../core/dom.js';
-import { stat } from '../../core/format.js';
+import { ago, pct, stat } from '../../core/format.js';
 import { clearFieldError, fieldError } from '../../core/forms.js';
 import { funnelChart, replierList, replyMixChart } from '../../lib/charts.js';
 import { show } from '../../core/router.js';
@@ -211,6 +211,21 @@ const STATE_WORD = {
  * and a panel that animates itself in several times a minute stops being
  * information and becomes an irritant.
  */
+/* When the pause reason was written, as " on 9 Sep at 09:11 (6d ago)".
+ *
+ * Both halves, deliberately. The absolute moment is what makes the sentence
+ * after it read as a record rather than a reading; the relative one is what
+ * makes five days obvious without arithmetic. Empty when the pause predates
+ * event recording, so the sentence degrades to the wording it had before. */
+function pausedWhen(c) {
+  if (!c.paused_at) return '';
+  const at = new Date(c.paused_at);
+  const day = at.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const time = `${String(at.getHours()).padStart(2, '0')}:${
+    String(at.getMinutes()).padStart(2, '0')}`;
+  return ` on ${day} at ${time} (${ago(c.paused_at)})`;
+}
+
 export function renderStatus(c) {
   const node = $('c-status');
   if (!node) return;
@@ -231,8 +246,27 @@ export function renderStatus(c) {
     c.state === 'paused'
       ? el('p', { className: automatic ? 'bad' : 'note' },
           automatic
-            ? `Paused automatically: ${c.last_error}`
+            ? `Paused automatically${pausedWhen(c)}: ${c.last_error}`
             : 'Paused by you. Nothing is being sent.')
+      : '',
+    // What that same measurement reads *now*. The reason above is a snapshot
+    // taken when the guard fired and never recomputed, because a paused
+    // campaign never reaches the guard again - so campaign 9 sat for five days
+    // saying 6.3% while the check behind it read 2.5%, with the Stats page
+    // beside it showing the lower number and no way to tell which was true.
+    automatic && c.bounce_now
+      ? el('p', { className: 'note' },
+          `That window reads ${pct(c.bounce_now.rate)} now `
+          + `(${c.bounce_now.bounced}/${c.bounce_now.contacted} `
+          + `over the last ${c.bounce_now.window_days} days).`)
+      : '',
+    // Whether the campaign will ever start itself again. The job has computed
+    // this sentence every ten minutes all along and dropped it at `log.debug`,
+    // so "paused" looked the same whether resume was hours away or impossible.
+    automatic && c.resume_refusal
+      ? el('p', { className: 'note' },
+          `It will not resume on its own: ${c.resume_refusal}. `
+          + 'Use Resume when you want it sending again.')
       : '',
     c.state === 'paused'
       ? el('p', { className: 'note' },

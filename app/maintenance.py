@@ -483,9 +483,12 @@ class Maintenance:
             sustained = recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS)
 
             for campaign in paused:
-                why = self._auto_resume_refusal(session, campaign, limits, hourly, sustained)
+                why = auto_resume_refusal(session, campaign, limits, hourly, sustained)
                 if why:
-                    log.debug("auto_resume.refused", campaign_id=campaign.id, reason=why)
+                    # `info`, not `debug`. LOG_LEVEL is INFO, so this printed nothing
+                    # at all - a campaign refused every ten minutes for five days
+                    # left no trace anywhere, and the screen said only "paused".
+                    log.info("auto_resume.refused", campaign_id=campaign.id, reason=why)
                     continue
                 try:
                     service.resume(session, campaign, self.settings)
@@ -517,72 +520,6 @@ class Maintenance:
                 resumed.append(campaign.id)
 
         return resumed
-
-    def _auto_resume_refusal(
-        self,
-        session: Session,
-        campaign: Campaign,
-        limits: Any,
-        hourly: tuple[int, int],
-        sustained: tuple[int, int],
-    ) -> str:
-        """Why this campaign is not being resumed, or ``""`` to go ahead."""
-        from app.sending import policy
-
-        pause = self._last_pause(session, campaign.id)
-        if pause is None:
-            return "no recorded pause"
-        payload = pause.payload or {}
-
-        check = payload.get("check")
-        if check not in (policy.CHECK_HOURLY, policy.CHECK_SUSTAINED):
-            return f"pause was {check or 'unclassified'}, not a bounce guard"
-
-        # The pause we are clearing has to be the one still in force. A hand
-        # pause after an automatic one leaves the campaign paused for a reason
-        # this job knows nothing about.
-        if (campaign.last_error or "") != (payload.get("reason") or ""):
-            return "the pause reason changed since"
-
-        # Stricter than asking `should_auto_pause`, deliberately. That returns
-        # nothing both when the rate is good and when the sample is too thin to
-        # judge, and the second is not permission: a week after a pause the
-        # window can read worse than the rate that caused it and still abstain,
-        # because the sends that proved it have aged out. Releasing a campaign
-        # because its evidence expired is the false positive this guard exists
-        # to avoid.
-        state = policy.guard_state(*sustained, limits)
-        if state != policy.CLEAR:
-            return f"sustained window is {state} ({sustained[0]}/{sustained[1]})"
-
-        # And the other two checks, from the same function the worker uses, so a
-        # resume cannot disagree with the thing that would re-pause it a minute
-        # later.
-        verdict = policy.should_auto_pause(0, *hourly, limits, sustained=sustained)
-        if verdict:
-            return f"would pause again: {verdict.reason}"
-
-        # A rolling 24 hours, not a calendar date. "Once a day" read as a date
-        # allows 23:30 and 00:30 - an hour apart, and exactly the oscillation
-        # this bound exists to prevent.
-        last = last_event(session, "campaign.auto_resumed")
-        if last is not None and datetime.now() - last < timedelta(days=1):
-            return f"resumed already at {last:%Y-%m-%d %H:%M}"
-
-        return ""
-
-    def _last_pause(self, session: Session, campaign_id: int) -> Event | None:
-        """The most recent pause recorded for this campaign.
-
-        Matched on the payload rather than a foreign key because that is where
-        `service.pause` writes it, and there are a handful of these events.
-        """
-        for event in session.execute(
-            select(Event).where(Event.kind == "campaign.paused").order_by(Event.id.desc())
-        ).scalars():
-            if (event.payload or {}).get("campaign_id") == campaign_id:
-                return event
-        return None
 
     def _auto_resume_message(
         self, campaign: Campaign, limits: Any, sustained: tuple[int, int]
@@ -759,3 +696,73 @@ class Maintenance:
         for old in directory.glob("sender-*"):
             if datetime.fromtimestamp(old.stat().st_mtime) < cutoff:
                 old.unlink(missing_ok=True)
+
+
+# Module-level rather than methods: both read only the session, and the
+# campaign screen needs them to explain a pause without standing up a
+# maintenance job and a notifier it would never use.
+def auto_resume_refusal(
+    session: Session,
+    campaign: Campaign,
+    limits: Any,
+    hourly: tuple[int, int],
+    sustained: tuple[int, int],
+) -> str:
+    """Why this campaign is not being resumed, or ``""`` to go ahead."""
+    from app.sending import policy
+
+    pause = last_pause(session, campaign.id)
+    if pause is None:
+        return "no recorded pause"
+    payload = pause.payload or {}
+
+    check = payload.get("check")
+    if check not in (policy.CHECK_HOURLY, policy.CHECK_SUSTAINED):
+        return f"pause was {check or 'unclassified'}, not a bounce guard"
+
+    # The pause we are clearing has to be the one still in force. A hand
+    # pause after an automatic one leaves the campaign paused for a reason
+    # this job knows nothing about.
+    if (campaign.last_error or "") != (payload.get("reason") or ""):
+        return "the pause reason changed since"
+
+    # Stricter than asking `should_auto_pause`, deliberately. That returns
+    # nothing both when the rate is good and when the sample is too thin to
+    # judge, and the second is not permission: a week after a pause the
+    # window can read worse than the rate that caused it and still abstain,
+    # because the sends that proved it have aged out. Releasing a campaign
+    # because its evidence expired is the false positive this guard exists
+    # to avoid.
+    state = policy.guard_state(*sustained, limits)
+    if state != policy.CLEAR:
+        return f"sustained window is {state} ({sustained[0]}/{sustained[1]})"
+
+    # And the other two checks, from the same function the worker uses, so a
+    # resume cannot disagree with the thing that would re-pause it a minute
+    # later.
+    verdict = policy.should_auto_pause(0, *hourly, limits, sustained=sustained)
+    if verdict:
+        return f"would pause again: {verdict.reason}"
+
+    # A rolling 24 hours, not a calendar date. "Once a day" read as a date
+    # allows 23:30 and 00:30 - an hour apart, and exactly the oscillation
+    # this bound exists to prevent.
+    last = last_event(session, "campaign.auto_resumed")
+    if last is not None and datetime.now() - last < timedelta(days=1):
+        return f"resumed already at {last:%Y-%m-%d %H:%M}"
+
+    return ""
+
+
+def last_pause(session: Session, campaign_id: int) -> Event | None:
+    """The most recent pause recorded for this campaign.
+
+    Matched on the payload rather than a foreign key because that is where
+    `service.pause` writes it, and there are a handful of these events.
+    """
+    for event in session.execute(
+        select(Event).where(Event.kind == "campaign.paused").order_by(Event.id.desc())
+    ).scalars():
+        if (event.payload or {}).get("campaign_id") == campaign_id:
+            return event
+    return None

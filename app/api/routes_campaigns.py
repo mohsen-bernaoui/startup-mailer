@@ -19,6 +19,7 @@ from app.campaigns.schedule import ScheduleError, ScheduleRequest
 from app.campaigns.selection import resolve_selection
 from app.db.models import (
     Campaign,
+    CampaignState,
     Recipient,
     RecipientSource,
     RecipientStatus,
@@ -29,19 +30,92 @@ from app.db.repositories import (
     UNREACHABLE,
     campaign_outcome,
     campaign_progress,
+    recent_bounce_rate,
     record_event,
     source_summary,
 )
 from app.extract import manual
 from app.extract.build import SourceResult
 from app.extract.readers import UnsupportedFormat
+from app.maintenance import auto_resume_refusal, last_pause
+from app.sending import policy
 from app.sending.broadcast import MAX_SUBSCRIBERS, broadcaster
+from app.sending.scheduler import SUSTAINED_WINDOW_DAYS
 from app.sending.smtp_client import build_message, write_preview
 from app.sending.templates import approval_state, render
+from app.settings import get_settings
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 
 PREVIEW_SAMPLE_SIZE = 3
+
+
+def _rates(session: Any) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The hourly and sustained bounce windows, once per request.
+
+    Both are properties of the account rather than of any one campaign, and
+    `list_campaigns` serialises every campaign there is - so computing them
+    per row meant the same two aggregates run once for each paused campaign on
+    a list that the screen polls. `session.info` is per-request, which is
+    exactly the lifetime this answer is good for.
+    """
+    cached: tuple[tuple[int, int], tuple[int, int]] | None = session.info.get("bounce_rates")
+    if cached is None:
+        cached = (
+            recent_bounce_rate(session),
+            recent_bounce_rate(session, days=SUSTAINED_WINDOW_DAYS),
+        )
+        session.info["bounce_rates"] = cached
+    return cached
+
+
+def _paused_at(session: Any, campaign: Campaign) -> str | None:
+    """When the pause reason on this campaign was written.
+
+    The sentence is frozen at the moment the guard fired, which is correct - it
+    records the decision that was actually made. Presenting it without a date is
+    what made it read as a live measurement.
+    """
+    if campaign.state != CampaignState.PAUSED.value or not campaign.last_error:
+        return None
+    event = last_pause(session, campaign.id)
+    return event.ts.isoformat(timespec="seconds") if event else None
+
+
+def _bounce_now(session: Any, campaign: Campaign) -> dict[str, Any] | None:
+    """The sustained window as it reads *now*, for a paused campaign.
+
+    Through `recent_bounce_rate`, the same function the guard calls, so the
+    screen cannot quote a number the worker would disagree with.
+    """
+    if campaign.state != CampaignState.PAUSED.value or not campaign.last_error:
+        return None
+    bounced, contacted = _rates(session)[1]
+    return {
+        "bounced": bounced,
+        "contacted": contacted,
+        "rate": round(bounced / contacted, 4) if contacted else 0.0,
+        "window_days": SUSTAINED_WINDOW_DAYS,
+    }
+
+
+def _resume_refusal(session: Any, campaign: Campaign) -> str | None:
+    """Why auto-resume will not clear this pause, or ``None`` if it would.
+
+    The maintenance job's own function, not a second copy of the rule: two
+    implementations is how the screen would start promising a resume that the
+    worker then refuses every ten minutes in silence.
+    """
+    if campaign.state != CampaignState.PAUSED.value:
+        return None
+    if not get_settings().auto_resume_enabled:
+        return "automatic resume is switched off in .env"
+
+    hourly, sustained = _rates(session)
+    return (
+        auto_resume_refusal(session, campaign, policy.HealthLimits(), hourly, sustained)
+        or None
+    )
 
 
 def _serialise(session: Any, campaign: Campaign) -> dict[str, Any]:
@@ -61,6 +135,18 @@ def _serialise(session: Any, campaign: Campaign) -> dict[str, Any]:
         "approved_at": campaign.approved_at.isoformat() if campaign.approved_at else None,
         "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
         "last_error": campaign.last_error,
+        # A pause reason is a *snapshot*, written when the guard fired and never
+        # recomputed, because a paused campaign never reaches the guard again.
+        # Read as current it contradicts the Stats page beside it - campaign 9
+        # sat for five days saying 6.3% while the same check read 2.56%.
+        "paused_at": _paused_at(session, campaign),
+        # What that same check reads right now, so the two are never in conflict.
+        "bounce_now": _bounce_now(session, campaign),
+        # Why the auto-resume job will not clear this pause, or None when it
+        # would. It already computes this sentence every ten minutes and threw it
+        # away at `log.debug` under LOG_LEVEL=INFO, so a campaign that can never
+        # resume itself looked identical to one about to.
+        "resume_refusal": _resume_refusal(session, campaign),
         "progress": campaign_progress(session, campaign.id),
         "selections": [
             {"id": s.id, "mode": s.mode, "payload": s.payload} for s in campaign.selections

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import json
 import os
 import time
 from datetime import date, datetime, timedelta
@@ -890,3 +891,118 @@ class TestAFailingJobIsReportedOnce:
             await maintenance.dispatcher.notify("maintenance.recovered", "backup is working again")
         assert sent == ["maintenance.recovered"]
         assert "backup" not in maintenance._notified_faults
+
+
+class TestThePauseExplainsItself:
+    """A paused campaign said "Paused automatically: bounce rate 6.3% ..." and
+    nothing else, for five days, while the same check read 2.5% on the Stats
+    page beside it and the job refused to resume it every ten minutes in
+    silence.
+
+    Three separate omissions, one screen: the reason carried no date, so a
+    snapshot read as a measurement; the live number was never shown next to it;
+    and the refusal went to `log.debug` under `LOG_LEVEL=INFO`, so a campaign
+    that could never resume itself looked exactly like one about to.
+    """
+
+    @pytest.fixture
+    def client(self, app_db):  # type: ignore[no-untyped-def]
+        from fastapi.testclient import TestClient
+
+        from app.main import create_app
+
+        with TestClient(create_app()) as test_client:
+            yield test_client
+
+    def _paused(self, app_db, reason, facts, sends=(200, 4)):  # type: ignore[no-untyped-def]
+        return TestAutoResume()._paused(app_db, reason, facts, sends)
+
+    def test_it_dates_the_reason(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The sentence is frozen at the moment the guard fired - correct as a
+        record, and wrong as a reading. The date is what separates the two."""
+        campaign = self._paused(app_db, TestAutoResume.REASON, TestAutoResume.BOUNCE_PAUSE)
+        payload = client.get(f"/api/campaigns/{campaign}").json()
+
+        with app_db.session_scope() as session:
+            event = (
+                session.query(Event)
+                .filter(Event.kind == "campaign.paused")
+                .order_by(Event.id.desc())
+                .first()
+            )
+            assert payload["paused_at"] == event.ts.isoformat(timespec="seconds")
+
+    def test_it_recomputes_the_window_beside_the_frozen_one(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The reason quotes 10 of 159. The corpus is 4 of 200. Both belong on
+        the screen, and only one of them is true today."""
+        campaign = self._paused(
+            app_db, TestAutoResume.REASON, TestAutoResume.BOUNCE_PAUSE, sends=(200, 4)
+        )
+        payload = client.get(f"/api/campaigns/{campaign}").json()
+
+        assert "10/159" in payload["last_error"]
+        assert payload["bounce_now"] == {
+            "bounced": 4, "contacted": 200, "rate": 0.02, "window_days": 7,
+        }
+
+    def test_it_says_why_a_campaign_will_never_resume_itself(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Campaign 9 exactly: a pause recorded before the payload carried
+        `check`, refused twice over, for ever, with no trace anywhere."""
+        campaign = self._paused(
+            app_db,
+            TestAutoResume.REASON,
+            {"bounced": 10, "contacted": 159, "window_days": 7},
+        )
+        payload = client.get(f"/api/campaigns/{campaign}").json()
+        assert payload["resume_refusal"] == "pause was unclassified, not a bounce guard"
+
+    def test_a_campaign_that_will_resume_refuses_nothing(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The other half of the claim. A refusal shown on a campaign that is
+        about to start again is worse than no refusal at all."""
+        campaign = self._paused(app_db, TestAutoResume.REASON, TestAutoResume.BOUNCE_PAUSE)
+        payload = client.get(f"/api/campaigns/{campaign}").json()
+        assert payload["resume_refusal"] is None
+
+    def test_the_refusal_follows_the_gate_rather_than_a_second_copy(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The screen and the job read one function. Anything else is how a
+        screen starts promising a resume the worker then refuses."""
+        campaign = self._paused(
+            app_db, "5 consecutive send failures", {"check": "failures"}
+        )
+        payload = client.get(f"/api/campaigns/{campaign}").json()
+        assert payload["resume_refusal"] == "pause was failures, not a bounce guard"
+
+    def test_none_of_it_appears_on_a_campaign_that_is_not_paused(self, client, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Three keys that only ever mean something about a pause. Present and
+        null on everything else, so the frontend branches on state, not on
+        whether a key happens to exist."""
+        response = client.post("/api/campaigns", json={"name": "draft"})
+        payload = response.json()
+        assert payload["paused_at"] is None
+        assert payload["bounce_now"] is None
+        assert payload["resume_refusal"] is None
+
+    def test_the_refusal_is_logged_where_it_can_be_read(self, maintenance, app_db, capsys) -> None:  # type: ignore[no-untyped-def]
+        """`log.debug` under `LOG_LEVEL=INFO` printed nothing at all - a
+        campaign refused every ten minutes for five days left no trace.
+
+        Asserted on the emitted level rather than on the line merely existing:
+        at `debug` the line is either filtered away or labelled `debug`, and
+        both are the bug this is pinning shut.
+        """
+        self._paused(
+            app_db,
+            TestAutoResume.REASON,
+            {"bounced": 10, "contacted": 159, "window_days": 7},
+        )
+        asyncio.run(maintenance.run_auto_resume())
+
+        lines = [
+            json.loads(line)
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("{")
+        ]
+        refusals = [line for line in lines if line.get("event") == "auto_resume.refused"]
+        assert refusals, f"the refusal was not logged at all: {lines}"
+        assert refusals[0]["level"] == "info", refusals[0]
+        assert refusals[0]["reason"] == "pause was unclassified, not a bounce guard"
