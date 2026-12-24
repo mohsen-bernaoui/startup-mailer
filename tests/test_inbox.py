@@ -585,13 +585,14 @@ class TestABlipDoesNotFailAScan:
         from app.inbox import client
 
         attempts: list[int] = []
+        selected: list[bool] = []
 
         class FakeConnection:
             def login(self, *_a):  # type: ignore[no-untyped-def]
                 return None
 
-            def select(self, *_a):  # type: ignore[no-untyped-def]
-                return None
+            def select(self, _folder, readonly=False):  # type: ignore[no-untyped-def]
+                selected.append(readonly)
 
             def logout(self):  # type: ignore[no-untyped-def]
                 return None
@@ -608,6 +609,7 @@ class TestABlipDoesNotFailAScan:
         with client.mailbox(self._settings()) as connection:
             assert isinstance(connection, FakeConnection)
         assert len(attempts) == 3, "it gave up before the network came back"
+        assert selected == [True], "a scan must not mark the owner's mail as read"
 
     def test_a_real_outage_still_fails_with_the_reason(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         from app.inbox import client

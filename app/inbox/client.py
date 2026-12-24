@@ -111,7 +111,9 @@ def mailbox(settings: Settings, folder: str = "INBOX") -> Iterator[imaplib.IMAP4
     connection = _connect(settings)
     try:
         connection.login(settings.gmail_user, settings.gmail_app_password)
-        connection.select(folder)
+        # Read-only: scanning must not mark the owner's mail as read, or a reply
+        # from a company looks already dealt with in Gmail.
+        connection.select(folder, readonly=True)
         yield connection
     except imaplib.IMAP4.error as exc:
         raise ImapError(f"IMAP error: {exc}") from exc
