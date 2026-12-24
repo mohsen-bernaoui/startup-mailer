@@ -79,7 +79,8 @@ def build_test_email(template: Template, settings: Settings) -> tuple[EmailMessa
     except Exception as exc:
         raise SelfTestError(f"{type(exc).__name__}: {exc}") from exc
 
-    attachment = settings.resume_path if settings.resume_path.is_file() else None
+    resume = settings.resume_for(template.name)
+    attachment = resume if resume.is_file() else None
     body = (
         real.body
         + FOOTER_RULE
@@ -90,7 +91,7 @@ def build_test_email(template: Template, settings: Settings) -> tuple[EmailMessa
         + f"Everything above the line is exactly what {MOCK_EMAIL} would receive.\n\n"
         + f"Mock recipient : {MOCK_EMAIL}\n"
         + f"Company name   : {company_from_domain(MOCK_EMAIL.split('@')[1])!r}\n"
-        + f"CV attached    : {'yes, ' + settings.resume_path.name if attachment else 'NO'}\n"
+        + f"CV attached    : {'yes, ' + resume.name if attachment else 'NO'}\n"
         + FOOTER_RULE
         + f"Same template for a mailbox provider ({MOCK_EMAIL_NO_COMPANY}), where no\n"
         + "company name can be derived and the wording has to stand without one:\n\n"

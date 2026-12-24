@@ -129,6 +129,17 @@ def _honest_subject(subject: str, parent: str) -> str:
     return subject if parent else _RE_PREFIX.sub("", subject, count=1)
 
 
+def _first_template_name(session: Session, recipient_id: int) -> str:
+    """Name of the template the first message to this person was built from."""
+    return session.execute(
+        select(Template.name)
+        .join(Send, Send.template_id == Template.id)
+        .where(Send.recipient_id == recipient_id, Send.step == 0)
+        .order_by(Send.id)
+        .limit(1)
+    ).scalar() or ""
+
+
 class Worker:
     def __init__(self, settings: Settings, dispatcher: NotificationDispatcher) -> None:
         self.settings = settings
@@ -448,7 +459,9 @@ class Worker:
             subject=_honest_subject(rendered.subject, parent),
             body=rendered.body,
             settings=self.settings,
-            attachment=self._attachment(),
+            # The CV the first message carried, not one chosen by the reminder's
+            # own name: a reminder template is shared by every campaign.
+            attachment=self._attachment(_first_template_name(session, recipient.id)),
             message_id=token,
             in_reply_to=parent,
             references=chain,
@@ -550,11 +563,11 @@ class Worker:
         followup.cancel_reason = reason[:64]
         session.flush()
 
-    def _attachment(self) -> Path | None:
+    def _attachment(self, template_name: str) -> Path | None:
         """The CV, or ``None``.  ``is_file`` rather than ``exists`` because a
         missing bind-mount source makes Docker create a *directory* at that path,
         which passes an existence check and then fails when read."""
-        path = self.settings.resume_path
+        path = self.settings.resume_for(template_name)
         return path if path.is_file() else None
 
     def _current_campaign(self, session: Session) -> Campaign | None:
@@ -759,7 +772,7 @@ class Worker:
             subject=rendered.subject,
             body=rendered.body,
             settings=self.settings,
-            attachment=self._attachment(),
+            attachment=self._attachment(template.name),
             message_id=token,
         )
         entry.attempts += 1

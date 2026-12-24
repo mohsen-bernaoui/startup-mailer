@@ -577,13 +577,17 @@ def preview(
     if not recipients:
         raise HTTPException(status_code=400, detail="selection is empty - nothing to preview")
 
-    # is_file, not exists: a missing bind-mount source shows up as a directory.
-    attachment = settings.resume_path if settings.resume_path.is_file() else None
     shown = recipients[: payload.sample_size]
     messages = []
     index = 0
+    missing: list[str] = []
+    attached: list[str] = []
     for template in in_play:
         samples = []
+        # is_file, not exists: a missing bind-mount source shows up as a directory.
+        resume = settings.resume_for(template.name)
+        attachment = resume if resume.is_file() else None
+        (attached if attachment else missing).append(str(resume))
         for recipient in shown:
             index += 1
             rendered = render(template, recipient.email, settings)
@@ -635,10 +639,10 @@ def preview(
         # The initial message's samples, kept under the name the payload has
         # always used so nothing that reads it breaks.
         "samples": messages[0]["samples"],
-        "attachment": str(settings.resume_path) if attachment else None,
+        "attachment": attached[0] if attached else None,
         "attachment_warning": None
-        if attachment
-        else f"No CV found at {settings.resume_path} - messages would go out with no attachment.",
+        if not missing
+        else f"No CV found at {missing[0]} - messages would go out with no attachment.",
     }
 
 

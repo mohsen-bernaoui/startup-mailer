@@ -276,9 +276,10 @@ def campaign_preview(campaign_id: int, samples: int = 3) -> None:
         chosen, _ = resolve_selection(session, campaign, per_domain_cap=cap)
         if not chosen:
             raise typer.BadParameter("selection is empty")
-        attachment = settings.resume_path if settings.resume_path.is_file() else None
+        resume = settings.resume_for(template.name)
+        attachment = resume if resume.is_file() else None
         if attachment is None:
-            echo(f"! No CV at {settings.resume_path} - previews will have no attachment")
+            echo(f"! No CV at {resume} - previews will have no attachment")
         for index, recipient in enumerate(chosen[:samples], start=1):
             rendered = render(template, recipient.email, settings)
             message = build_message(

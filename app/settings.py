@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     # writable data directory made people look for it on the host, where it has
     # never existed.
     resume_path: Path = Path("/app/resume.pdf")
+    #: A second CV, attached by templates whose name starts with ``ai_``.
+    #: Unset means every template sends ``resume_path``.
+    resume_path_ai: Path | None = None
 
     # --- database ----------------------------------------------------------
     database_url: str = "postgresql+psycopg://mailer:mailer@db:5432/mailer"
@@ -215,6 +218,12 @@ class Settings(BaseSettings):
                 "Gmail suspends personal accounts for volumes near their ~500/day limit."
             )
         return value
+
+    @field_validator("resume_path_ai", mode="before")
+    @classmethod
+    def _blank_means_unset(cls, value: object) -> object:
+        # ``Path("")`` is the working directory, which would read as a broken CV.
+        return None if value == "" else value
 
     @field_validator("notify_backend")
     @classmethod
@@ -321,6 +330,13 @@ class Settings(BaseSettings):
             raise ValueError("followup_days must be positive day offsets")
         return days
 
+    def resume_for(self, template_name: str) -> Path:
+        """The CV that goes with a template.  The file's own name is what the
+        recipient sees on the attachment."""
+        if self.resume_path_ai is not None and template_name.startswith("ai_"):
+            return self.resume_path_ai
+        return self.resume_path
+
     @property
     def preview_dir(self) -> Path:
         return self.data_dir / "preview"
@@ -365,15 +381,18 @@ class Settings(BaseSettings):
         # ``is_file`` rather than ``exists``: a bind mount whose host source is
         # missing appears as a *directory*, which passes an existence check and
         # then raises IsADirectoryError when the message is assembled.
-        if not self.resume_path.exists():
-            problems.append(f"resume not found at {self.resume_path}")
-        elif not self.resume_path.is_file():
-            problems.append(
-                f"{self.resume_path} is a directory, not a file - the bind mount "
-                "source is probably missing"
-            )
-        elif self.resume_path.stat().st_size == 0:
-            problems.append(f"resume at {self.resume_path} is empty")
+        for resume in (self.resume_path, self.resume_path_ai):
+            if resume is None:
+                continue
+            if not resume.exists():
+                problems.append(f"resume not found at {resume}")
+            elif not resume.is_file():
+                problems.append(
+                    f"{resume} is a directory, not a file - the bind mount "
+                    "source is probably missing"
+                )
+            elif resume.stat().st_size == 0:
+                problems.append(f"resume at {resume} is empty")
         return problems
 
     def check_warnings(self) -> list[str]:
