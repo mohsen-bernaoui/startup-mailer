@@ -177,6 +177,53 @@ class TestFollowUps:
             assert followup.sent_at is not None
             assert followup.cancelled_at is None
 
+    def test_a_follow_up_keeps_the_subject_of_the_message_it_answers(  # type: ignore[no-untyped-def]
+        self, app_db, worker
+    ) -> None:
+        """The reminder template is shared by every campaign, so its own subject
+        would open a new conversation in the recipient's mailbox."""
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+        opening = worker.sender.delivered[0]["Subject"]
+
+        with app_db.session_scope() as session:
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.query(Followup).filter(Followup.step == 1).one().due_at = (
+                datetime.now() - timedelta(days=1)
+            )
+            for template in session.query(Template).filter(Template.step == 1):
+                template.subject = "Re: something else"
+        worker._tick()
+
+        assert worker.sender.delivered[1]["Subject"] == f"Re: {opening}"
+
+    def test_a_hand_scheduled_last_email_sends_with_one_reminder_configured(  # type: ignore[no-untyped-def]
+        self, app_db, worker
+    ) -> None:
+        """``FOLLOWUP_DAYS=7`` schedules one reminder.  A step-2 row added by hand
+        for an older contact must still go out."""
+        worker.settings.followup_days = "7"
+        with app_db.session_scope() as session:
+            _seed(session)
+        worker._tick()
+
+        with app_db.session_scope() as session:
+            assert [f.step for f in session.query(Followup)] == [1]
+            session.query(Campaign).one().state = CampaignState.DONE.value
+            session.add(
+                Followup(
+                    recipient_id=session.query(Followup).one().recipient_id,
+                    step=2,
+                    due_at=datetime.now() - timedelta(days=1),
+                )
+            )
+        worker._tick()
+
+        assert len(worker.sender.delivered) == 2
+        with app_db.session_scope() as session:
+            assert session.query(Followup).filter(Followup.step == 2).one().sent_at
+
     def test_the_blacklist_stops_a_follow_up(self, app_db, worker) -> None:  # type: ignore[no-untyped-def]
         """Blacklisting means never contacted - including by a follow-up that was
         scheduled before the address was blacklisted."""

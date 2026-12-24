@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import random
 import re
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from email.utils import make_msgid
 from pathlib import Path
@@ -129,15 +130,15 @@ def _honest_subject(subject: str, parent: str) -> str:
     return subject if parent else _RE_PREFIX.sub("", subject, count=1)
 
 
-def _first_template_name(session: Session, recipient_id: int) -> str:
-    """Name of the template the first message to this person was built from."""
+def _first_template(session: Session, recipient_id: int) -> Template | None:
+    """The template the first message to this person was built from."""
     return session.execute(
-        select(Template.name)
+        select(Template)
         .join(Send, Send.template_id == Template.id)
         .where(Send.recipient_id == recipient_id, Send.step == 0)
         .order_by(Send.id)
         .limit(1)
-    ).scalar() or ""
+    ).scalar()
 
 
 class Worker:
@@ -441,8 +442,10 @@ class Worker:
             self._cancel_followup(session, followup, reason)
             return 1.0
 
+        first = _first_template(session, recipient.id)
         try:
             rendered = render(template, recipient.email, self.settings)
+            opening = render(first, recipient.email, self.settings) if first else None
         except Exception as exc:
             self._cancel_followup(session, followup, f"template error: {exc}"[:64])
             log.warning("followup.template_error", template=template.name, error=str(exc))
@@ -454,6 +457,12 @@ class Worker:
         # there. Now it groups with the message it follows.
         token = make_msgid(domain=self.settings.gmail_user.split("@")[-1] or "localhost")
         parent, chain = thread_of(session, recipient.id)
+        if parent and opening:
+            # A follow-up template is shared by every campaign, and mail clients
+            # open a new conversation when the subject changes, headers or not.
+            rendered = replace(
+                rendered, subject="Re: " + _RE_PREFIX.sub("", opening.subject, count=1)
+            )
         message = build_message(
             to=recipient.email,
             subject=_honest_subject(rendered.subject, parent),
@@ -461,7 +470,7 @@ class Worker:
             settings=self.settings,
             # The CV the first message carried, not one chosen by the reminder's
             # own name: a reminder template is shared by every campaign.
-            attachment=self._attachment(_first_template_name(session, recipient.id)),
+            attachment=self._attachment(first.name if first else ""),
             message_id=token,
             in_reply_to=parent,
             references=chain,
