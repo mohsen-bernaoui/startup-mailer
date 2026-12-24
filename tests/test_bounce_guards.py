@@ -403,6 +403,15 @@ class TestTheEvidenceGate:
             self._sent(session, "named.person", 100, 8)
             assert stopped_kinds(session) == {}
 
+    def test_a_list_bad_everywhere_stops_nothing(self, app_db) -> None:  # type: ignore[no-untyped-def]
+        """Every kind over the line used to empty every queue for good."""
+        from app.campaigns.selection import stopped_kinds
+
+        with app_db.session_scope() as session:
+            for local in ("contact", "rh", "named.person"):
+                self._sent(session, local, MIN_KIND_SAMPLE, 10)
+            assert stopped_kinds(session) == {}
+
     def test_the_selection_reports_what_it_held_back(self, app_db) -> None:  # type: ignore[no-untyped-def]
         """A gate that silently removed a third of a queue would be
         indistinguishable from a bug."""

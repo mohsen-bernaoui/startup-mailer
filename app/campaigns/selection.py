@@ -141,6 +141,11 @@ def stopped_kinds(session: Session) -> dict[str, str]:
     `HealthLimits.sustained_bounce_rate`, reused rather than tuned again, so
     there is one notion of "too high" in the product instead of two.
 
+    It must also be worse than the other kinds taken together. When every kind is
+    over the line the list is bad as a whole, not one category of it: stopping
+    them all empties every queue, and with nothing sending no new evidence can
+    ever lift the stop. The campaign-wide bounce guard handles that case.
+
     Lifetime, not windowed: this is a judgement about a category of address
     rather than about the last week, and the evidence for it should not expire
     and let a bad kind back in on a technicality.
@@ -150,10 +155,14 @@ def stopped_kinds(session: Session) -> dict[str, str]:
 
     limits = HealthLimits()
     stopped: dict[str, str] = {}
-    for row in outcomes_by_kind(session):
+    rows = outcomes_by_kind(session)
+    for row in rows:
         if row["contacted"] < MIN_KIND_SAMPLE:
             continue
-        if row["bounce_floor"] > limits.sustained_bounce_rate:
+        others = [other for other in rows if other["kind"] != row["kind"]]
+        contacted = sum(other["contacted"] for other in others)
+        rest = sum(other["bounced"] for other in others) / contacted if contacted else 0.0
+        if row["bounce_floor"] > max(limits.sustained_bounce_rate, rest):
             stopped[row["kind"]] = (
                 f"{row['label']} addresses bounce at {row['bounce_rate']:.0%} "
                 f"({row['bounced']}/{row['contacted']}) - at least "
