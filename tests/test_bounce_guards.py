@@ -46,6 +46,7 @@ from app.sending.policy import (
     bounce_warning,
     guard_state,
     reputation_verdict,
+    resume_state,
     sample_for_lift,
     should_auto_pause,
     verdict_distance,
@@ -196,6 +197,57 @@ class TestWhatTheGuardMakesOfAReading:
         for bounced, contacted in [(10, 159), (6, 121), (6, 83), (0, 0), (30, 400)]:
             paused = bool(should_auto_pause(0, 0, 0, sustained=(bounced, contacted)))
             assert paused == (guard_state(bounced, contacted) == BLOCKS)
+
+
+class TestTheDeadband:
+    """Two lines, not one. A campaign stops above 5% and starts again only below
+    3%, and the gap between them is what stops it oscillating: with a single
+    threshold, 5.01% pauses, one clean send dilutes it to 4.99%, it resumes, the
+    next bounce puts it over, and every lap spends a delivery attempt on a list
+    already known to be bad."""
+
+    def test_the_resume_line_sits_below_the_pause_line(self) -> None:
+        """Not a detail. At or above, it is the old single-threshold behaviour
+        wearing two names."""
+        limits = HealthLimits()
+        assert limits.resume_bounce_rate < limits.sustained_bounce_rate
+
+    def test_the_gap_is_where_a_campaign_stays_paused(self) -> None:
+        """4% is the whole point: not bad enough to have stopped it, not good
+        enough to start it."""
+        assert guard_state(40, 1000) == CLEAR
+        assert resume_state(40, 1000) == BLOCKS
+
+    def test_both_ends_agree_outside_the_gap(self) -> None:
+        for bounced, contacted in [(20, 1000), (10, 1000), (0, 1000)]:
+            assert guard_state(bounced, contacted) == CLEAR
+            assert resume_state(bounced, contacted) == CLEAR
+        for bounced, contacted in [(60, 1000), (100, 1000)]:
+            assert guard_state(bounced, contacted) == BLOCKS
+            assert resume_state(bounced, contacted) == BLOCKS
+
+    def test_it_keeps_the_sample_floor_rather_than_its_own(self) -> None:
+        """The floor answers "is there evidence"; the line answers "is it good".
+        Collapsing them would let a drained window read as a clean one."""
+        assert resume_state(0, 99) == NO_SAMPLE
+        assert resume_state(0, 100) == CLEAR
+
+    def test_a_wilson_upper_bound_would_never_have_opened(self) -> None:
+        """Why release is judged on the point estimate, recorded as arithmetic
+        rather than as a comment.
+
+        The tidy version of "release needs evidence" is to require the Wilson
+        upper bound under the resume line. A paused campaign sends nothing, so
+        its window drains instead of growing, and the bound gets *worse* as it
+        waits - it is a gate that can only ever say no.
+        """
+        # The live sustained window for campaign 9 across its pause, and the
+        # best reading in the whole forecast horizon before the sample empties.
+        for bounced, contacted in [(6, 103), (2, 118), (1, 101), (1, 55)]:
+            assert wilson_upper_bound(bounced, contacted) > HealthLimits().resume_bounce_rate
+        # Even a flawless week at this volume fails it, which is the giveaway:
+        # the bound is reporting the sample size, not the list.
+        assert wilson_upper_bound(0, 117) > HealthLimits().resume_bounce_rate
 
 
 class TestTheWarningTier:

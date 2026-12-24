@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import gzip
-import json
 import os
 import time
 from datetime import date, datetime, timedelta
@@ -33,6 +32,22 @@ from app.settings import get_settings
 @pytest.fixture
 def maintenance(app_db):  # type: ignore[no-untyped-def]
     return Maintenance(get_settings(), NotificationDispatcher(NullNotifier()))
+
+
+def _refusals(out: str) -> list[str]:
+    """The auto-resume refusal lines in captured stdout.
+
+    Substring matching rather than parsing, because the renderer is JSON or
+    console depending on how the process was configured and the order the suite
+    happens to run in - and `structlog.testing.capture_logs` cannot help here
+    either, since `configure` sets `cache_logger_on_first_use`, so a logger that
+    has already emitted once ignores the capture entirely.
+
+    Both renderers write the event name and every bound value, so a claim
+    phrased over substrings holds under either.
+    """
+    return [line for line in out.splitlines() if "auto_resume.refused" in line]
+
 
 
 class TestBackup:
@@ -472,20 +487,88 @@ class TestAutoResume:
         assert len(events) == 1
         assert events[0].level == "high"
 
-    def test_the_alert_says_how_little_room_there_is(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
-        """On the day this first fires the rate crosses back under the line by a
-        hundredth of a point and one more bounce puts it over again. Saying so
-        turns a second pause an hour later into the design working rather than
-        the automation thrashing."""
-        # 5 of 100 is exactly 5%, so it clears - and a sixth bounce takes it to
-        # 5.94%, straight back over. That is the shape of the real first resume.
-        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(100, 5))
+    def test_the_alert_says_how_much_room_it_came_back_with(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """An alert saying only "started again" makes the next pause read as
+        thrashing. The margin is the part that explains it.
+
+        This asserted the opposite until the deadband landed - that there was
+        *almost none* - because with one threshold doing both jobs a campaign
+        resumed the instant it crossed back over the line it was stopped at, and
+        one more bounce put it straight back. That case is now unreachable
+        rather than merely unlikely, so the warning it asserted is gone and the
+        number it could not have given is what stands in its place.
+        """
+        # 3 in 100 is both limits at once: exactly the resume line, exactly the
+        # sample floor. The tightest reading the gate will ever release - and
+        # still three bounces clear of the 5% that stops it.
+        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(100, 3))
         self._run(maintenance)
 
         with app_db.session_scope() as session:
             event = session.query(Event).filter(Event.kind == "campaign.auto_resumed").one()
-        assert "little room" in event.message
-        assert "expected, not a fault" in event.message
+        assert "room for 3 more bounces" in event.message, event.message
+        assert "3%" in event.message and "5%" in event.message, event.message
+
+    # --- the deadband -------------------------------------------------------
+
+    def test_it_refuses_between_the_two_lines(self, maintenance, app_db) -> None:  # type: ignore[no-untyped-def]
+        """The whole point of two numbers. 4 in 100 is under the 5% that stops a
+        campaign and over the 3% that restarts one - good enough not to have
+        paused it, not good enough to release it."""
+        campaign = self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(100, 4))
+        self._run(maintenance)
+        assert self._state(app_db, campaign) == "paused"
+
+    def test_the_refusal_names_the_rate_and_the_line(self, maintenance, app_db, capsys) -> None:  # type: ignore[no-untyped-def]
+        """"sustained window is blocks (4/100)" named an internal constant and
+        left the reader to work out which line it missed and by how much."""
+        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(100, 4))
+        self._run(maintenance)
+
+        refusals = _refusals(capsys.readouterr().out)
+        assert refusals, "no refusal was logged"
+        assert (
+            "sustained window is 4.0% (4/100), above the 3% it has to come back "
+            "under to restart"
+        ) in refusals[0], refusals[0]
+
+    def test_a_thin_window_is_refused_as_thin(self, maintenance, app_db, capsys) -> None:  # type: ignore[no-untyped-def]
+        """A paused campaign sends nothing, so its window drains rather than
+        improves - campaign 9 went 159 contacted to 117 in six days and will
+        reach zero. Draining is not evidence of a better list, and the refusal
+        has to say which of the two it is looking at."""
+        self._paused(app_db, self.REASON, self.BOUNCE_PAUSE, sends=(40, 0))
+        self._run(maintenance)
+
+        refusals = _refusals(capsys.readouterr().out)
+        assert refusals, "no refusal was logged"
+        assert "only 40 sends in the window, under the 100 needed to judge" in refusals[0]
+
+    def test_a_rate_oscillating_around_the_pause_line_cannot_flap(self) -> None:
+        """The failure the deadband exists to prevent, as arithmetic rather than
+        as a fixture: with one threshold, every reading either side of 5% flips
+        the answer, so a campaign pauses and resumes on alternate bounces."""
+        from app.sending import policy
+
+        limits = policy.HealthLimits()
+        # Either side of the pause line, the oscillation that used to flap.
+        around = [(51, 1000), (49, 1000), (50, 1000), (52, 1000), (48, 1000)]
+        assert {policy.resume_state(b, n, limits) for b, n in around} == {policy.BLOCKS}, (
+            "a reading near the pause line released the campaign"
+        )
+        # And the gap is real rather than nominal: releasing needs the rate to
+        # actually come down, not to wobble.
+        assert policy.resume_state(29, 1000, limits) == policy.CLEAR
+        assert policy.resume_state(31, 1000, limits) == policy.BLOCKS
+
+    def test_the_two_lines_cannot_be_reordered_by_accident(self) -> None:
+        """A resume line at or above the pause line is not a deadband at all -
+        it is the old single-threshold behaviour, or worse, a campaign that
+        resumes at a rate that immediately re-pauses it."""
+        from app.sending import policy
+
+        limits = policy.HealthLimits()
+        assert limits.resume_bounce_rate < limits.sustained_bounce_rate
 
     # --- everything it refuses ---------------------------------------------
 
@@ -997,12 +1080,10 @@ class TestThePauseExplainsItself:
         )
         asyncio.run(maintenance.run_auto_resume())
 
-        lines = [
-            json.loads(line)
-            for line in capsys.readouterr().out.splitlines()
-            if line.startswith("{")
-        ]
-        refusals = [line for line in lines if line.get("event") == "auto_resume.refused"]
-        assert refusals, f"the refusal was not logged at all: {lines}"
-        assert refusals[0]["level"] == "info", refusals[0]
-        assert refusals[0]["reason"] == "pause was unclassified, not a bounce guard"
+        # The claim is behavioural, not textual. `wrapper_class` is a filtering
+        # bound logger at INFO, so a `log.debug` call emits nothing whatsoever -
+        # which is precisely the bug: the line existed and printed nowhere.
+        # Anything appearing here at all is the fix.
+        refusals = _refusals(capsys.readouterr().out)
+        assert refusals, "the refusal printed nothing at INFO, as `log.debug` did"
+        assert "pause was unclassified, not a bounce guard" in refusals[0], refusals[0]

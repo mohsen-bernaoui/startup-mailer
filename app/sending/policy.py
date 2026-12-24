@@ -230,6 +230,16 @@ class HealthLimits:
     #: A week. The rate the account is judged on.
     sustained_bounce_rate: float = 0.05
     min_sends_for_sustained_check: int = 100
+    #: The line a campaign has to come back *under* before sending restarts by
+    #: itself - deliberately below the one that stops it.
+    #:
+    #: One threshold did both jobs, which is a thermostat with no deadband: a
+    #: campaign at 5.01% pauses, one clean send dilutes it to 4.99%, it resumes,
+    #: the next bounce puts it back over, and it pauses again. Every cycle of
+    #: that spends real delivery attempts on a list already known to be bad.
+    #: Two points of gap means coming back needs the rate to actually improve
+    #: rather than to wobble.
+    resume_bounce_rate: float = 0.03
     #: Reported, never acted on.
     warn_bounce_rate: float = 0.03
 
@@ -369,7 +379,13 @@ def verdict_distance(
 BLOCKS, CLEAR, NO_SAMPLE = "blocks", "clear", "no_sample"
 
 
-def guard_state(bounced: int, contacted: int, limits: HealthLimits | None = None) -> str:
+def guard_state(
+    bounced: int,
+    contacted: int,
+    limits: HealthLimits | None = None,
+    *,
+    threshold: float | None = None,
+) -> str:
     """``blocks``, ``clear`` or ``no_sample`` for one sustained-window reading.
 
     One definition, called from two places: the forecast classifies each
@@ -377,11 +393,46 @@ def guard_state(bounced: int, contacted: int, limits: HealthLimits | None = None
     screen promising a date the worker will not act on is precisely what two
     copies of this comparison would produce - the same reason ``_kind_expr``
     lives beside ``_kind_rank``.
+
+    ``threshold`` overrides the line only, never the sample floor, so
+    :func:`resume_state` is this same comparison read against a stricter number
+    rather than a second implementation of it.
     """
     limits = limits or HealthLimits()
     if contacted < limits.min_sends_for_sustained_check:
         return NO_SAMPLE
-    return BLOCKS if bounced / contacted > limits.sustained_bounce_rate else CLEAR
+    line = limits.sustained_bounce_rate if threshold is None else threshold
+    return BLOCKS if bounced / contacted > line else CLEAR
+
+
+def resume_state(bounced: int, contacted: int, limits: HealthLimits | None = None) -> str:
+    """The same reading judged against the line for *starting again*.
+
+    ``clear`` here means the campaign may restart on its own; ``blocks`` means
+    the rate is good enough not to have paused it but not good enough to release
+    it, which is the whole point of having two numbers.
+
+    **The point estimate, not a Wilson bound - measured, not assumed.** The
+    statistically tidy version of "release needs evidence" is to require the
+    Wilson *upper* bound under the resume line, and at this account's volume that
+    is a gate that can never open. A paused campaign sends nothing, so its
+    seven-day window drains rather than grows, and the bound gets *worse* as it
+    waits:
+
+    ``14 Sep 6/103 hi 12.1%  ->  15 Sep 2/118 hi 6.0%  ->  21 Sep 1/55 hi 9.6%``
+
+    The best it reaches across the whole horizon is 5.4%, and then the sample
+    collapses to nothing on the 22nd. Requiring under 3% would have been a
+    permanent refusal wearing a statistic's clothes - and a guard that can only
+    ever say no is worse than no guard, because it looks like it works.
+
+    The sample floor is what carries "enough evidence" here, and it already
+    does: below ``min_sends_for_sustained_check`` this abstains rather than
+    releasing, so a window that has emptied out cannot be mistaken for a window
+    that came back clean.
+    """
+    limits = limits or HealthLimits()
+    return guard_state(bounced, contacted, limits, threshold=limits.resume_bounce_rate)
 
 
 #: Which check stopped a campaign. Recorded in the pause payload, because the

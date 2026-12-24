@@ -524,27 +524,32 @@ class Maintenance:
     def _auto_resume_message(
         self, campaign: Campaign, limits: Any, sustained: tuple[int, int]
     ) -> str:
-        """What the alert says, including how little room there is.
+        """What the alert says, including how much room it came back with.
 
-        The margin is in here because on the day this first fires there will be
-        almost none: the rate crosses back under the line by a hundredth of a
-        point, and one more bounce puts it straight back over. Saying so turns a
-        second pause an hour later into the design working rather than the
-        automation thrashing.
+        This used to warn that there was *almost none* - because with one
+        threshold doing both jobs, a campaign resumed the instant it crossed
+        back under the line it was stopped at, and one more bounce put it
+        straight over again. The deadband removed that case rather than
+        softening it: the least headroom the gate can now release with is three
+        bounces - 3 in 100, the exact corner of both limits - so the old
+        one-more-bounce warning could no longer fire at any reading it accepts.
+
+        The margin is still worth saying, as the number it now is. An alert that
+        says only "started again" makes the next pause look like thrashing.
         """
         bounced, contacted = sustained
         rate = bounced / contacted if contacted else 0.0
-        after = (bounced + 1) / (contacted + 1) if contacted else 0.0
         lines = [
             f"Campaign #{campaign.id} '{campaign.name}' started again on its own.",
             f"Bounce rate is {rate:.2%} over the last 7 days ({bounced}/{contacted}), "
-            f"back under the {limits.sustained_bounce_rate:.0%} it was stopped at.",
+            f"back under the {limits.resume_bounce_rate:.0%} a campaign has to reach "
+            f"to restart. It stops again above {limits.sustained_bounce_rate:.0%}.",
         ]
-        if after > limits.sustained_bounce_rate:
-            lines.append(
-                f"There is very little room: one more bounce takes it to {after:.2%} "
-                "and it will stop again. That is expected, not a fault."
-            )
+        room = _bounces_of_room(bounced, contacted, limits.sustained_bounce_rate)
+        lines.append(
+            f"That leaves room for {room} more "
+            f"{'bounce' if room == 1 else 'bounces'} before it stops again."
+        )
         lines.append("Reply 'pause' or 'stop' to this message to control it.")
         return "\n\n".join(lines)
 
@@ -733,9 +738,24 @@ def auto_resume_refusal(
     # because the sends that proved it have aged out. Releasing a campaign
     # because its evidence expired is the false positive this guard exists
     # to avoid.
-    state = policy.guard_state(*sustained, limits)
+    #
+    # And against the *resume* line rather than the pause line, which is the
+    # deadband: one threshold for both directions means a campaign at 5.01%
+    # pauses, dilutes to 4.99%, resumes, takes one bounce and pauses again,
+    # spending a delivery attempt on every lap.
+    state = policy.resume_state(*sustained, limits)
     if state != policy.CLEAR:
-        return f"sustained window is {state} ({sustained[0]}/{sustained[1]})"
+        bounced, contacted = sustained
+        if state == policy.NO_SAMPLE:
+            return (
+                f"only {contacted} sends in the window, under the "
+                f"{limits.min_sends_for_sustained_check} needed to judge"
+            )
+        rate = bounced / contacted if contacted else 0.0
+        return (
+            f"sustained window is {rate:.1%} ({bounced}/{contacted}), above the "
+            f"{limits.resume_bounce_rate:.0%} it has to come back under to restart"
+        )
 
     # And the other two checks, from the same function the worker uses, so a
     # resume cannot disagree with the thing that would re-pause it a minute
@@ -752,6 +772,29 @@ def auto_resume_refusal(
         return f"resumed already at {last:%Y-%m-%d %H:%M}"
 
     return ""
+
+
+def _bounces_of_room(bounced: int, contacted: int, threshold: float) -> int:
+    """How many further bounces this window absorbs before it crosses ``threshold``.
+
+    Each new bounce is also a new send, so both ends of the fraction move:
+    ``(bounced + k) / (contacted + k) > threshold``. Solving for the smallest
+    such ``k`` is the whole function, and doing it in closed form rather than by
+    counting upward keeps it honest about that - the denominator growing is
+    exactly what makes a naive "how many until 5% of today's total" wrong.
+    """
+    if contacted <= 0 or threshold >= 1:
+        return 0
+    # Closed form, then walk up until the inequality actually holds. The
+    # arithmetic is in floats and the answer is an integer, so when the boundary
+    # lands exactly on one - 3 bounces in 43 at 20% solves to precisely 7 - the
+    # result can come back a hair under and round the wrong way. Starting a step
+    # low and confirming costs two iterations and cannot be off by one.
+    start = int((threshold * contacted - bounced) / (1 - threshold)) - 1
+    k = max(1, start)
+    while (bounced + k) / (contacted + k) <= threshold:
+        k += 1
+    return k
 
 
 def last_pause(session: Session, campaign_id: int) -> Event | None:
