@@ -91,8 +91,8 @@ _extraction_lock = threading.Lock()
 def run_extraction(settings: SettingsDep, background: BackgroundTasks) -> dict[str, str]:
     """Re-scan the input folder.
 
-    Runs in the background: the full corpus is 34 files and around 40 seconds of
-    PDF parsing, far too long to hold an HTTP request open.
+    Runs in the background: the a large folder of PDFs takes around 40 seconds to
+    parse, far too long to hold an HTTP request open.
     """
     if _extraction_lock.locked():
         raise HTTPException(status_code=409, detail="an extraction is already running")
@@ -117,8 +117,11 @@ def _extract_and_ingest(settings: Any) -> None:
         write_report(result, settings.report_file)
         with session_scope() as session:
             report = ingest(session, result)
-        _extraction.update(stats={**result.stats, **report.as_dict()}, errors=dict(result.errors))
-        log.info("extract.done", **result.stats, **report.as_dict())
+        # One merged mapping: both sides count "sources", and passing them as two
+        # ``**`` arguments raised after the addresses had already been saved.
+        stats = {**result.stats, **report.as_dict()}
+        _extraction.update(stats=stats, errors=dict(result.errors))
+        log.info("extract.done", **stats)
         log.info("extract.report", report="\n" + format_report(result))
     except Exception as exc:
         # Recorded rather than only logged: a background task that dies leaves

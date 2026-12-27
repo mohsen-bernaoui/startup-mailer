@@ -64,7 +64,7 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN chmod +x /usr/local/bin/entrypoint.sh \
     && useradd --create-home --uid 10001 appuser \
-    && mkdir -p /app/data /app/inputs \
+    && mkdir -p /app/data /app/inputs /app/cv \
     && chown -R appuser:appuser /app
 
 USER appuser

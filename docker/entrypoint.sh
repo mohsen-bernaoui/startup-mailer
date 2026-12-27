@@ -1,12 +1,12 @@
 #!/bin/sh
-# Check the writable paths, wait for Postgres, migrate, guard against a crash
+# Check the writable paths, wait for the database, migrate, guard against a crash
 # loop, then start.
 set -eu
 
 DATA_DIR="${DATA_DIR:-/app/data}"
 INPUT_DIR="${INPUT_DIR:-/app/inputs}"
 # Outside DATA_DIR: see the comment on the bind mount in docker-compose.yml.
-RESUME_PATH="${RESUME_PATH:-/app/resume.pdf}"
+RESUME_PATH="${RESUME_PATH:-/app/cv/resume.pdf}"
 BOOT_LOG="$DATA_DIR/.boots"
 MAX_BOOTS_IN_WINDOW=5
 WINDOW_SECONDS=600
@@ -94,7 +94,7 @@ except Exception as exc:
      Nothing was started; fix .env and run: docker compose up -d"
 fi
 
-# --- wait for the database, then migrate ------------------------------------
+# --- wait for a database server, then migrate -------------------------------
 if [ -n "${DATABASE_URL:-}" ] && [ "${DATABASE_URL#*sqlite}" = "$DATABASE_URL" ]; then
     log "waiting for the database ..."
     attempt=0
@@ -129,11 +129,11 @@ with engine.connect() as connection:
         sleep 2
     done
     log "database is up"
-
-    log "running migrations ..."
-    alembic upgrade head
-    log "migrations done"
 fi
+
+log "running migrations ..."
+alembic upgrade head
+log "migrations done"
 
 log "starting: $*"
 exec "$@"

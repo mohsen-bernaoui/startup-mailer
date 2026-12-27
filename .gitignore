@@ -215,3 +215,9 @@ skills-lock.json
 
 # CVs carry a phone number; they are mounted, never committed.
 Mohsen_Bernaoui_*.pdf
+
+# --- your own contact lists and CV ------------------------------------------
+inputs/*
+!inputs/sample.csv
+cv/*
+!cv/.gitkeep

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import gzip
 import shutil
+import sqlite3
 import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -657,7 +658,13 @@ class Maintenance:
             if not source.exists():
                 return None
             target = directory / f"sender-{stamp}.db"
-            shutil.copy2(source, target)
+            # SQLite's online backup, not a file copy: a copy taken mid-write can
+            # be torn, and misses whatever is still in a write-ahead log.
+            with (
+                contextlib.closing(sqlite3.connect(source)) as live,
+                contextlib.closing(sqlite3.connect(target)) as copy,
+            ):
+                live.backup(copy)
             self._prune(directory)
             return target
 

@@ -32,3 +32,7 @@ Start Up mails/
 resume.pdf
 emails.json
 emails1.json
+
+# mounted at runtime, never baked into the image
+inputs/
+cv/

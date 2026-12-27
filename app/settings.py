@@ -126,7 +126,7 @@ class Settings(BaseSettings):
     # another bind mount is fragile on Docker Desktop, and putting the CV in the
     # writable data directory made people look for it on the host, where it has
     # never existed.
-    resume_path: Path = Path("/app/resume.pdf")
+    resume_path: Path = Path("/app/cv/resume.pdf")
     #: A second CV, attached by templates whose name starts with ``ai_``.
     #: Unset means every template sends ``resume_path``.
     resume_path_ai: Path | None = None

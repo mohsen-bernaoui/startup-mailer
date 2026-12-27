@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import os
+import sqlite3
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -56,6 +57,26 @@ class TestBackup:
         assert path is not None, "no backup was written"
         assert path.exists() and path.stat().st_size > 0
         assert path.name == f"sender-{date.today().isoformat()}.db"
+
+    def test_a_sqlite_backup_includes_rows_still_in_the_write_ahead_log(
+        self, maintenance, tmp_path, monkeypatch
+    ) -> None:  # type: ignore[no-untyped-def]
+        """Copying the file alone would lose whatever has not been checkpointed."""
+        source = tmp_path / "live.db"
+        monkeypatch.setattr(maintenance.settings, "database_url", f"sqlite:///{source}")
+        live = sqlite3.connect(source)
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("PRAGMA wal_autocheckpoint=0")
+        live.execute("CREATE TABLE sent (email TEXT)")
+        live.execute("INSERT INTO sent VALUES ('jobs@acme.example.com')")
+        live.commit()
+
+        copy = sqlite3.connect(maintenance.write_backup())
+        rows = copy.execute("SELECT email FROM sent").fetchall()
+        copy.close()
+        live.close()
+
+        assert rows == [("jobs@acme.example.com",)]
 
     def test_a_missing_source_database_returns_none_rather_than_raising(
         self, maintenance, monkeypatch
