@@ -115,7 +115,9 @@ class TestResolveCandidate:
             "alex.martin@cs.sampleuni.ca"
         )
         assert not resolve_candidate("1@gmail.com").sendable
-        assert not resolve_candidate("fabricatiofabricatio666600000gif.filter@sampleisp.tn").sendable
+        assert not resolve_candidate(
+            "fabricatiofabricatio666600000gif.filter@sampleisp.tn"
+        ).sendable
         assert not resolve_candidate("dtransforma000direction@sampleplast.com.tn").sendable
         result = resolve_candidate("parisfrancet+33100000000f+33100000001martin.a@sampleco.fr")
         assert not result.sendable

@@ -578,6 +578,15 @@ class TestABlipDoesNotFailAScan:
     The connect had no retry: one `gaierror` and the whole scan was over.
     """
 
+    @pytest.fixture(autouse=True)
+    def _credentials(self, monkeypatch):  # type: ignore[no-untyped-def]
+        """The connect refuses to start without them, and CI has no .env."""
+        monkeypatch.setenv("GMAIL_USER", "tester@gmail.com")
+        monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcdefghijklmnop")
+        get_settings.cache_clear()
+        yield
+        get_settings.cache_clear()
+
     def _settings(self):  # type: ignore[no-untyped-def]
         return get_settings()
 

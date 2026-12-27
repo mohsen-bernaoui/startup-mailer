@@ -31,7 +31,7 @@ class TestCompanyFromDomain:
         [
             ("groupe-acmetel.net", "Groupe Acmetel"),
             ("acmetel.com.tn", "Acmetel"),
-            ("samplecosmetics.com", "samplecosmetics"),
+            ("samplecosmetics.com", "Samplecosmetics"),
             ("mairie-nancy.fr", "Mairie Nancy"),
             ("tv2m.co.ma", "Tv2m"),
             # subdomains are infrastructure, not names

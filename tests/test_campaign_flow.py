@@ -137,7 +137,7 @@ class TestSelection:
                 session,
                 campaign,
                 SelectionMode.INCLUDE_FILTER,
-                {"source": "demo.pdf", "quality": ["clean"], "domain": "gnet.tn"},
+                {"source": "demo.pdf", "quality": ["clean"], "domain": "demoisp.tn"},
             )
             chosen, _ = resolve_selection(session, campaign, per_domain_cap=5)
             assert {r.email for r in chosen} == {"jobs@demoisp.tn"}

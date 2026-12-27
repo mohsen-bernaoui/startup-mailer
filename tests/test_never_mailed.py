@@ -152,6 +152,9 @@ class TestTheTestGoesToYouOnly:
             def close(self) -> None: ...
 
         monkeypatch.setattr("app.sending.selftest.GmailSender", Capture)
+        # The corpus holds the sender's own Gmail address, so replies go elsewhere here.
+        monkeypatch.setenv("REPLY_TO", "me@replies.example")
+        get_settings.cache_clear()
         settings = get_settings()
         with loaded.session_scope() as session:
             for template in session.execute(Template.__table__.select()).all():

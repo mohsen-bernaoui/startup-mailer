@@ -139,7 +139,7 @@ def list_recipients(
     session: Session, filters: RecipientFilter, *, limit: int = 100, offset: int = 0
 ) -> list[Recipient]:
     stmt = recipient_query(filters).limit(limit).offset(offset)
-    return list(session.execute(stmt).scalars())
+    return list(session.scalars(stmt))
 
 
 def source_summary(session: Session) -> list[dict[str, Any]]:
@@ -170,6 +170,7 @@ def source_summary(session: Session) -> list[dict[str, Any]]:
     ).all()
 
     summary: dict[str, dict[str, Any]] = {}
+    quality: str | None  # None for a file with no addresses (outer join)
     for filename, kind, duplicate_of, extracted_at, quality, status, count in rows:
         entry = summary.setdefault(
             filename,
@@ -1122,6 +1123,8 @@ def reply_observations(
     # `Reply.send_id` names - so a reply to a follow-up is measured from that
     # follow-up rather than from a first message three weeks earlier.
     answered: dict[int, float] = {}
+    replied_at: datetime | None
+    sent_at: datetime | None
     for recipient_id, replied_at, sent_at in session.execute(
         select(Send.recipient_id, Reply.received_at, Send.sent_at)
         .join(Reply, Reply.send_id == Send.id)
