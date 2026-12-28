@@ -15,6 +15,8 @@
 .tag.clean, .tag.sent, .tag.replied, .tag.running { color: var(--ok); border-color: transparent; background: var(--ok-weak); }
 .tag.repaired, .tag.queued, .tag.paused { color: var(--warn); border-color: transparent; background: var(--warn-weak); }
 .tag.suspect, .tag.bounced, .tag.blocked, .tag.failed { color: var(--bad); border-color: transparent; background: var(--bad-weak); }
+/* A guess, not a finding: no colour, and an outline that reads as unfinished. */
+.tag.guess { border-style: dashed; border-color: var(--text-2); background: transparent; }
 
 .pill {
   display: inline-block;

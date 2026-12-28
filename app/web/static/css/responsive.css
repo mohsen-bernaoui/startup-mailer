@@ -5,7 +5,7 @@
    on a phone this is checked at a glance, and one tap should reach any view. */
 @media (max-width: 860px) {
   .app {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: var(--header) auto 1fr;
     grid-template-areas: "top" "side" "main";
   }
@@ -31,7 +31,7 @@
   .side .count { display: none; }
   .main { padding: var(--s4) var(--s3) var(--s6); }
   .panel { padding: var(--s3) var(--s4) var(--s4); }
-  .dash-lead, .dash-row { grid-template-columns: 1fr; }
+  .dash-lead, .dash-row { grid-template-columns: minmax(0, 1fr); }
   .big { font-size: var(--t-display); }
   .row > div { min-width: 100%; }
   .row > button, .row > .row { width: 100%; }
@@ -41,11 +41,20 @@
 
 @media (max-width: 520px) {
   .crumb-sub { display: none; }
+  /* One line cannot hold the title, search, the worker state and the stop button. It wraps,
+     because the alternative was the stop button sitting off the screen. */
+  .app { grid-template-rows: auto auto 1fr; }
+  .topbar { flex-wrap: wrap; padding-block: var(--s2); }
   /* The label stays. Hiding it left a 6px coloured dot carrying the worker
      state on its own, and `title` never appears on a touch device - so the
      one indicator that says whether mail is going out became colour-only
      exactly where hovering is impossible. */
   .kbd { display: none; }
+}
+
+/* Zoomed far in, the two-line bar would take two fifths of the screen if it stayed put. */
+@media (max-width: 520px) and (max-height: 480px) {
+  .topbar { position: static; }
 }
 
 /* Print: the send list and the readiness report are the two things worth

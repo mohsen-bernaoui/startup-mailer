@@ -183,6 +183,9 @@
 
 section { display: none; }
 section.active { display: block; }
+/* A view's address is its section's id, so the browser takes it for an anchor and opens the
+   page part-way down. A margin taller than what sits above the section keeps it at the top. */
+main > section { scroll-margin-top: 100vh; }
 
 /* Switching view is not animated, on purpose. It happens tens of times a day
    and the destination is already named in the sidebar and the title bar, so a

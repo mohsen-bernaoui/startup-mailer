@@ -1,6 +1,6 @@
 """Models over the send log: describing what happened, and projecting it.
 
-Three modules, each pure arithmetic over lists with no database and no ORM, the
+Each is pure arithmetic over lists or text with no database and no ORM, the
 way ``app.sending.policy`` is - so the maths can be tested against worked
 examples rather than against a fixture.
 
@@ -10,6 +10,8 @@ examples rather than against a fixture.
   is over a line.
 * :mod:`~app.analysis.bayes` - a rate reported as a belief with a width, and what
   it implies for the sends still to come.
+* :mod:`~app.analysis.reply_model` - a reading of the replies the rules leave
+  unnamed, learnt from made-up examples and shown as a guess.
 
 What is **not** here matters as much. On this corpus a reply-propensity
 regression is not admissible: the events-per-variable rule counts outcome events,

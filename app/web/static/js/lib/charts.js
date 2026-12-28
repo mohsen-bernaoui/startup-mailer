@@ -215,6 +215,9 @@ export function replierList(repliers, { withCampaign = false, limit = 50 } = {})
           ? el('span', { className: `tag ${reply.automatic ? '' : 'clean'}` },
                KIND_WORD[reply.kind])
           : '',
+        reply.guess
+          ? el('span', { className: 'tag guess' }, `maybe: ${KIND_WORD[reply.guess]}`)
+          : '',
         // Only when it is a guess. Marking the exact ones would be noise on
         // every row; marking the inferred ones is the information.
         reply.matched_by === 'recent'
@@ -223,6 +226,11 @@ export function replierList(repliers, { withCampaign = false, limit = 50 } = {})
               + 'reply names. Right more often than not, and still a guess.' },
               '  ~')
           : ''))),
+    rows.some((reply) => reply.guess)
+      ? el('p', { className: 'note mt-2' },
+          '“maybe” is a small model’s guess, learnt from made-up replies, at a message no '
+          + 'rule recognised. Nothing acts on it, so read the reply.')
+      : '',
     rows.length >= limit
       ? el('p', { className: 'note mt-2' }, `Showing the ${limit} most recent.`)
       : '');

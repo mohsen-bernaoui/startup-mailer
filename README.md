@@ -33,6 +33,32 @@ aiosmtplib and IMAP, a plain JavaScript UI with no build step, Docker, GitHub Ac
 Screenshots use the sample list in [inputs/sample.csv](inputs/sample.csv), whose addresses are
 all on reserved example domains.
 
+## A second opinion on replies
+
+Keyword rules sort the replies first: automatic answers, opt-outs, refusals, "we will keep your
+CV" and invitations. A reply that no rule recognises used to be listed with nothing beside it.
+A small Naive Bayes model, written in plain Python, now reads those and may mark one
+**maybe: wants to talk**, **maybe: declined** or **maybe: kept on file**.
+
+![Who replied, with the model's guesses in dashed outlines](docs/screenshots/replies.png)
+
+The guess is only shown. The reply stays unsorted in the database, and no follow-up is cancelled
+or address blocked because of it. The model speaks only when it is at least 90% sure, the lowest
+level tried at which it never read an invitation as a refusal.
+
+**It learnt from 192 replies made up for this project, in French and English. It has not been
+measured on real mail.**
+
+| Test | Guesses shown | Right |
+|---|---|---|
+| Each training reply left out in turn | 64 of 192 | 56 |
+| 60 other made-up replies that no rule matches | 39 | 39 |
+
+Expect real mail to do worse than both, the second most of all: one person wrote both sets. In the
+first test two of the eight wrong guesses read an invitation as something milder, so the reply
+still needs reading. [The model](app/analysis/reply_model.py) ·
+[the measurements](tests/test_reply_model.py)
+
 ## Run it
 
 ```bash

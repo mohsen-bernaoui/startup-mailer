@@ -265,6 +265,11 @@ class TestTheEntryStaysTheEntry:
         boot code a dependency of the thing it boots."""
         assert not EXPORT.findall(ENTRY.read_text(encoding="utf-8"))
 
+    def test_the_first_view_is_opened_after_its_loader_is_known(self) -> None:
+        """Opened before, a refresh or a link straight to a screen drew it empty."""
+        source = ENTRY.read_text(encoding="utf-8")
+        assert source.index("registerLoaders({") < source.index("show(VIEWS[initial]")
+
 
 @pytest.mark.parametrize("name", ["core/router.js", "core/stream.js", "views/campaign/refresh.js"])
 def test_the_registries_exist(name: str) -> None:

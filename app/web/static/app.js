@@ -22,14 +22,6 @@
    a link to it should open on whatever you had open. */
 startPolling();
 
-// A refresh returns to the view you were on, and a link can point at one.
-const initial = location.hash.slice(1);
-show(VIEWS[initial] ? initial : 'dashboard');
-window.addEventListener('hashchange', () => {
-  const view = location.hash.slice(1);
-  if (VIEWS[view] && view !== state.view) show(view);
-});
-
 import { startPolling } from './js/core/health.js';
 import { VIEWS, registerLoaders, show } from './js/core/router.js';
 import { state } from './js/core/state.js';
@@ -70,3 +62,11 @@ registerStreamHandlers({ settle: settleUpNext, reload: loadUpNext });
 
 setCampaignRefresh(loadCampaignDetail);
 
+// A refresh returns to the view you were on, and a link can point at one. This has to come
+// after the loaders are registered, or the screen opens empty.
+const initial = location.hash.slice(1);
+show(VIEWS[initial] ? initial : 'dashboard');
+window.addEventListener('hashchange', () => {
+  const view = location.hash.slice(1);
+  if (VIEWS[view] && view !== state.view) show(view);
+});

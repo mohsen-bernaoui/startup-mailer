@@ -34,6 +34,15 @@ def _pct(part: int, whole: int) -> str:
     return f"{part / whole * 100:.1f}%" if whole else "0.0%"
 
 
+def _what_came(reply: dict[str, Any]) -> str:
+    """One word or two for the digest's reply table. A guess says that it is one."""
+    if reply["automatic"]:
+        return "automatic"
+    if reply.get("guess"):
+        return f"maybe {reply['guess']}".replace("_", " ")
+    return str(reply["kind"]).replace("_", " ")
+
+
 def _short(stamp: str | None) -> str:
     if not stamp:
         return "—"
@@ -195,8 +204,7 @@ def campaign_stats(outcome: dict[str, Any]) -> Message:
         blocks.append(Table(
             headers=["Who replied", "When", "What"],
             rows=[
-                [r["email"], _short(r["received_at"]),
-                 "automatic" if r["automatic"] else r["kind"].replace("_", " ")]
+                [r["email"], _short(r["received_at"]), _what_came(r)]
                 for r in repliers[:15]
             ],
             caption="Newest first",

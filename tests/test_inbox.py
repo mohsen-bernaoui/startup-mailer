@@ -146,7 +146,7 @@ class TestAnHtmlBodyIsReadable:
         assert "color" not in text and "Arial" not in text
 
     def test_lines_survive_so_the_quoted_history_can_be_cut(self) -> None:
-        """`_strip_quoted` works line by line. Collapsing the body to one line
+        """`strip_quoted` works line by line. Collapsing the body to one line
         would put our own quoted template back into every reply."""
         text = body_text(html_message("<div>Bonjour</div><div>Merci</div>"))
         assert text.splitlines()[0].strip() == "Bonjour"

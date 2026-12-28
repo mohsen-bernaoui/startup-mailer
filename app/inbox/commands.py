@@ -48,10 +48,10 @@ from app.inbox.client import (
     search_since,
     spoofing_suspected,
 )
-from app.inbox.replies import _strip_quoted
 from app.logging import get_logger
 from app.notify import compose
 from app.notify.message import send_reply
+from app.quoting import strip_quoted
 from app.settings import Settings
 
 log = get_logger(__name__)
@@ -106,7 +106,7 @@ def command_word(text: str) -> str:
     or 'stop'"*, and every reply quotes it, so scanning the whole body would
     make every reply look like a command.
     """
-    head = _strip_quoted(text).strip().lower()
+    head = strip_quoted(text).strip().lower()
     match = _FIRST_WORD.search(head)
     return match.group(0) if match else ""
 
@@ -238,7 +238,7 @@ def _parse(text: str) -> tuple[str, str]:
     *"Reply 'pause' or 'stop'"*, so reading the whole body would find a command
     in every reply ever sent.
     """
-    head = _strip_quoted(text).strip()
+    head = strip_quoted(text).strip()
     # One line. A reply with a paragraph under it is a note to yourself, not a
     # command with an essay attached.
     first_line = next((ln.strip() for ln in head.splitlines() if ln.strip()), "")

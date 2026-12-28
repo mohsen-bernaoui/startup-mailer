@@ -42,6 +42,7 @@ from app.inbox.client import (
     subject_of,
 )
 from app.logging import get_logger
+from app.quoting import strip_quoted
 from app.sending import followups
 from app.settings import Settings, get_settings
 
@@ -215,7 +216,7 @@ def classify_reply(subject: str, headers: dict[str, str], text: str) -> tuple[st
     keep in touch, but not for this role" contains both and is a refusal.
 
     Only the part the person actually typed is searched - the same
-    ``_strip_quoted`` the mail commands use - or our own words would classify
+    ``strip_quoted`` the mail commands use - or our own words would classify
     their reply for them.
     """
     automatic = auto_reply_reason(subject, headers, text)
@@ -226,7 +227,7 @@ def classify_reply(subject: str, headers: dict[str, str], text: str) -> tuple[st
     if phrase:
         return ReplyKind.OPT_OUT.value, phrase
 
-    head = subject + "\n" + _strip_quoted(text)
+    head = subject + "\n" + strip_quoted(text)
     for patterns, kind in (
         (REFUSAL_PATTERNS, ReplyKind.REFUSAL),
         (ON_FILE_PATTERNS, ReplyKind.ON_FILE),
@@ -274,34 +275,12 @@ def opt_out_phrase(text: str) -> str:
     Returned rather than a bool so the decision is recorded on the recipient and
     a wrong block can be seen and undone.
     """
-    head = _strip_quoted(text)[:600]
+    head = strip_quoted(text)[:600]
     for pattern in OPT_OUT_PATTERNS:
         match = pattern.search(head)
         if match is not None:
             return match.group(0).strip()
     return ""
-
-
-def _strip_quoted(text: str) -> str:
-    """Drop the quoted original beneath a reply.
-
-    Our own template ends with an opt-out sentence, so scanning the quoted copy
-    would make every reply look like an opt-out.
-    """
-    lines: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(">"):
-            continue
-        if _QUOTE_HEADER.match(stripped):
-            break
-        lines.append(line)
-    return "\n".join(lines)
-
-
-_QUOTE_HEADER = re.compile(
-    r"(?i)^(?:-{2,}\s*$|on .{0,80}wrote:$|le .{0,80}a écrit\s*:$|from:\s|de\s*:\s)"
-)
 
 
 def is_opt_out(text: str) -> bool:
@@ -359,7 +338,7 @@ def _store(
         # Quoted history removed: it is our own message coming back, it is the
         # bulk of the bytes, and keeping it would mean every reply stores a copy
         # of the mail merge.
-        body=_strip_quoted(text)[:20000],
+        body=strip_quoted(text)[:20000],
         kind=kind,
         kind_reason=why[:255],
         received_at=_received_at(message),

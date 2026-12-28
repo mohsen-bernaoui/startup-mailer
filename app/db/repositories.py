@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import Select, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.analysis import reply_model
 from app.db.models import (
     Campaign,
     CampaignState,
@@ -488,6 +489,7 @@ def replies_received(
             Campaign.name,
             Reply.matched_by,
             Recipient.public_id,
+            Reply.body,
         )
         .join(Send, Send.id == Reply.send_id)
         # Outer: a reply can arrive from an address in nobody's list - forwarded
@@ -516,8 +518,11 @@ def replies_received(
             # to the most recent one. Shown, because a row built on a guess
             # should be distinguishable from one built on a header.
             "matched_by": matched or "recent",
+            # A model's reading of a reply no rule recognised, or "". The kind stays
+            # "unknown": nothing is filed, cancelled or blocked on the strength of it.
+            "guess": reply_model.guess(body) if kind == ReplyKind.UNKNOWN.value else "",
         }
-        for from_email, kind, subject, received_at, campaign_name, matched, public in rows
+        for from_email, kind, subject, received_at, campaign_name, matched, public, body in rows
     ]
 
 
